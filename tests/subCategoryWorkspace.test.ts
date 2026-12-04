@@ -278,8 +278,13 @@ describe('mandatory fields', () => {
     // `biz_hr/resumes_cvs` is a deliberate exception: a CV's date is optional by
     // request (many have none), and it still carries candidate, designation,
     // experience and skills fields to search on.
+    //
+    // `bank_investments/demat_trading_documents` is the second, also by request
+    // (2026-12-04): the Demat Account Number is still encrypted but no longer
+    // required, since a statement or contract note does not always print one.
+    // Broker, depository and holdings remain on the form to search on.
     expect(bare.map((r) => `${r.moduleKey}/${r.documentKey}`))
-      .toEqual(['other/uncategorized', 'biz_hr/resumes_cvs', 'biz_other/uncategorized']);
+      .toEqual(['bank_investments/demat_trading_documents', 'other/uncategorized', 'biz_hr/resumes_cvs', 'biz_other/uncategorized']);
   });
 
   it('requires the deadline on the documents that exist to be renewed', () => {

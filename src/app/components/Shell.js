@@ -535,6 +535,29 @@ export default function Shell({ children }) {
         // Setup Push Notifications
         registerDevice(data.user.id, data.user.tenantId);
 
+        // Email attachment sync catch-up: read any connected mailbox from where
+        // the hourly job stopped. Fire-and-forget and once per browser session,
+        // so a reload does not repeat it (the server also debounces). A person
+        // with no mailbox connected gets an instant empty answer.
+        if (data.user.role !== 'SUPER_ADMIN' && typeof window !== 'undefined'
+            && !window.sessionStorage.getItem('docsnx_email_sync_run')) {
+          window.sessionStorage.setItem('docsnx_email_sync_run', '1');
+          fetch('/api/email-sync/run', { method: 'POST', credentials: 'same-origin' })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((j) => {
+              if (j?.added > 0) {
+                toast.message(`${j.added} new document${j.added === 1 ? '' : 's'} found in your email`, {
+                  action: { label: 'Review', onClick: () => router.push('/email-sync') },
+                });
+              } else if (j?.needsReconnect) {
+                toast.message('Your email sync needs reconnecting', {
+                  action: { label: 'Open', onClick: () => router.push('/profile') },
+                });
+              }
+            })
+            .catch(() => {});
+        }
+
         // A signed-in user can still arrive here from an emailed reset/verify
         // link — let that page load instead of bouncing them to billing or
         // onboarding, which would silently break the link.
@@ -876,6 +899,9 @@ export default function Shell({ children }) {
         { name: 'Document Manager', path: utilityNavPath('/documents', activeCompanyId), icon: FolderOpen      },
         { name: 'Follow Up',        path: utilityNavPath('/follow-up', activeCompanyId), icon: CheckCircle2, count: followUpCount },
         { name: 'AI Analysis',      path: utilityNavPath('/analysis',  activeCompanyId), icon: Sparkles       },
+        ...(user && user.role !== 'SUPER_ADMIN'
+          ? [{ name: 'Email Sync', path: '/email-sync', icon: Mail }]
+          : []),
         // Documents kept for the company's CLIENTS rather than for the company
         // itself (src/lib/clientCategories.ts). One entry, not the two client
         // modules: they are reached through the Individual / Company tabs inside.
@@ -898,6 +924,12 @@ export default function Shell({ children }) {
         // separate module rather than a second way to fill the same table.
         { name: 'Follow Up',   path: '/follow-up',           icon: CheckCircle2, count: followUpCount },
         { name: 'AI Analysis', path: '/analysis',            icon: Sparkles                         },
+        // Documents found in the person's connected mailbox, for review. The
+        // card that connects one lives on /profile, which no menu links to, so
+        // this row is how most people will find the feature at all.
+        ...(user && user.role !== 'SUPER_ADMIN'
+          ? [{ name: 'Email Sync', path: '/email-sync', icon: Mail }]
+          : []),
       ],
     },
     {

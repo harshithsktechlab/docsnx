@@ -9,7 +9,7 @@ import {
   OWNER_PROMPT_TASK, OWNER_SCHEMA_LINES, applyScanOwners, individualClientStanza,
   individualSourceKeys, loadScanOwnerContext,
 } from '@/lib/clients/scanOwners';
-import { processUpload, sweepStaleScanDirs } from '@/lib/documentProcessor';
+import { PdfPasswordError, processUpload, sweepStaleScanDirs } from '@/lib/documentProcessor';
 import { scanMultipleFiles } from '@/lib/ai';
 import { splitMixedSingleDocuments } from '@/lib/records/scanGrouping';
 import { AI_ERROR_MESSAGES, AI_ERROR_CODES } from '@/lib/aiKeyManager';
@@ -418,10 +418,28 @@ export async function POST(req) {
     const aiFiles = [];
     /** Files that held nothing any model could read, named for the reply. */
     const unreadableFiles = [];
+    /**
+     * PDFs that need a password this batch has no way to supply. They are LEFT
+     * OUT, not allowed to fail the scan: one locked bank statement used to turn
+     * a batch of fifteen into a generic "unexpected AI processing error" and
+     * lose the other fourteen. Named in the reply so the page can say which, and
+     * so the email import can move them to "add manually". The single-file upload
+     * form already asks for the password; Power Scan has no field for one.
+     */
+    const lockedFiles = [];
 
     for (const file of files) {
       // 1. Process upload (splits PDFs to page JPEGs, compresses images, extracts text from docs)
-      const pages = await processUpload(file);
+      let pages;
+      try {
+        pages = await processUpload(file);
+      } catch (e) {
+        if (e instanceof PdfPasswordError) {
+          lockedFiles.push(file.name);
+          continue;
+        }
+        throw e;
+      }
 
       // A file with nothing readable in it — a .docx of scans on a host without
       // LibreOffice, a TIFF that would not render. Its pages are skipped below;
@@ -528,9 +546,13 @@ export async function POST(req) {
 
     if (aiFiles.length === 0) {
       return NextResponse.json({
-        error: unreadableFiles.length > 0
-          ? `${unreadableFiles.join(', ')}: ${UNREADABLE_FILE_MESSAGE}`
-          : 'No pages extracted successfully',
+        error: lockedFiles.length > 0
+          ? `${lockedFiles.join(', ')}: ${lockedFiles.length === 1 ? 'this PDF is' : 'these PDFs are'} password-protected. `
+            + 'Scanning cannot read a locked PDF — add it from the Document Manager, which asks for the password.'
+          : unreadableFiles.length > 0
+            ? `${unreadableFiles.join(', ')}: ${UNREADABLE_FILE_MESSAGE}`
+            : 'No pages extracted successfully',
+        ...(lockedFiles.length > 0 ? { lockedFiles } : {}),
       }, { status: 400 });
     }
 
@@ -613,6 +635,8 @@ export async function POST(req) {
     return NextResponse.json({
       success: true,
       files: uploadedFiles,
+      // Present only when some PDF in the batch was locked and so left out.
+      ...(lockedFiles.length > 0 ? { lockedFiles } : {}),
       proposedRecords: result.proposedRecords,
       // Present only for a company that keeps client documents: the clients the
       // grid may offer as an owner, the document types ticked for each kind, and

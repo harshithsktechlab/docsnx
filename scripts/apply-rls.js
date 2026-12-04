@@ -45,6 +45,10 @@ const tenantScopedTables = [
   'emergency_contacts',
   'todos',
   'notifications',
+  // Email attachment sync (drizzle/0104): a person's mailbox link and the
+  // sender/subject/filename of what it found. Tenant-fenced like notifications.
+  'email_connections',
+  'email_candidates',
   'payments',
   // Vault. These hold wrapped key material and Drive pointers — a missing
   // policy here would let one tenant enumerate another's wrapped keys.

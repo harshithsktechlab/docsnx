@@ -2048,6 +2048,64 @@ export const userDevicesRelations = relations(userDevices, ({ one }) => ({
   tenant: one(tenants, { fields: [userDevices.tenantId], references: [tenants.id] }),
 }));
 
+/**
+ * A person's connected mailbox (drizzle/0104). Per USER, not per workspace —
+ * Drive belongs to the tenant, a mailbox belongs to a person. `refreshToken` is
+ * encryptField() ciphertext. `cursorAt` is the "mail since" watermark shared by
+ * the hourly job and the on-login catch-up.
+ */
+export const emailConnections = pgTable("email_connections", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  /** Workspace the approved files upload into. NULL = the personal workspace. */
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'set null' }),
+  provider: varchar("provider", { length: 16 }).notNull(), // 'gmail' | 'outlook'
+  accountEmail: varchar("account_email", { length: 320 }).notNull(),
+  refreshToken: text("refresh_token").notNull(),
+  status: varchar("status", { length: 16 }).default('active').notNull(), // active | needs_reauth
+  cursorAt: timestamp("cursor_at", { withTimezone: true }).notNull(),
+  lastSyncAt: timestamp("last_sync_at", { withTimezone: true }),
+  lastError: text("last_error"),
+  dailyDigestEnabled: boolean("daily_digest_enabled").default(true).notNull(),
+  lastDigestAt: timestamp("last_digest_at", { withTimezone: true }),
+  /** The person was last in the app / review list. The daily push skips them. */
+  lastOpenedAt: timestamp("last_opened_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  userProviderAcctUq: uniqueIndex("email_connections_user_provider_acct_uq").on(t.userId, t.provider, t.accountEmail),
+  statusIdx: index("email_connections_status_idx").on(t.status),
+}));
+
+/**
+ * One attachment found in a connected mailbox (drizzle/0104). Metadata ONLY —
+ * never a body, snippet or attachment bytes; those are fetched from the provider
+ * on demand once the user approves the import.
+ */
+export const emailCandidates = pgTable("email_candidates", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  connectionId: uuid("connection_id").references(() => emailConnections.id, { onDelete: 'cascade' }).notNull(),
+  providerMessageId: varchar("provider_message_id", { length: 255 }).notNull(),
+  providerAttachmentId: varchar("provider_attachment_id", { length: 1024 }).notNull(),
+  senderEmail: varchar("sender_email", { length: 320 }),
+  subject: text("subject"),
+  filename: varchar("filename", { length: 500 }).notNull(),
+  mime: varchar("mime", { length: 255 }),
+  sizeBytes: integer("size_bytes"),
+  receivedAt: timestamp("received_at", { withTimezone: true }).notNull(),
+  status: varchar("status", { length: 16 }).default('pending').notNull(), // pending | dismissed | imported | failed
+  note: text("note"),
+  digestNotifiedAt: timestamp("digest_notified_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  attachmentUq: uniqueIndex("email_candidates_attachment_uq").on(t.connectionId, t.providerMessageId, sql`md5(${t.providerAttachmentId})`),
+  userStatusIdx: index("email_candidates_user_status_idx").on(t.userId, t.status, t.receivedAt),
+}));
+
 // ─── 6 Additional High-Value Enterprise Record Vaults ────────────────────────
 
 

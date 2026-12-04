@@ -190,6 +190,12 @@ export const ACTIONS = {
      */
     operator_inspect: 'google_drive.operator_inspect',
   },
+  /** A person linked or unlinked a mailbox for attachment sync. */
+  email_sync: {
+    connect: 'email_sync.connect',
+    disconnect: 'email_sync.disconnect',
+    import: 'email_sync.import',
+  },
   backup: { restore: 'backup.restore' },
   whatsapp: {
     config_updated: 'whatsapp.config_updated',
@@ -501,6 +507,7 @@ const ENTITY_LABELS: Record<string, string> = {
   tenant: 'Account',
   auth: 'Sign-in',
   google_drive: 'Google Drive',
+  email_sync: 'Email sync',
   backup: 'Backup',
   whatsapp: 'WhatsApp',
   smtp: 'Email (SMTP)',

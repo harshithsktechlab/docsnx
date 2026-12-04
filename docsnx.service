@@ -47,7 +47,6 @@ LoadCredentialEncrypted=GOOGLE_CLIENT_SECRET:/etc/docsnx/credentials/GOOGLE_CLIE
 LoadCredentialEncrypted=RAZORPAY_KEY_SECRET:/etc/docsnx/credentials/RAZORPAY_KEY_SECRET.cred
 LoadCredentialEncrypted=RAZORPAY_WEBHOOK_SECRET:/etc/docsnx/credentials/RAZORPAY_WEBHOOK_SECRET.cred
 LoadCredentialEncrypted=FIREBASE_SERVICE_ACCOUNT:/etc/docsnx/credentials/FIREBASE_SERVICE_ACCOUNT.cred
-LoadCredentialEncrypted=AZURE_STORAGE_CONNECTION_STRING:/etc/docsnx/credentials/AZURE_STORAGE_CONNECTION_STRING.cred
 LoadCredentialEncrypted=NOTIFICATION_SERVICE_API_KEY:/etc/docsnx/credentials/NOTIFICATION_SERVICE_API_KEY.cred
 
 # Bind loopback only; nginx terminates TLS and proxies to 127.0.0.1:3005.

@@ -1301,7 +1301,7 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
     ],
 
     demat_trading_documents: [
-      { fieldKey: 'demat_account_number', fieldLabel: 'Demat Account Number', dataType: 'text', isPii: true, isRequired: true },
+      { fieldKey: 'demat_account_number', fieldLabel: 'Demat Account Number', dataType: 'text', isPii: true },
       { fieldKey: 'depository', fieldLabel: 'Depository', dataType: 'text', isPii: false },
       { fieldKey: 'depository_participant', fieldLabel: 'Depository Participant', dataType: 'text', isPii: false },
       { fieldKey: 'broker_name', fieldLabel: 'Broker Name', dataType: 'text', isPii: false },

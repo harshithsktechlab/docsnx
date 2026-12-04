@@ -2,7 +2,6 @@ import PDFDocument from 'pdfkit';
 import { db } from './db';
 import { tenants, systemConfigs, payments, subscriptionPlans, addons } from '../db/schema';
 import { eq } from 'drizzle-orm';
-import { uploadToAzureBlob } from './azureBlob';
 
 export async function generateInvoiceBuffer(paymentId: string): Promise<{ buffer: Buffer; fileName: string; payment: any; tenant: any } | null> {
   try {
@@ -105,22 +104,6 @@ export async function generateInvoiceBuffer(paymentId: string): Promise<{ buffer
     });
   } catch (error) {
     console.error("Error generating invoice buffer:", error);
-    return null;
-  }
-}
-
-export async function generateAndUploadInvoice(paymentId: string): Promise<string | null> {
-  try {
-    const invoiceData = await generateInvoiceBuffer(paymentId);
-    if (!invoiceData) return null;
-    
-    const { buffer, fileName } = invoiceData;
-    const file = new File([buffer as any], fileName, { type: 'application/pdf' });
-    const url = await uploadToAzureBlob(file, fileName);
-    
-    return url;
-  } catch (error) {
-    console.error("Error generating and uploading invoice:", error);
     return null;
   }
 }

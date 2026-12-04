@@ -72,6 +72,7 @@ import { mapPairForOwner, noteMessage } from '@/lib/clients/ownerCategory';
 import { sourceKeyOf } from '@/lib/clientCategories';
 import { utilityNavPath } from '@/lib/moduleRegistry';
 import { takePendingFiles, pendingFileCount, onPendingFiles } from '@/lib/pendingUpload';
+import { takeEmailImport, importStem } from '@/lib/emailImportHandoff';
 import { chunkBySavePages } from '@/lib/records/saveChunks';
 
 
@@ -675,6 +676,63 @@ export default function BulkScanPage() {
     return onPendingFiles(() => receivePendingRef.current());
   }, []);
 
+  /**
+   * ── ATTACHMENTS FROM THE EMAIL REVIEW LIST ────────────────────────────────
+   * `/email-sync` downloads the ones the person ticked and leaves them in
+   * `emailImportHandoff`; they enter here exactly as if they had been dropped on
+   * the page, so the usual scan, category review and save all apply unchanged.
+   * The candidate ids are remembered so a successful save can mark them imported
+   * (below). Read-and-clear, so StrictMode's second mount finds nothing.
+   */
+  const emailImportRef = useRef([]);
+  /**
+   * Power Scan left these PDFs out because they are password-protected. For an
+   * attachment that came from email, move it to the list's "add manually" part
+   * (so it is not offered again) and make sure it is not later marked imported.
+   */
+  const reportLockedFromEmail = (names) => {
+    if (!Array.isArray(names) || names.length === 0) return;
+    const locked = new Set(names.map((n) => importStem(n)));
+    const hit = emailImportRef.current.filter((i) => locked.has(importStem(i.name)));
+    if (!hit.length) return;
+    emailImportRef.current = emailImportRef.current.filter((i) => !locked.has(importStem(i.name)));
+    fetch('/api/email-sync/failed', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: hit.map((i) => i.id) }),
+    }).catch(() => {});
+  };
+  useEffect(() => {
+    const handed = takeEmailImport();
+    if (!handed || handed.length === 0) return;
+    emailImportRef.current = handed.map((h) => ({ id: h.id, name: h.file.name }));
+    addFiles(handed.map((h) => h.file));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * Once something from the batch is saved, tell the email list those
+   * attachments are done so they stop being offered. Only files still in the
+   * batch count — one the person removed before scanning stays on the list.
+   * Matched by name stem because a photo may have been re-encoded (.heic → .jpg).
+   */
+  useEffect(() => {
+    if (status !== 'completed') return;
+    const items = emailImportRef.current;
+    if (!items.length || !saveResults.some((r) => r.success)) return;
+    const present = new Set(filesRef.current.map((f) => importStem(f.name)));
+    const ids = items.filter((i) => present.has(importStem(i.name))).map((i) => i.id);
+    emailImportRef.current = [];
+    if (!ids.length) return;
+    fetch('/api/email-sync/imported', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    }).catch(() => {});
+  }, [status, saveResults]);
+
   const removeFile = (index) => {
     setFiles(prev => prev.filter((_, i) => i !== index));
   };
@@ -813,6 +871,14 @@ export default function BulkScanPage() {
           setScanFieldSpecs(json.fieldSpecs || null);
           setRecordErrors({});
           setStatus('verification');
+          if (Array.isArray(json.lockedFiles) && json.lockedFiles.length > 0) {
+            toast.warning(
+              `${json.lockedFiles.join(', ')} ${json.lockedFiles.length === 1 ? 'is a password-protected PDF and was' : 'are password-protected PDFs and were'} `
+              + 'left out of this scan. Add them from the Document Manager, which asks for the password.',
+              { duration: 15000 },
+            );
+            reportLockedFromEmail(json.lockedFiles);
+          }
           return;
         }
 
@@ -843,6 +909,18 @@ export default function BulkScanPage() {
 
       // `files` deliberately survives this, so Retry costs no re-selection —
       // which on a phone means not walking back through the gallery picker.
+      const lockedNames = outcome.json?.lockedFiles;
+      if (Array.isArray(lockedNames) && lockedNames.length > 0) {
+        // Nothing in the batch could be read. Retrying the same files would fail
+        // the same way, so take the locked ones off the list rather than offer
+        // a Retry that cannot work.
+        const gone = new Set(lockedNames.map((n) => importStem(n)));
+        setFiles((prev) => prev.filter((f) => !gone.has(importStem(f.name))));
+        reportLockedFromEmail(lockedNames);
+        toast.error(scanErrorMessage(outcome), { duration: 15000 });
+        setStatus('upload');
+        return;
+      }
       toast.error(scanErrorMessage(outcome), {
         duration: 10000,
         action: { label: 'Retry', onClick: () => startScan() },

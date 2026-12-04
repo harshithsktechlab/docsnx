@@ -26,6 +26,7 @@ import { clientGetMe } from '@/lib/clientAuth';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { PasswordInput } from '@/components/ui/password-input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -550,9 +551,9 @@ export default function PasswordsPage() {
 
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="password">Password *</Label>
-                <Input
+                <PasswordInput
                   id="password"
-                  type="text"
+                  autoComplete="new-password"
                   placeholder="SecretPassword123"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -1025,8 +1026,9 @@ export default function PasswordsPage() {
 
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="editPassword">Password *</Label>
-                  <Input
+                  <PasswordInput
                     id="editPassword"
+                    autoComplete="new-password"
                     value={editPassword}
                     onChange={(e) => setEditPassword(e.target.value)}
                     disabled={editSaving}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Run docsnx daily email-sync digest
+
+[Timer]
+# 12:30 UTC = 18:00 IST. An evening run, because the digest is for people who
+# have NOT opened the app that day — a morning run could only ever say
+# "overnight". Anyone who was in the app in the last 12 hours is skipped.
+OnCalendar=*-*-* 12:30:00
+Persistent=true
+Unit=docsnx-emailsync-digest.service
+
+[Install]
+WantedBy=timers.target

@@ -5,7 +5,6 @@ import { getUserFromRequest } from '@/lib/auth';
 import { createOrder, getPublicKeyId } from '@/lib/razorpay';
 import { eq } from 'drizzle-orm';
 import { loadRedeemableDiscount, computeAmountSaved } from '@/lib/discountPricing';
-import { generateAndUploadInvoice } from '@/lib/invoiceGenerator';
 import { applyPlanToTenant, adjustTenantCredits } from '@/lib/planProvisioning';
 import { ACTIONS, auditSentence } from '@/lib/audit';
 import { CREDIT_REASONS } from '@/lib/creditLedger';
@@ -338,12 +337,7 @@ export async function POST(req: Request) {
         }
       }
 
-      // 3. Generate Invoice
-      const invoiceUrl = await generateAndUploadInvoice(paymentId);
-      if (invoiceUrl) {
-        await db.update(payments).set({ invoiceUrl }).where(eq(payments.id, paymentId));
-      }
-
+      // Invoices are built on demand by /api/payments/[id]/invoice; nothing is stored.
       return NextResponse.json({ success: true, bypassPayment: true });
     }
 

@@ -4,7 +4,6 @@ import { payments, tenants, tenantAddons, subscriptionPlans, addons, invoices } 
 import { getUserFromRequest } from '@/lib/auth';
 import { verifyPaymentSignature } from '@/lib/razorpay';
 import { eq, and, inArray } from 'drizzle-orm';
-import { generateAndUploadInvoice } from '@/lib/invoiceGenerator';
 import { creditBalanceDelta, recordCreditMovement } from '@/lib/planProvisioning';
 import { CREDIT_REASONS, planCreditGrant } from '@/lib/creditLedger';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
@@ -362,17 +361,7 @@ export async function POST(req: Request) {
       }
     });
 
-    // Generate Invoice
-    try {
-      const invoiceUrl = await generateAndUploadInvoice(payment.id);
-      if (invoiceUrl) {
-        await db.update(payments).set({ invoiceUrl }).where(eq(payments.id, payment.id));
-      } else {
-        console.error('Invoice not created for payment', payment.id, razorpay_order_id);
-      }
-    } catch (invErr) {
-      console.error('Invoice generation failed:', invErr);
-    }
+    // Invoices are built on demand by /api/payments/[id]/invoice; nothing is stored.
 
     return NextResponse.json({
       success: true,

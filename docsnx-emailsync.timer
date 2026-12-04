@@ -1,0 +1,13 @@
+[Unit]
+Description=Run docsnx email attachment sync hourly
+
+[Timer]
+# Hourly, a few minutes past so it never lands on the same second as the other
+# jobs. Persistent so a reboot straddling the hour does not skip a read — the
+# per-mailbox cursor catches up from where it stopped anyway.
+OnCalendar=*-*-* *:07:00
+Persistent=true
+Unit=docsnx-emailsync.service
+
+[Install]
+WantedBy=timers.target

@@ -34,7 +34,7 @@ export const metadata = {
   description: 'How HSK Tech Lab Pvt. Ltd. collects, uses and protects information on DocsNX.',
 };
 
-const LAST_UPDATED = 'September 2026';
+const LAST_UPDATED = 'December 2026';
 
 /* ── typography helpers ─────────────────────────────────────────────────── */
 
@@ -320,6 +320,20 @@ export default function PrivacyPolicy() {
                 DocsNX does not use Google user data to develop, improve, or train generalized artificial intelligence (AI) or machine learning (ML) models.
               </P>
               <P>Data obtained through Google APIs is used solely to provide user-requested functionality within the DocsNX platform.</P>
+              <P>
+                <strong>Email attachment sync (Gmail and Outlook).</strong> If you choose to connect a Gmail or Outlook mailbox, DocsNX reads only the
+                subject line, the sender&rsquo;s email address and the names, types and sizes of attachments. DocsNX does not read the text of your
+                messages. An attachment is downloaded only after you select it and confirm, and is then handled like any document you upload yourself.
+                Only the sender, subject and attachment name are kept, to show you the review list; they are removed when you disconnect the mailbox
+                and are otherwise deleted after 90 days once handled.
+              </P>
+              <P>
+                Mailbox access is requested through Google&rsquo;s <em>Gmail read-only</em> permission and Microsoft&rsquo;s <em>Mail.Read</em> permission, which
+                are the narrowest permissions those providers offer that allow attachments to be downloaded. DocsNX limits itself to the use described above.
+                Email data is never sold, used for advertising, or used to train AI or machine-learning models, and is not read by DocsNX staff. Documents
+                you approve are processed by DocsNX&rsquo;s document-reading service solely to categorise them for you. You can disconnect at any time from
+                your Profile.
+              </P>
             </Section>
 
             <Section id="s7" title="7. Document Storage and Technical Processing">
