@@ -16,6 +16,9 @@ import { checkStorageLimit } from '@/lib/storage';
 import { notifyStoragePressure } from '@/lib/storageNotifications';
 import { getDefaultPlan } from '@/lib/planProvisioning';
 import { hasDriveFileScope, refreshDriveQuotaIfStale } from '@/lib/googleDrive';
+import { hasOneDriveFileScope, parseOneDriveTokens } from '@/lib/oneDrive';
+import { findConnection } from '@/lib/storageDrives/connections';
+import { refreshConnectionQuotaIfStale } from '@/lib/storageDrives/quota';
 import { serverError } from '@/lib/routeError';
 import { avatarUrl } from '@/lib/avatarImage';
 import { loadAppLogoVersion } from '@/lib/appLogo';
@@ -116,7 +119,18 @@ export async function GET(req: Request) {
       // per navigation. It is awaited rather than fired and forgotten: the
       // previous version discarded the result entirely, which is why the meter
       // has always shown plan bytes for a Drive tenant.
-      if (safeUser.tenant.googleDriveEnabled && safeUser.tenant.googleDriveTokens) {
+      if (safeUser.tenant.personalStorageProvider === 'onedrive') {
+        // Personal writes to OneDrive: that is the drive measured, and the one
+        // that can need reconnecting. The Google grant, if still held for older
+        // files, is not what new bytes go to.
+        const oneDrive = await findConnection(safeUser.tenant.id, null, 'onedrive');
+        if (oneDrive?.tokens && oneDrive.enabled) {
+          driveNeedsReconnect = oneDrive.status === 'needs_reauth'
+            || !hasOneDriveFileScope(parseOneDriveTokens(oneDrive.tokens));
+          await refreshConnectionQuotaIfStale(safeUser.tenant.id, oneDrive);
+          storageData = await checkStorageLimit(safeUser.tenant.id, 0);
+        }
+      } else if (safeUser.tenant.googleDriveEnabled && safeUser.tenant.googleDriveTokens) {
         driveNeedsReconnect = !hasDriveFileScope(safeUser.tenant.googleDriveTokens);
         await refreshDriveQuotaIfStale(safeUser.tenant);
         storageData = await checkStorageLimit(safeUser.tenant.id, 0);
@@ -262,6 +276,8 @@ export async function GET(req: Request) {
 
     return NextResponse.json({
       success: true,
+      // Differs for every login, so the browser can tell a new one from a reload.
+      sessionIssuedAt: user.sessionIssuedAt ?? null,
       memberships: seats.filter((s) => s.status === 'active'),
       pendingInvites: seats.filter((s) => s.status === 'pending'),
       user: {

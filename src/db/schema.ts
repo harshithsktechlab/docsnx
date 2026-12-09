@@ -111,6 +111,14 @@ export const tenants = pgTable("tenants", {
   // grant landed on the account they intended.
   googleAccountEmail: varchar("google_account_email", { length: 255 }),
   /**
+   * Which drive the PERSONAL workspace writes new files to (drizzle/0106):
+   * 'google_drive' = the grant on this row, 'onedrive' = the Personal row in
+   * `storage_connections`. Only decides where NEW objects go — each stored
+   * object's file reference records its own drive (see storageDrives/fileRef.ts),
+   * so switching never strands older documents.
+   */
+  personalStorageProvider: varchar("personal_storage_provider", { length: 16 }).default('google_drive').notNull(),
+  /**
    * The tenant's MEASURED Google Drive consumption, last time we read it.
    *
    * Cached here rather than fetched per request because the super admin's
@@ -602,6 +610,13 @@ export const companies = pgTable("companies", {
   name: varchar("name", { length: 255 }).notNull(),
   /** The company's own folder under `DocsNX_Data/business/`. Cached like the tenant's. */
   driveFolderId: varchar("drive_folder_id", { length: 128 }),
+  /**
+   * Where this company's files go (drizzle/0106). 'personal' = "same as
+   * Personal": whatever drive Personal writes to, in this company's sub-folder.
+   * 'own' = the company has its own drive, `storage_provider` of it.
+   */
+  storageSource: varchar("storage_source", { length: 16 }).default('personal').notNull(),
+  storageProvider: varchar("storage_provider", { length: 16 }),
   isActive: boolean("is_active").default(true).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
@@ -978,7 +993,11 @@ export const documents = pgTable("documents", {
    */
   categoryModuleKey: varchar("category_module_key", { length: 60 }),
   categoryDocumentKey: varchar("category_document_key", { length: 60 }),
-  /** Drive's API takes file IDs; a URL cannot fetch, update or trash a file. */
+  /**
+   * Drive's API takes file IDs; a URL cannot fetch, update or trash a file.
+   * A plain id is on the tenant's own Google grant; `c:<connectionId>:<id>` is on
+   * a `storage_connections` drive — see src/lib/storageDrives/fileRef.ts.
+   */
   fileDriveId: varchar("file_drive_id", { length: 128 }),
   /** The category's JSON store on Drive, denormalised from vault_json_files. */
   jsonDriveId: varchar("json_drive_id", { length: 128 }),
@@ -2058,7 +2077,10 @@ export const emailConnections = pgTable("email_connections", {
   id: uuid("id").primaryKey().defaultRandom(),
   tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
   userId: uuid("user_id").references(() => users.id, { onDelete: 'cascade' }).notNull(),
-  /** Workspace the approved files upload into. NULL = the personal workspace. */
+  /**
+   * The mailbox's main workspace. NULL = the personal workspace. Further
+   * workspaces it may save into are rows in `emailConnectionShares`.
+   */
   companyId: uuid("company_id").references(() => companies.id, { onDelete: 'set null' }),
   provider: varchar("provider", { length: 16 }).notNull(), // 'gmail' | 'outlook'
   accountEmail: varchar("account_email", { length: 320 }).notNull(),
@@ -2076,6 +2098,21 @@ export const emailConnections = pgTable("email_connections", {
 }, (t) => ({
   userProviderAcctUq: uniqueIndex("email_connections_user_provider_acct_uq").on(t.userId, t.provider, t.accountEmail),
   statusIdx: index("email_connections_status_idx").on(t.status),
+}));
+
+/**
+ * One more workspace a mailbox saves into (drizzle/0105): how a business uses
+ * the same mailbox as Personal without a second token or a second list.
+ */
+export const emailConnectionShares = pgTable("email_connection_shares", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  connectionId: uuid("connection_id").references(() => emailConnections.id, { onDelete: 'cascade' }).notNull(),
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'cascade' }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  connCompanyUq: uniqueIndex("email_connection_shares_conn_company_uq").on(t.connectionId, t.companyId),
 }));
 
 /**
@@ -2104,6 +2141,35 @@ export const emailCandidates = pgTable("email_candidates", {
 }, (t) => ({
   attachmentUq: uniqueIndex("email_candidates_attachment_uq").on(t.connectionId, t.providerMessageId, sql`md5(${t.providerAttachmentId})`),
   userStatusIdx: index("email_candidates_user_status_idx").on(t.userId, t.status, t.receivedAt),
+}));
+
+/**
+ * An extra storage drive (drizzle/0106): OneDrive for Personal, or a company's
+ * own Google Drive / OneDrive. The tenant's original Google grant is NOT here —
+ * it stays on `tenants` and is the "NULL connection" everywhere.
+ *
+ * `tokens` is encryptField() ciphertext. It goes NULL on disconnect when stored
+ * objects still point at the row, so the reconnect message can name the drive.
+ */
+export const storageConnections = pgTable("storage_connections", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  /** NULL = the Personal workspace. */
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'cascade' }),
+  provider: varchar("provider", { length: 16 }).notNull(), // 'google_drive' | 'onedrive'
+  tokens: text("tokens"),
+  accountEmail: varchar("account_email", { length: 320 }),
+  rootFolderId: varchar("root_folder_id", { length: 128 }),
+  enabled: boolean("enabled").default(true).notNull(),
+  status: varchar("status", { length: 16 }).default('active').notNull(), // active | needs_reauth | disconnected
+  usageBytes: bigint("usage_bytes", { mode: 'number' }),
+  limitBytes: bigint("limit_bytes", { mode: 'number' }),
+  quotaCheckedAt: timestamp("quota_checked_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  personalUq: uniqueIndex("storage_connections_personal_uq").on(t.tenantId, t.provider).where(sql`company_id IS NULL`),
+  companyUq: uniqueIndex("storage_connections_company_uq").on(t.tenantId, t.companyId, t.provider).where(sql`company_id IS NOT NULL`),
 }));
 
 // ─── 6 Additional High-Value Enterprise Record Vaults ────────────────────────

@@ -182,7 +182,9 @@ export async function listGmail(auth: ConnectionAuth, since: Date): Promise<List
   let pageToken: string | undefined;
   do {
     const url = `${API}/messages?q=${encodeURIComponent(q)}&maxResults=100&fields=${encodeURIComponent(GMAIL_LIST_FIELDS)}${pageToken ? `&pageToken=${pageToken}` : ''}`;
-    const j = await (await providerFetch(url, { accessToken })).json();
+    const res = await providerFetch(url, { accessToken });
+    // With a `fields` mask, "no matching mail" is a 204 with an empty body.
+    const j = res.status === 204 ? {} as { messages?: { id: string }[]; nextPageToken?: string } : await res.json();
     for (const m of j.messages ?? []) ids.push(m.id);
     pageToken = j.nextPageToken;
   } while (pageToken && ids.length < MAX_LIST_IDS);

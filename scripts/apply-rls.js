@@ -49,6 +49,11 @@ const tenantScopedTables = [
   // sender/subject/filename of what it found. Tenant-fenced like notifications.
   'email_connections',
   'email_candidates',
+  // Which further workspaces a mailbox saves into (drizzle/0105).
+  'email_connection_shares',
+  // Extra storage drives — OneDrive and per-company drives (drizzle/0106).
+  // Holds encrypted OAuth tokens, so a missing policy would be a credential leak.
+  'storage_connections',
   'payments',
   // Vault. These hold wrapped key material and Drive pointers — a missing
   // policy here would let one tenant enumerate another's wrapped keys.

@@ -63,3 +63,13 @@ export class AttachmentUnavailableError extends Error {
 }
 
 export const UNAVAILABLE_NOTE = 'Unable to download this document — add it manually.';
+
+/** Every locked-PDF note starts with this, whichever wording the row was saved with. */
+const LOCKED_PREFIX = 'Password-protected PDF';
+
+export const LOCKED_NOTE = `${LOCKED_PREFIX} — you will be asked for its password.`;
+
+/** Is this "add manually" row a locked PDF, which the person can still save? */
+export function isLockedNote(note: string | null | undefined): boolean {
+  return Boolean(note?.startsWith(LOCKED_PREFIX));
+}

@@ -59,6 +59,7 @@
  * `tenant_encryption_keys` — the tenant keeps existing, and so does the other
  * half of its data, which is sealed under that key.
  */
+import { releaseCompanyMailboxes } from '@/lib/emailSync/shares';
 import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { db, withTenant } from '@/lib/db';
 import {
@@ -86,8 +87,11 @@ import {
   deleteDriveFile,
   escapeDriveQueryValue,
   getTenantDriveClient,
+  findFolderPath,
+  findVaultRoot,
 } from '@/lib/googleDrive';
 import { FOLDER_BUSINESS, FOLDER_PERSONAL } from '@/lib/vault/vaultNaming';
+import { purgeExtraDrives } from '@/lib/storageDrives/erasure';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { isUnpaidTrial } from '@/lib/trial';
 
@@ -204,68 +208,6 @@ export const WORKSPACE_TABLES = [
    ══════════════════════════════════════════════════════════════════════════ */
 
 /**
- * Walks a folder path WITHOUT creating anything, returning null if any segment
- * is missing.
- *
- * `ensureFolderPath` is the usual way to resolve one of these and is exactly
- * wrong here, for the same reason `accountErasure.ts` refuses `ensureDriveFolder`:
- * its last resort is `files.create`, so during an erasure it would create a fresh
- * empty folder in the Drive of someone who just asked us to delete one — and then
- * delete that, reporting success while the real subtree stayed put.
- */
-async function findFolderPath(
-  drive: any,
-  rootId: string,
-  segments: readonly string[],
-): Promise<string | null> {
-  let parentId = rootId;
-  for (const segment of segments) {
-    try {
-      const { data } = await drive.files.list({
-        q: `mimeType='${FOLDER_MIME_TYPE}' and name='${escapeDriveQueryValue(segment)}' `
-          + `and '${parentId}' in parents and trashed=false`,
-        fields: 'files(id)',
-        spaces: 'drive',
-        pageSize: 1,
-      });
-      const found = data?.files?.[0]?.id;
-      if (!found) return null;
-      parentId = found;
-    } catch {
-      return null;
-    }
-  }
-  return parentId;
-}
-
-/** The tenant's /DocsNX_Data folder, found not created. Mirrors accountErasure. */
-async function findVaultRoot(
-  drive: any,
-  cachedFolderId: string | null | undefined,
-): Promise<string | null> {
-  if (cachedFolderId) {
-    try {
-      const { data } = await drive.files.get({ fileId: cachedFolderId, fields: 'id, trashed' });
-      if (data?.id) return data.id;
-    } catch {
-      // Gone, trashed for good, or a dead grant — fall through to the search.
-    }
-  }
-  try {
-    const { data } = await drive.files.list({
-      q: `mimeType='${FOLDER_MIME_TYPE}' and name='${escapeDriveQueryValue(DRIVE_FOLDER_NAME)}' `
-        + 'and trashed=false',
-      fields: 'files(id)',
-      spaces: 'drive',
-      pageSize: 1,
-    });
-    return data?.files?.[0]?.id ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Permanently deletes ONE workspace's subtree from the tenant's Drive.
  *
  * `DocsNX_Data/Personal` or `DocsNX_Data/Business/<companyId>` — the same two
@@ -284,6 +226,13 @@ export async function purgeWorkspaceDrive(
 ): Promise<{ folderDeleted: boolean; failures: string[] }> {
   const result = { folderDeleted: false, failures: [] as string[] };
   const label = companyId ? `company ${companyId}` : 'the personal workspace';
+
+  // Drives held in storage_connections (OneDrive, a company's own drive). The
+  // workspace's files may be on any of them, so this runs whatever the Google
+  // grant below does.
+  const extra = await purgeExtraDrives(tenant.id, { companyId });
+  result.folderDeleted = extra.folderDeleted;
+  result.failures.push(...extra.failures);
 
   try {
     const client = getTenantDriveClient(tenant.id, tenant.googleDriveTokens);
@@ -650,6 +599,8 @@ export async function eraseCompanyWorkspace(
   outcome.rows = await eraseWorkspaceRows(tenantId, companyId);
 
   // ── 5. The company itself, and its cascades ──────────────────────────────
+  // Mailboxes first: their company_id is SET NULL, which would mean Personal.
+  await releaseCompanyMailboxes(tenantId, companyId);
   await withTenant(tenantId, (tx) => tx
     .delete(companies)
     .where(and(eq(companies.id, companyId), eq(companies.tenantId, tenantId))));

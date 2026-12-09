@@ -333,6 +333,10 @@ export default function DocumentsPage() {
    * the save.
    */
   const pdfPasswordRef = useRef({ file: null, password: '' });
+  /** `{ id, file }` while the form holds an attachment sent by Email Sync. */
+  const emailUploadRef = useRef(null);
+  /** That attachment, until its automatic scan has been started. */
+  const [emailScanFile, setEmailScanFile] = useState(null);
   /** The OCR picked the holder, so the field says so rather than looking chosen. */
   const [holderFromScan, setHolderFromScan] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -1226,6 +1230,7 @@ export default function DocumentsPage() {
       autoTitleRef.current = seeded.trim();
       uploadFields.setValue(TITLE_KEY, seeded);
     }
+    return chosen;
   };
 
   // Files picked with the one Upload button on another page (or on this one,
@@ -1243,6 +1248,12 @@ export default function DocumentsPage() {
     // No reset: the same as re-picking in the form's own dropzone.
     setShowAddForm(true);
     const attached = attachPickedFiles(picked);
+    if (hint?.emailCandidateId) {
+      const chosen = await attached;
+      if (!chosen) return;
+      emailUploadRef.current = { id: hint.emailCandidateId, file: chosen };
+      setEmailScanFile(chosen);
+    }
     if (hint?.categoryId) {
       // After the attach, which disarms any read waiting on the PREVIOUS file.
       // A file the form refused (wrong type, too big) has nothing to file.
@@ -1260,6 +1271,29 @@ export default function DocumentsPage() {
     receivePendingRef.current();
     return onPendingFiles(() => receivePendingRef.current());
   }, []);
+
+  // A locked attachment sent over by Email Sync: start the scan once, so the
+  // password prompt opens without a second click. Waits for the categories —
+  // the scan's answer is matched against them.
+  useEffect(() => {
+    if (!emailScanFile || file !== emailScanFile || !categoriesLoaded || aiScanning) return;
+    setEmailScanFile(null);
+    handleAiScan();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [emailScanFile, file, categoriesLoaded, aiScanning]);
+
+  /** The saved file came from the mailbox: take it off the Email Sync list. */
+  const settleEmailUpload = (saved) => {
+    const from = emailUploadRef.current;
+    if (!from || from.file !== saved) return;
+    emailUploadRef.current = null;
+    fetch('/api/email-sync/imported', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: [from.id] }),
+    }).then(() => window.dispatchEvent(new Event('docsnx:email-sync-changed'))).catch(() => {});
+  };
 
   /**
    * The replacement file on the edit modal. Same allowlist as the add form —
@@ -1518,6 +1552,7 @@ export default function DocumentsPage() {
             ? `Saved as “${json.document?.title || name}”`
             : answer === 'replace' ? 'Document replaced' : 'Document uploaded',
         );
+        settleEmailUpload(file);
         closeAddForm();
         fetchDocuments();
       } else if (!toastStorageError(res, json)) {
@@ -1553,6 +1588,8 @@ export default function DocumentsPage() {
     setFile(null);
     setCapturedPages(0);
     pdfPasswordRef.current = { file: null, password: '' };
+    emailUploadRef.current = null;
+    setEmailScanFile(null);
     setFileError('');
     setAiError('');
     setAiMessage('');
@@ -2609,7 +2646,7 @@ export default function DocumentsPage() {
                 title={clientDoc.json.title}
                 searchText={clientDoc.json.searchText}
                 usageIds={clientDoc.json.usageIds}
-                onSaved={() => { setClientDoc(null); closeAddForm(); fetchDocuments(); }}
+                onSaved={() => { settleEmailUpload(clientDoc.file); setClientDoc(null); closeAddForm(); fetchDocuments(); }}
                 onChooseOwn={() => { setClientDoc(null); skipOwnerRef.current = true; handleAiScan(); }}
                 onUseNormalForm={() => setClientDoc(null)}
               />

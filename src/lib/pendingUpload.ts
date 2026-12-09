@@ -25,10 +25,17 @@
  *   read        read the file against it straight away (the user said Yes to
  *               the AI's category). False for the module's Other, which has no
  *               fields worth guessing at.
+ *
+ * Or set by Email Sync, when the user says Yes to saving a locked attachment:
+ *
+ *   emailCandidateId  the mail row the file came from. The form starts the AI
+ *                     scan itself (which asks for the password) and settles the
+ *                     row once the document is saved.
  */
 export interface PendingUploadHint {
-  categoryId: string;
-  read: boolean;
+  categoryId?: string;
+  read?: boolean;
+  emailCandidateId?: string;
 }
 
 let pending: File[] | null = null;

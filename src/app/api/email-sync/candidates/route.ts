@@ -3,6 +3,9 @@ import { and, desc, eq, inArray } from 'drizzle-orm';
 import { withTenant } from '@/lib/db';
 import { emailCandidates, emailConnections } from '@/db/schema';
 import { authorizeEmailSync } from '@/lib/emailSync/routeAuth';
+import { accessibleCompanies, hasPersonalAccess } from '@/lib/auth';
+import { loadShares } from '@/lib/emailSync/shares';
+import { destinationsOf } from '@/lib/emailSync/destinations';
 import { serverError } from '@/lib/routeError';
 
 export const dynamic = 'force-dynamic';
@@ -20,10 +23,10 @@ export async function GET(req: Request) {
   const { user } = a;
   try {
     const now = new Date();
-    const data = await withTenant(user.tenantId, async (tx) => {
+    const { data, shares } = await withTenant(user.tenantId, async (tx) => {
       await tx.update(emailConnections).set({ lastOpenedAt: now })
         .where(and(eq(emailConnections.userId, user.id), eq(emailConnections.tenantId, user.tenantId)));
-      return tx
+      const data = await tx
         .select({
           id: emailCandidates.id,
           senderEmail: emailCandidates.senderEmail,
@@ -34,6 +37,7 @@ export async function GET(req: Request) {
           receivedAt: emailCandidates.receivedAt,
           status: emailCandidates.status,
           note: emailCandidates.note,
+          connectionId: emailConnections.id,
           companyId: emailConnections.companyId,
           accountEmail: emailConnections.accountEmail,
           provider: emailConnections.provider,
@@ -47,8 +51,25 @@ export async function GET(req: Request) {
         ))
         .orderBy(desc(emailCandidates.receivedAt))
         .limit(500);
+      const shares = await loadShares(tx, user.tenantId, [...new Set(data.map((d) => d.connectionId))]);
+      return { data, shares };
     });
-    return NextResponse.json({ candidates: data, pendingCount: data.filter((d) => d.status === 'pending').length });
+
+    // Offer only workspaces this person can still open. An empty list means the
+    // row can be seen and dismissed, but not saved anywhere.
+    const companies = await accessibleCompanies(user);
+    const open = new Set<string | null>(companies.map((c) => c.id));
+    if (hasPersonalAccess(user)) open.add(null);
+    const candidates = data.map(({ connectionId, companyId, ...row }) => ({
+      ...row,
+      destinations: destinationsOf({ home: companyId, shares: shares.get(connectionId) || [] })
+        .filter((id) => open.has(id)),
+    }));
+    return NextResponse.json({
+      candidates,
+      companies,
+      pendingCount: candidates.filter((d) => d.status === 'pending').length,
+    });
   } catch (e) {
     return serverError(e, 'loading mail attachments');
   }

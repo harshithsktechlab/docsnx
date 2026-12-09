@@ -16,6 +16,7 @@ const PROVIDERS = [
 
 const RETURN_MESSAGES = {
   connected: ['success', 'Mailbox connected. We are checking for documents now.'],
+  shared: ['success', 'That mailbox was already connected, so it is now used here as well.'],
   cancelled: ['error', 'Connection cancelled. Nothing was linked.'],
   missing_scope: ['error', 'Permission to read attachments was not granted, so nothing was linked. Try again and keep that box ticked.'],
   no_refresh_token: ['error', 'The provider did not allow ongoing access. Remove DocsNX from your account\'s connected apps, then try again.'],
@@ -29,12 +30,15 @@ const RETURN_MESSAGES = {
 };
 
 /**
- * Per-person opt-in to the email attachment sync (Profile).
+ * Per-person opt-in to the email attachment sync (Settings).
  *
  * The consent text is the contract: it says exactly what is read and what is
  * not, and it sits between the click and the redirect so the grant is never the
- * first the person hears of it. `workspaceId` is where documents the person
- * approves will be filed — the workspace this page is open in.
+ * first the person hears of it. `workspaceId` is the workspace this page is open
+ * in, and the card shows the mailboxes that save into it. A business offers two
+ * ways to get one: the same mailbox as Personal, or a different one.
+ *
+ * @param {{ workspaceId?: string | null }} props
  */
 export default function EmailSyncCard({ workspaceId = null }) {
   const router = useRouter();
@@ -70,8 +74,10 @@ export default function EmailSyncCard({ workspaceId = null }) {
     }
   }, [load]);
 
+  const here = workspaceId || (data?.personalAccess === false ? data.companies?.[0]?.id : null);
+
   const connect = (provider) => {
-    const q = workspaceId ? `?companyId=${encodeURIComponent(workspaceId)}` : '';
+    const q = here ? `?companyId=${encodeURIComponent(here)}` : '';
     window.location.href = `/api/email-sync/connect/${provider}${q}`;
   };
 
@@ -94,7 +100,11 @@ export default function EmailSyncCard({ workspaceId = null }) {
   };
 
   const disconnect = async (c) => {
-    if (!window.confirm(`Disconnect ${c.accountEmail}? Documents already listed from it will be removed from the review list. Saved documents are not affected.`)) return;
+    const businesses = c.destinations.filter(Boolean).length;
+    const alsoUsed = c.destinations.includes(null) && businesses
+      ? ` It is also used by ${businesses} business workspace${businesses === 1 ? '' : 's'}, which will stop too.`
+      : '';
+    if (!window.confirm(`Disconnect ${c.accountEmail}?${alsoUsed} Documents already listed from it will be removed from the review list. Saved documents are not affected.`)) return;
     setBusyId(c.id);
     try {
       const res = await fetch(`/api/email-sync/connections?id=${encodeURIComponent(c.id)}`, { method: 'DELETE', credentials: 'same-origin' });
@@ -112,8 +122,24 @@ export default function EmailSyncCard({ workspaceId = null }) {
   if (!data) return null;
   if (data.unavailable) return null; // plan lapsed or signed out: the rest of the page says so
 
-  const connectedKeys = new Set(data.connections.map((c) => c.provider));
+  const { companies = [], personalAccess = true } = data;
+  // Someone with no personal side is always in a business, whatever the URL says.
+  const place = here || null;
+  const nameOf = (id) => (id ? companies.find((c) => c.id === id)?.name || 'a business workspace' : 'Personal');
+  const reachable = (id) => (id ? companies.some((c) => c.id === id) : personalAccess);
+
+  const inPlace = data.connections.filter((c) => c.destinations.includes(place));
+  // A mailbox saving only into workspaces this person has lost is still theirs to
+  // disconnect, so it is listed wherever they are.
+  const stranded = data.connections.filter((c) => !c.destinations.some(reachable));
+  const shown = [...inPlace, ...stranded.filter((c) => !inPlace.includes(c))];
+  const usedHere = new Set(inPlace.map((c) => c.provider));
   const offered = PROVIDERS.filter((p) => data.providers?.[p.key]);
+  const connectable = offered.filter((p) => !usedHere.has(p.key));
+
+  const canMatchPersonal = Boolean(place) && personalAccess;
+  const personal = canMatchPersonal ? data.connections.filter((c) => c.destinations.includes(null)) : [];
+  const shareable = personal.filter((c) => !c.destinations.includes(place) && !usedHere.has(c.provider));
 
   return (
     <Card>
@@ -121,23 +147,24 @@ export default function EmailSyncCard({ workspaceId = null }) {
         <div className="flex items-start gap-3">
           <Mail className="mt-0.5 size-5 text-muted-foreground" />
           <div className="flex-1">
-            <h3 className="font-semibold">Sync my email</h3>
+            <h3 className="font-semibold">Sync my email{place ? ` — ${nameOf(place)}` : ''}</h3>
             <p className="text-sm text-muted-foreground">
               Find documents that arrive as email attachments, so you can review and save them in one place.
             </p>
           </div>
           {pendingCount > 0 && (
-            <Button size="sm" onClick={() => router.push('/email-sync')}>
+            <Button size="sm" onClick={() => router.push(place ? `/email-sync?company=${place}` : '/email-sync')}>
               Review {pendingCount} document{pendingCount === 1 ? '' : 's'}
             </Button>
           )}
         </div>
 
-        {data.connections.map((c) => (
+        {shown.map((c) => (
           <div key={c.id} className="space-y-3 rounded-md border p-3">
             <div className="flex flex-wrap items-center gap-2">
               <span className="break-all font-medium">{c.accountEmail}</span>
               <Badge variant="secondary">{c.provider === 'gmail' ? 'Gmail' : 'Outlook'}</Badge>
+              {place && c.destinations.includes(null) && <Badge variant="outline">Same as Personal</Badge>}
               {c.needsReconnect && <Badge variant="destructive">Needs reconnecting</Badge>}
             </div>
             {c.needsReconnect ? (
@@ -164,20 +191,45 @@ export default function EmailSyncCard({ workspaceId = null }) {
             </label>
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <span className="text-muted-foreground">
-                Saves into: {c.companyId ? 'a business workspace' : 'Personal'}
-                {(c.companyId || null) !== (workspaceId || null) && (
-                  <Button size="sm" variant="link" className="px-1" disabled={busyId === c.id}
-                    onClick={() => patch(c.id, { companyId: workspaceId || null })}>
-                    Use {workspaceId ? 'this workspace' : 'Personal'}
-                  </Button>
-                )}
+                {!c.destinations.some(reachable)
+                  ? 'You no longer have access to the workspace it saved into.'
+                  : `Saves into: ${c.destinations.filter(reachable).map(nameOf).join(', ')}${c.destinations.filter(reachable).length > 1 ? ' — you choose for each document' : ''}`}
               </span>
-              <Button size="sm" variant="ghost" className="text-destructive" disabled={busyId === c.id} onClick={() => disconnect(c)}>
-                {busyId === c.id ? <Loader2 className="size-4 animate-spin" /> : 'Disconnect'}
-              </Button>
+              {place && c.destinations.includes(place) && c.destinations.length > 1 ? (
+                <Button size="sm" variant="ghost" disabled={busyId === c.id} onClick={() => patch(c.id, { unshare: place })}>
+                  {busyId === c.id ? <Loader2 className="size-4 animate-spin" /> : 'Stop using here'}
+                </Button>
+              ) : (
+                <Button size="sm" variant="ghost" className="text-destructive" disabled={busyId === c.id} onClick={() => disconnect(c)}>
+                  {busyId === c.id ? <Loader2 className="size-4 animate-spin" /> : 'Disconnect'}
+                </Button>
+              )}
             </div>
           </div>
         ))}
+
+        {canMatchPersonal && !consentFor && (shareable.length > 0 || (personal.length === 0 && inPlace.length === 0)) && (
+          <div className="space-y-2">
+            <h4 className="text-sm font-medium">Same as Personal</h4>
+            {shareable.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No mailbox is connected in Personal yet.</p>
+            ) : (
+              <>
+                {shareable.map((c) => (
+                  <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3">
+                    <span className="break-all text-sm">{c.accountEmail}</span>
+                    <Button size="sm" disabled={busyId === c.id} onClick={() => patch(c.id, { shareWith: place })}>
+                      {busyId === c.id ? <Loader2 className="size-4 animate-spin" /> : `Use for ${nameOf(place)}`}
+                    </Button>
+                  </div>
+                ))}
+                <p className="text-xs text-muted-foreground">
+                  Only you see the list of found documents. Nothing reaches {nameOf(place)} until you save it there.
+                </p>
+              </>
+            )}
+          </div>
+        )}
 
         {consentFor ? (
           <div className="space-y-3 rounded-md border border-primary/40 bg-primary/5 p-4 text-sm">
@@ -195,18 +247,23 @@ export default function EmailSyncCard({ workspaceId = null }) {
               <Button size="sm" variant="ghost" onClick={() => setConsentFor(null)}>Cancel</Button>
             </div>
           </div>
-        ) : offered.length === 0 && data.connections.length === 0 ? (
+        ) : offered.length === 0 && shown.length === 0 ? (
           <p className="text-sm text-muted-foreground">Email sync is not available on this server yet.</p>
         ) : (
-          <div className="flex flex-wrap gap-2">
-            {offered.filter((p) => !connectedKeys.has(p.key)).map((p) => (
-              <Button key={p.key} variant="outline" size="sm" onClick={() => setConsentFor(p.key)}>
-                Connect {p.label}
-              </Button>
-            ))}
-            {offered.length > 0 && offered.every((p) => connectedKeys.has(p.key)) && (
-              <span className="text-xs text-muted-foreground">Both mailbox types are connected.</span>
+          <div className="space-y-2">
+            {canMatchPersonal && connectable.length > 0 && (
+              <h4 className="text-sm font-medium">Connect a different email</h4>
             )}
+            <div className="flex flex-wrap gap-2">
+              {connectable.map((p) => (
+                <Button key={p.key} variant="outline" size="sm" onClick={() => setConsentFor(p.key)}>
+                  Connect {p.label}
+                </Button>
+              ))}
+              {offered.length > 0 && connectable.length === 0 && (
+                <span className="text-xs text-muted-foreground">Both mailbox types are connected.</span>
+              )}
+            </div>
           </div>
         )}
       </CardContent>

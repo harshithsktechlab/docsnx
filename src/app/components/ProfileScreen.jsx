@@ -35,7 +35,6 @@ import { BLOOD_GROUPS, normaliseBloodGroup, parseBirthPlace } from '@/lib/profil
 import PlanQuotaMeters from '@/app/components/PlanQuotaMeters';
 import { getInitials } from '@/lib/accountMenu';
 import PrivacyPolicyCard from '@/app/components/PrivacyPolicyCard';
-import EmailSyncCard from '@/app/components/EmailSyncCard';
 import { registrationFieldFor, registrationHint } from '@/lib/profileRegistration';
 
 /** The member form's three sections. At module scope so `openTabFrom` below can
@@ -1240,7 +1239,6 @@ export default function ProfileScreen({ companyId = null }) {
       <PageContainer width="narrow">
         <AccountUsageCard user={user} planDetails={planDetails} storageData={storageData} />
         <MyProfileSection />
-        <EmailSyncCard workspaceId={null} />
         <PrivacyPolicyCard user={user} />
       </PageContainer>
     );
@@ -1296,7 +1294,6 @@ export default function ProfileScreen({ companyId = null }) {
       {tab === 'me' && (
         <>
           <MyProfileSection heading={false} />
-          <EmailSyncCard workspaceId={companyId} />
           <PrivacyPolicyCard user={user} />
         </>
       )}

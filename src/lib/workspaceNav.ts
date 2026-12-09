@@ -188,7 +188,12 @@ export function activeWorkspace(
  * WorkspaceTabs.jsx), so the menu setting it selects the right tab as a side
  * effect rather than as a second mechanism.
  */
-export const ACCOUNT_PATHS = ['/settings', '/billing', '/billing/credits', '/audit-logs'];
+export const ACCOUNT_PATHS = [
+  '/settings', '/billing', '/billing/credits', '/audit-logs',
+  // The mail review list is the person's, across workspaces, so it carries
+  // `?company=` the same way to stay in the business it was opened from.
+  '/email-sync',
+];
 
 /** Is this one of the four? Exact match — `/billing/expired` is a gate, not one of them. */
 export function isAccountPath(pathname: string | null | undefined): boolean {

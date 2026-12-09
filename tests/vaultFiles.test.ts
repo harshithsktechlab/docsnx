@@ -16,6 +16,17 @@ const uploads: Array<{ folderId: string; fileName: string; mimeType: string; exi
 const appPropertyCalls: Array<{ fileId: string; props: Record<string, string> }> = [];
 let folderPathCalls: string[][] = [];
 
+/* Which drive a workspace writes to: these tests are about the Google path, so
+   every workspace resolves to the tenant's own grant. The resolver itself is
+   covered in storageDrives.test.ts. */
+vi.mock('@/lib/storageDrives/connections', () => ({
+  getWriteTarget: vi.fn(async () => ({ scopeCompanyId: null, provider: 'google_drive' })),
+  findConnection: vi.fn(async () => null),
+  getConnectionById: vi.fn(async () => null),
+  persistConnectionRoot: vi.fn(async () => undefined),
+  persistConnectionTokens: vi.fn(async () => undefined),
+}));
+
 vi.mock('@/lib/db', () => ({ db: { query: {} }, withTenant: async (_t: string, cb: any) => cb({}) }));
 
 vi.mock('@/lib/googleDrive', () => ({

@@ -3,27 +3,39 @@ import { and, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { withTenant } from '@/lib/db';
 import { emailConnections } from '@/db/schema';
-import { hasCompanyAccess } from '@/lib/auth';
+import { accessibleCompanies, hasCompanyAccess, hasPersonalAccess } from '@/lib/auth';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { authorizeEmailSync } from '@/lib/emailSync/routeAuth';
 import { publicConnection, authFor } from '@/lib/emailSync/connections';
+import { loadShares, saveWorkspaces } from '@/lib/emailSync/shares';
+import { addDestination, destinationsOf, removeDestination } from '@/lib/emailSync/destinations';
 import { isGmailConfigured } from '@/lib/emailSync/gmail';
 import { isOutlookConfigured } from '@/lib/emailSync/outlook';
 import { serverError } from '@/lib/routeError';
 
 export const dynamic = 'force-dynamic';
 
-/** The signed-in person's mailboxes, plus which providers this install offers. */
+/**
+ * The signed-in person's mailboxes, with every workspace each one saves into,
+ * plus the workspaces they can reach and which providers this install offers.
+ */
 export async function GET(req: Request) {
   const a = await authorizeEmailSync(req);
   if ('res' in a) return a.res;
   const { user } = a;
   try {
-    const rows = await withTenant(user.tenantId, (tx) =>
-      tx.select().from(emailConnections)
-        .where(and(eq(emailConnections.userId, user.id), eq(emailConnections.tenantId, user.tenantId))));
+    const { rows, shares } = await withTenant(user.tenantId, async (tx) => {
+      const rows = await tx.select().from(emailConnections)
+        .where(and(eq(emailConnections.userId, user.id), eq(emailConnections.tenantId, user.tenantId)));
+      return { rows, shares: await loadShares(tx, user.tenantId, rows.map((r) => r.id)) };
+    });
     return NextResponse.json({
-      connections: rows.map(publicConnection),
+      connections: rows.map((r) => ({
+        ...publicConnection(r),
+        destinations: destinationsOf({ home: r.companyId, shares: shares.get(r.id) || [] }),
+      })),
+      companies: await accessibleCompanies(user),
+      personalAccess: hasPersonalAccess(user),
       providers: { gmail: isGmailConfigured(), outlook: isOutlookConfigured() },
     });
   } catch (e) {
@@ -34,8 +46,10 @@ export async function GET(req: Request) {
 const patchSchema = z.object({
   id: z.string().uuid(),
   dailyDigestEnabled: z.boolean().optional(),
-  /** A company uuid, or null for the personal workspace. */
-  companyId: z.string().uuid().nullable().optional(),
+  /** "Same as Personal": also save the Personal mailbox into this company. */
+  shareWith: z.string().uuid().optional(),
+  /** Stop saving into this company; the mailbox's other workspaces are kept. */
+  unshare: z.string().uuid().optional(),
 });
 
 export async function PATCH(req: Request) {
@@ -44,24 +58,61 @@ export async function PATCH(req: Request) {
   const { user } = a;
   const parsed = patchSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
-  const { id, dailyDigestEnabled, companyId } = parsed.data;
+  const { id, dailyDigestEnabled, shareWith, unshare } = parsed.data;
 
-  if (companyId && !(await hasCompanyAccess(user, companyId))) {
+  // Sharing needs both ends. Removing one of your own destinations needs neither.
+  if (shareWith && !(hasPersonalAccess(user) && (await hasCompanyAccess(user, shareWith)))) {
     return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   }
   try {
-    const set: Record<string, unknown> = { updatedAt: new Date() };
-    if (dailyDigestEnabled !== undefined) set.dailyDigestEnabled = dailyDigestEnabled;
-    if (companyId !== undefined) set.companyId = companyId;
-    const [row] = await withTenant(user.tenantId, (tx) =>
-      tx.update(emailConnections).set(set)
+    const status = await withTenant(user.tenantId, async (tx) => {
+      const [row] = await tx.select().from(emailConnections)
         .where(and(
           eq(emailConnections.id, id),
           eq(emailConnections.userId, user.id),
           eq(emailConnections.tenantId, user.tenantId),
-        )).returning());
-    if (!row) return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    return NextResponse.json({ connection: publicConnection(row) });
+        )).limit(1);
+      if (!row) return 404;
+
+      const shares = (await loadShares(tx, user.tenantId, [row.id])).get(row.id) || [];
+      const current = { home: row.companyId, shares };
+      let next = current;
+      if (shareWith) {
+        if (current.home !== null) return 400; // only a Personal mailbox is "same as Personal"
+        next = addDestination(current, shareWith);
+      }
+      if (unshare) {
+        const removed = removeDestination(next, unshare);
+        if (!removed) return 400; // its only workspace: that is a disconnect
+        next = removed;
+      }
+      await saveWorkspaces(tx, row, current, next);
+
+      if (dailyDigestEnabled !== undefined) {
+        await tx.update(emailConnections).set({ dailyDigestEnabled, updatedAt: new Date() })
+          .where(and(eq(emailConnections.id, row.id), eq(emailConnections.tenantId, user.tenantId)));
+      }
+      if (shareWith || unshare) {
+        const verb = shareWith ? 'connect' : 'disconnect';
+        await writeAudit({
+          tenantId: user.tenantId,
+          userId: user.id,
+          action: ACTIONS.email_sync[verb],
+          details: auditSentence(verb, {
+            kind: 'Email sync',
+            name: `${row.accountEmail} (${row.provider})`,
+            note: shareWith ? 'also used for a business workspace' : 'no longer used for a business workspace',
+          }),
+          req,
+          entityType: 'email_connections',
+          entityId: row.id,
+        }, tx);
+      }
+      return 200;
+    });
+    if (status === 404) return NextResponse.json({ error: 'Not found' }, { status });
+    if (status === 400) return NextResponse.json({ error: 'Invalid request' }, { status });
+    return NextResponse.json({ ok: true });
   } catch (e) {
     return serverError(e, 'email-sync connections patch');
   }

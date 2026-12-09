@@ -89,7 +89,7 @@ export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }
             .set({ status: 'needs_reauth', lastError: 'The mailbox needs to be reconnected.', updatedAt: new Date() })
             .where(eq(emailConnections.id, conn.id)));
         return NextResponse.json(
-          { error: 'Your mailbox connection expired. Reconnect it in Profile.', code: 'REAUTH' },
+          { error: 'Your mailbox connection expired. Reconnect it in Settings.', code: 'REAUTH' },
           { status: 409 },
         );
       }

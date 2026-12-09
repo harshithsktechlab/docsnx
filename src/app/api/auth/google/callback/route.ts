@@ -13,6 +13,8 @@ import {
 } from '@/lib/googleDrive';
 import { eq } from 'drizzle-orm';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
+import { activateProvider, companyOfTenant, saveConnection } from '@/lib/storageDrives/connections';
+import { verifyStorageOAuthState } from '@/lib/storageDrives/oauthState';
 
 export const dynamic = 'force-dynamic';
 
@@ -45,7 +47,12 @@ function backTo(req: Request, returnTo: string, status: string, origin?: string)
  * re-checked against the database because it may have changed since issuance.
  */
 export async function GET(req: Request) {
-  const state = verifyOAuthState(new URL(req.url).searchParams.get('state'));
+  const rawState = new URL(req.url).searchParams.get('state');
+  const originalState = verifyOAuthState(rawState);
+  // A company's own drive, or a reconnect that must not move new files, arrives
+  // with the extended state. Same fields plus the workspace and `activate`.
+  const extendedState = originalState ? null : verifyStorageOAuthState(rawState);
+  const state = originalState ?? (extendedState?.provider === 'google_drive' ? extendedState : null);
   const returnTo = state?.returnTo ?? '/dashboard';
   /** Every exit from here, success or failure, goes back to the starting host. */
   const back = (status: string) => backTo(req, returnTo, status, state?.origin);
@@ -107,6 +114,41 @@ export async function GET(req: Request) {
     // wrong one. Best-effort: a failure here must not void a working grant.
     const accountEmail = await fetchGoogleAccountEmail(oauth2Client);
 
+    // ── A COMPANY'S OWN GOOGLE DRIVE ──────────────────────────────────────
+    // Lives in `storage_connections`; the tenant row stays the Personal grant.
+    if (extendedState?.companyId) {
+      if (!(await companyOfTenant(initiator.tenantId, extendedState.companyId))) return back('forbidden');
+      const connection = await saveConnection(initiator.tenantId, extendedState.companyId, 'google_drive', {
+        sealedTokens: serializeDriveTokens(tokens) ?? '',
+        accountEmail,
+      });
+      if (extendedState.activate) {
+        await activateProvider(initiator.tenantId, extendedState.companyId, 'google_drive');
+      }
+      await withTenant(initiator.tenantId, async (tx) => {
+        await writeAudit({
+          tenantId: initiator.tenantId,
+          userId: initiator.id,
+          companyId: extendedState.companyId,
+          action: ACTIONS.google_drive.connect,
+          details: auditSentence('connect', {
+            kind: 'Google Drive',
+            name: accountEmail || 'an unnamed Google account',
+            note: tokens?.refresh_token ? null : 'without a refresh token, so it will need reconnecting',
+          }),
+          req,
+          entityType: 'storage_connections',
+          entityId: connection.id,
+        }, tx);
+      });
+      return back('connected');
+    }
+
+    // Personal. Re-granting the drive the workspace already writes to changes
+    // nothing about where files go; connecting Google AFTER choosing OneDrive is
+    // an explicit "use Google again" unless the flow said not to switch.
+    const switchToGoogle = extendedState ? extendedState.activate : true;
+
     await withTenant(initiator.tenantId, async (tx) => {
       await tx
         .update(tenants)
@@ -119,6 +161,7 @@ export async function GET(req: Request) {
           // rediscovers or recreates the folder instead of writing into a 404.
           googleDriveFolderId: null,
           googleDriveFileIds: null,
+          ...(switchToGoogle ? { personalStorageProvider: 'google_drive' } : {}),
           updatedAt: new Date(),
         })
         .where(eq(tenants.id, initiator.tenantId));

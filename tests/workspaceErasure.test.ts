@@ -74,6 +74,15 @@ describe('WORKSPACE_TABLES covers every partitioned table', () => {
     'auditLogs',
     'creditTransactions',
     'tenantAiUsages',
+    // A person's mailbox, which may also serve other workspaces: handled by
+    // `releaseCompanyMailboxes` before the company row goes, never row-erased.
+    'emailConnections',
+    'emailConnectionShares',
+    // A company's own drive. Its folder is purged from the drive by
+    // `purgeExtraDrives` BEFORE the company row goes, and the row itself leaves
+    // with the company (ON DELETE CASCADE). Personal's rows are kept on purpose:
+    // erasing the personal workspace leaves the grant, as it does for Google.
+    'storageConnections',
   ]);
 
   it('finds the partitioned tables in the schema at all', () => {

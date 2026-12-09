@@ -17,6 +17,9 @@
  * with Save / Cancel beside it, and saves on its own. Only one block is open at
  * a time, so "what is about to be saved" is never ambiguous.
  *
+ * Save asks first. A confirmed save says so and closes the panel; a refused one
+ * leaves the panel and the editor open, with what was typed and the reason.
+ *
  * ── WHY A FIELD SAVE SENDS THE WHOLE BODY ──────────────────────────────────
  * PUT /api/documents/:id REPLACES a record's body rather than merging into it
  * (see updateVaultRecordBody). So a one-field save posts every field — and it
@@ -35,6 +38,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
+import { ConfirmModal } from '@/components/ui/Modal';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { cn } from '@/lib/utils';
 import { formatDate } from '@/lib/dateHelper';
@@ -200,6 +204,8 @@ export default function DocumentDetailPanel({
   const [open, setOpen] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  /** The request body waiting on "Save changes?", or null. */
+  const [pending, setPending] = useState(null);
   const [revealed, setRevealed] = useState(() => new Set());
 
   const [categoryId, setCategoryId] = useState(doc.categoryId || '');
@@ -270,8 +276,8 @@ export default function DocumentDetailPanel({
   };
   const cancelEdit = () => { discard(); setOpen(''); };
 
-  /** PUT, then re-read so what is shown is what the server stored. */
-  const put = async (body, success = 'Saved') => {
+  /** PUT, then refresh the list and close. A refusal keeps the editor open. */
+  const put = async (body) => {
     setSaving(true);
     setError('');
     try {
@@ -283,28 +289,22 @@ export default function DocumentDetailPanel({
       if (!json?.success) {
         if (json?.fieldErrors) fields.showErrors(json.fieldErrors);
         setError(json?.error || 'Could not save');
-        return false;
+        return;
       }
-      toast.success(success);
-      const { json: fresh } = await api(`/api/documents/${doc.id}`);
-      if (fresh?.success) {
-        setFull(fresh.document);
-        seedFrom(fresh.document);
-      }
-      setOpen('');
+      toast.success('Changes saved successfully');
       onChanged?.();
-      return true;
+      onClose();
     } catch (err) {
       console.error('[documents] detail save threw', err);
       setError('Something went wrong saving. Please try again.');
-      return false;
     } finally {
       setSaving(false);
+      setPending(null);
     }
   };
 
   /** Fields, custom rows and cards — everything that lives in the body. */
-  const saveBody = async () => {
+  const saveBody = () => {
     const record = fields.payload();
     const title = String(record[TITLE_KEY] ?? '').trim();
     const fieldErrors = fields.validate(record);
@@ -314,20 +314,23 @@ export default function DocumentDetailPanel({
       setError(describeFieldErrors(fields.fields, fieldErrors));
       return;
     }
-    await put({ title, metadata: record, taxonomyFields: true });
+    setError('');
+    setPending({ title, metadata: record, taxonomyFields: true });
   };
 
-  const saveFiling = async () => {
+  const saveFiling = () => {
     if (!categoryId) { setError('Pick a sub-category before saving.'); return; }
-    await put({ categoryId, customSubcategory: takesLabel ? label : null }, 'Filing updated');
+    setError('');
+    setPending({ categoryId, customSubcategory: takesLabel ? label : null });
   };
 
-  const saveHolders = async () => {
+  const saveHolders = () => {
     const h = holdersForWrite(companyId, holderIds);
-    await put({
+    setError('');
+    setPending({
       holderId: h.holderId === undefined ? undefined : (h.holderId || null),
       holderIds: h.holderIds,
-    }, 'Holders updated');
+    });
   };
 
   const toggleReveal = (key) => setRevealed((prev) => {
@@ -672,6 +675,18 @@ export default function DocumentDetailPanel({
               </div>
             </Section>
           </div>
+
+          <ConfirmModal
+            isOpen={!!pending}
+            onClose={() => setPending(null)}
+            onConfirm={() => put(pending)}
+            title="Save changes?"
+            description="Do you want to save the changes to this document?"
+            confirmText="Save"
+            cancelText="Keep editing"
+            variant="default"
+            loading={saving}
+          />
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>

@@ -25,6 +25,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { decryptField, isCiphertext } from '@/lib/fieldCrypto';
 
+/* Drives held in storage_connections have their own tests (storageDrives.test.ts);
+   these cover the tenant's Google grant, so the extra purge is stubbed out. */
+vi.mock('@/lib/storageDrives/erasure', () => ({
+  purgeExtraDrives: vi.fn(async () => ({ folderDeleted: false, grantsRevoked: 0, failures: [] })),
+}));
+
 /* ── Drive ───────────────────────────────────────────────────────────────── */
 
 const driveCalls: string[] = [];

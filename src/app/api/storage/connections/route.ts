@@ -1,0 +1,124 @@
+import { NextResponse } from 'next/server';
+import { z } from 'zod';
+import { getUserFromRequest } from '@/lib/auth';
+import { requireTrialNotEnded } from '@/lib/planGate';
+import { serverError } from '@/lib/routeError';
+import { companyOfTenant } from '@/lib/storageDrives/connections';
+import { disconnectDrive, setDriveEnabled, useDrive, useSameAsPersonal, type ManageResult } from '@/lib/storageDrives/manage';
+import { getWorkspaceStorageStatus } from '@/lib/storageDrives/status';
+import { STORAGE_PROVIDERS } from '@/lib/storageDrives/types';
+
+export const dynamic = 'force-dynamic';
+
+/**
+ * A workspace's storage drives — Personal, or one company.
+ *
+ *   GET     status of every drive this workspace can hold, and which one it writes to
+ *   PUT     { companyId?, action: 'use', provider } | { companyId, action: 'same_as_personal' }
+ *   PATCH   { companyId?, provider, enabled }     pause / resume
+ *   DELETE  { companyId?, provider, confirm? }    disconnect
+ *
+ * Connecting is a browser redirect flow and lives in /api/auth/google and
+ * /api/auth/microsoft. Tenant admin only, like the Google integration route this
+ * generalises.
+ */
+
+const provider = z.enum(STORAGE_PROVIDERS);
+const workspace = z.object({ companyId: z.string().uuid().nullish() });
+
+const putSchema = workspace.and(z.discriminatedUnion('action', [
+  z.object({ action: z.literal('use'), provider }),
+  z.object({ action: z.literal('same_as_personal') }),
+]));
+const patchSchema = workspace.and(z.object({ provider, enabled: z.boolean() }));
+const deleteSchema = workspace.and(z.object({ provider, confirm: z.boolean().optional() }));
+
+async function requireTenantAdmin(req: Request) {
+  const user = await getUserFromRequest(req);
+  if (!user) return { user: null, response: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) };
+  if (user.role !== 'TENANT_ADMIN') return { user: null, response: NextResponse.json({ error: 'Forbidden' }, { status: 403 }) };
+  const trialGate = requireTrialNotEnded(user);
+  if (trialGate) return { user: null, response: trialGate };
+  return { user, response: null };
+}
+
+/** A company id from the caller is proven against the tenant before anything uses it. */
+async function resolveCompany(tenantId: string, companyId: string | null | undefined) {
+  if (!companyId) return { ok: true as const, companyId: null };
+  const company = await companyOfTenant(tenantId, companyId);
+  if (!company) return { ok: false as const, response: NextResponse.json({ error: 'Company not found' }, { status: 404 }) };
+  return { ok: true as const, companyId: company.id };
+}
+
+function respond(result: ManageResult, extra: Record<string, unknown> = {}) {
+  if (result.ok) return NextResponse.json({ success: true, ...extra, ...(result.revoked !== undefined ? { revoked: result.revoked } : {}) });
+  const status = result.code === 'NOT_FOUND' ? 404 : 409;
+  return NextResponse.json(
+    { success: false, status: result.code, error: result.message, message: result.message, holds: result.holds },
+    { status },
+  );
+}
+
+export async function GET(req: Request) {
+  try {
+    const { user, response } = await requireTenantAdmin(req);
+    if (!user) return response;
+    const ws = await resolveCompany(user.tenantId, new URL(req.url).searchParams.get('companyId'));
+    if (!ws.ok) return ws.response;
+
+    return NextResponse.json({ success: true, storage: await getWorkspaceStorageStatus(user.tenant, ws.companyId) });
+  } catch (error) {
+    return serverError(error, 'loading storage status');
+  }
+}
+
+export async function PUT(req: Request) {
+  try {
+    const { user, response } = await requireTenantAdmin(req);
+    if (!user) return response;
+    const parsed = putSchema.safeParse(await req.json());
+    if (!parsed.success) return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    const ws = await resolveCompany(user.tenantId, parsed.data.companyId);
+    if (!ws.ok) return ws.response;
+
+    if (parsed.data.action === 'same_as_personal') {
+      if (!ws.companyId) return NextResponse.json({ error: 'Only a company can follow Personal.' }, { status: 400 });
+      return respond(await useSameAsPersonal(user, user.tenantId, ws.companyId, req));
+    }
+    return respond(await useDrive(user, user.tenant, ws.companyId, parsed.data.provider, req));
+  } catch (error) {
+    return serverError(error, 'changing the storage drive');
+  }
+}
+
+export async function PATCH(req: Request) {
+  try {
+    const { user, response } = await requireTenantAdmin(req);
+    if (!user) return response;
+    const parsed = patchSchema.safeParse(await req.json());
+    if (!parsed.success) return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    const ws = await resolveCompany(user.tenantId, parsed.data.companyId);
+    if (!ws.ok) return ws.response;
+
+    return respond(await setDriveEnabled(user.tenant, ws.companyId, parsed.data.provider, parsed.data.enabled));
+  } catch (error) {
+    return serverError(error, 'updating the storage drive');
+  }
+}
+
+export async function DELETE(req: Request) {
+  try {
+    const { user, response } = await requireTenantAdmin(req);
+    if (!user) return response;
+    const parsed = deleteSchema.safeParse(await req.json());
+    if (!parsed.success) return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+    const ws = await resolveCompany(user.tenantId, parsed.data.companyId);
+    if (!ws.ok) return ws.response;
+
+    return respond(
+      await disconnectDrive(user, user.tenant, ws.companyId, parsed.data.provider, parsed.data.confirm === true, req),
+    );
+  } catch (error) {
+    return serverError(error, 'disconnecting the storage drive');
+  }
+}

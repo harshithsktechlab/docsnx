@@ -9,7 +9,7 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { onDriveConnectPrompt } from '@/lib/driveConnectPrompt';
-import { connectResult, DRIVE_CHECKBOX_LABEL } from '@/lib/googleConnectResults';
+import { connectResult, onedriveResult, DRIVE_CHECKBOX_LABEL } from '@/lib/googleConnectResults';
 
 /** Pages that already read `?google=` and report it themselves. */
 const SELF_HANDLING = ['/settings', '/onboarding', '/billing'];
@@ -32,22 +32,23 @@ export default function DriveConnectPrompt({ isAdmin }: { isAdmin: boolean }) {
   useEffect(() => {
     if (!pathname || SELF_HANDLING.some((p) => pathname === p || pathname.startsWith(`${p}/`))) return;
     const params = new URLSearchParams(window.location.search);
-    const result = connectResult(params.get('google'));
+    const result = connectResult(params.get('google')) || onedriveResult(params.get('onedrive'));
     if (!result) return;
     if (result.ok) {
       toast.success(`${result.message} Add your file again to save it.`);
     } else {
       toast.error(result.message);
     }
-    // Only `google` is removed — `?company=` keeps the active workspace.
+    // Only the result is removed — `?company=` keeps the active workspace.
     params.delete('google');
+    params.delete('onedrive');
     const rest = params.toString();
     window.history.replaceState(null, '', pathname + (rest ? `?${rest}` : ''));
   }, [pathname]);
 
-  const connect = useCallback(() => {
+  const connect = useCallback((provider: 'google' | 'microsoft' = 'google') => {
     const returnTo = encodeURIComponent(window.location.pathname);
-    window.location.href = `/api/auth/google?returnTo=${returnTo}`;
+    window.location.href = `/api/auth/${provider}?returnTo=${returnTo}`;
   }, []);
 
   return (
@@ -56,11 +57,11 @@ export default function DriveConnectPrompt({ isAdmin }: { isAdmin: boolean }) {
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-xl font-black">
             <HardDrive className="text-blue-500" />
-            Connect Google Drive to save
+            Connect a drive to save
           </DialogTitle>
           <DialogDescription className="text-muted-foreground pt-2">
-            DocsNX keeps your files and records on your own Google Drive and holds only the
-            metadata. Connect it once and everything you save is encrypted and stored there.
+            DocsNX keeps your files and records on your own Google Drive or OneDrive and holds only the
+            metadata. Connect one once and everything you save is encrypted and stored there.
           </DialogDescription>
         </DialogHeader>
 
@@ -72,7 +73,7 @@ export default function DriveConnectPrompt({ isAdmin }: { isAdmin: boolean }) {
           </p>
         ) : (
           <p className="text-sm leading-relaxed text-muted-foreground">
-            Only your workspace admin can connect Google Drive. Ask them to connect it, then try again.
+            Only your workspace admin can connect a drive. Ask them to connect it, then try again.
           </p>
         )}
 
@@ -81,9 +82,14 @@ export default function DriveConnectPrompt({ isAdmin }: { isAdmin: boolean }) {
             {isAdmin ? 'Not now' : 'Close'}
           </Button>
           {isAdmin && (
-            <Button type="button" onClick={connect} className="bg-blue-600 hover:bg-blue-700 text-white font-bold">
-              Connect Google Drive
-            </Button>
+            <>
+              <Button type="button" onClick={() => connect('google')} className="bg-blue-600 hover:bg-blue-700 text-white font-bold">
+                Connect Google Drive
+              </Button>
+              <Button type="button" variant="outline" onClick={() => connect('microsoft')} className="font-bold">
+                Connect OneDrive
+              </Button>
+            </>
           )}
         </DialogFooter>
       </DialogContent>

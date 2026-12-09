@@ -50,7 +50,7 @@ const SPECS: Record<VaultErrorCode, VaultErrorSpec> = {
     // shape, and changing the status would break them for no benefit.
     httpStatus: 400,
     retryable: false,
-    message: 'Google Drive is not connected — reconnect it to view your records.',
+    message: 'Your storage drive (Google Drive or OneDrive) is not connected — reconnect it to view your records.',
   },
   DRIVE_AMBIGUOUS_ROOT: {
     // 409, and NOT retryable: retrying re-runs the same coin toss. Only a human
@@ -58,31 +58,31 @@ const SPECS: Record<VaultErrorCode, VaultErrorSpec> = {
     httpStatus: 409,
     retryable: false,
     message:
-      'Your Google Drive has more than one DocsNX_Data folder, so we cannot tell '
+      'Your drive has more than one DocsNX_Data folder, so we cannot tell '
       + 'which one holds your records. Please contact support before adding more — '
       + 'nothing has been lost.',
   },
   DRIVE_UNAVAILABLE: {
     httpStatus: 503,
     retryable: true,
-    message: 'Google Drive is temporarily unavailable. Please try again in a moment.',
+    message: 'Your storage drive is temporarily unavailable. Please try again in a moment.',
   },
   DRIVE_QUOTA_EXCEEDED: {
     httpStatus: 507,
     retryable: false,
-    message: 'Your Google Drive storage is full. Free up space and try again.',
+    message: 'Your storage drive is full. Free up space and try again.',
   },
   VAULT_FILE_MISSING: {
     httpStatus: 409,
     retryable: false,
     message:
-      'This record’s data file is missing from Google Drive. It may have been deleted or moved.',
+      'This record’s data file is missing from your storage drive. It may have been deleted or moved.',
   },
   VAULT_STALE_FILE: {
     httpStatus: 409,
     retryable: false,
     message:
-      'Google Drive is holding an older copy of this data than we expected. Refusing to overwrite newer records.',
+      'Your storage drive is holding an older copy of this data than we expected. Refusing to overwrite newer records.',
   },
   VAULT_LOCKED: {
     httpStatus: 409,

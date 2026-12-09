@@ -128,3 +128,67 @@ export function connectResult(status: string | null | undefined): ConnectResult 
   if (!status || !Object.hasOwn(CONNECT_RESULTS, status)) return null;
   return CONNECT_RESULTS[status];
 }
+
+/**
+ * What `?onedrive=<status>` means. The Microsoft routes exit with the same set
+ * of statuses as Google's, worded for OneDrive: there is no tick box on
+ * Microsoft's screen, so a missing permission means the file access line was
+ * declined or the app is not allowed for that account.
+ */
+export const ONEDRIVE_RESULTS: Record<string, ConnectResult> = {
+  connected: {
+    ok: true,
+    message: 'OneDrive connected.',
+    detail: 'OneDrive is connected and your workspace can store records.',
+    tone: 'info',
+  },
+  cancelled: {
+    ok: false,
+    message: 'OneDrive connection was cancelled.',
+    detail: 'You closed Microsoft’s consent screen before finishing, so nothing was connected.',
+    tone: 'info',
+  },
+  invalid_state: {
+    ok: false,
+    message: 'That connection link expired. Please try again.',
+    detail: 'The connection link expired before Microsoft sent you back. Nothing was changed. Start again.',
+    tone: 'error',
+  },
+  missing_code: {
+    ok: false,
+    message: 'Microsoft did not return an authorization code.',
+    detail: 'Microsoft sent you back without an authorization code, so nothing was connected. Please try again.',
+    tone: 'error',
+  },
+  forbidden: {
+    ok: false,
+    message: 'Only a tenant admin can connect OneDrive.',
+    detail: 'Only the account administrator can connect a OneDrive for this workspace.',
+    tone: 'error',
+  },
+  missing_drive_scope: {
+    ok: false,
+    message: 'OneDrive was not connected — file access was not granted.',
+    detail:
+      'Microsoft did not grant DocsNX access to your files, so nothing can be saved. Try again ' +
+      'and accept the file access line, or ask your Microsoft 365 admin to allow the app.',
+    tone: 'error',
+  },
+  not_configured: {
+    ok: false,
+    message: 'OneDrive is not configured on this server.',
+    detail: 'OneDrive is not set up on this server, so the connection cannot be started. Contact support.',
+    tone: 'error',
+  },
+  error: {
+    ok: false,
+    message: 'Could not connect OneDrive. Please try again.',
+    detail: 'Something went wrong while connecting OneDrive and nothing was changed. Please try again.',
+    tone: 'error',
+  },
+};
+
+export function onedriveResult(status: string | null | undefined): ConnectResult | null {
+  if (!status || !Object.hasOwn(ONEDRIVE_RESULTS, status)) return null;
+  return ONEDRIVE_RESULTS[status];
+}

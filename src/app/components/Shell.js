@@ -388,6 +388,7 @@ export default function Shell({ children }) {
   const [unreadElsewhere, setUnreadElsewhere] = useState(0);
   const [followUpCount, setFollowUpCount] = useState(0);
   const [todoCount, setTodoCount] = useState(0);
+  const [emailSyncCount, setEmailSyncCount] = useState(0);
   const [showDesktopNotifications, setShowDesktopNotifications] = useState(false);
   const [showMobileNotifications, setShowMobileNotifications] = useState(false);
 
@@ -473,6 +474,30 @@ export default function Shell({ children }) {
     }
   };
 
+  // Mail attachments waiting for review. Per person, not per workspace: the
+  // /email-sync page lists every connected mailbox together.
+  const fetchEmailSyncCount = async () => {
+    try {
+      const { json: data } = await apiCall('/api/email-sync/count');
+      if (data.success) setEmailSyncCount(data.count || 0);
+    } catch (err) {
+      console.error('Error fetching email sync count:', err);
+    }
+  };
+
+  // The review and scan pages announce a change, so the badge does not lag
+  // behind them until the next minute tick.
+  useEffect(() => {
+    if (!user || user.role === 'SUPER_ADMIN') return undefined;
+    fetchEmailSyncCount();
+    const interval = setInterval(fetchEmailSyncCount, 60 * 1000);
+    window.addEventListener('docsnx:email-sync-changed', fetchEmailSyncCount);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('docsnx:email-sync-changed', fetchEmailSyncCount);
+    };
+  }, [user]);
+
   useEffect(() => {
     if (user && user.role !== 'SUPER_ADMIN') {
       fetchNotifications();
@@ -536,22 +561,32 @@ export default function Shell({ children }) {
         registerDevice(data.user.id, data.user.tenantId);
 
         // Email attachment sync catch-up: read any connected mailbox from where
-        // the hourly job stopped. Fire-and-forget and once per browser session,
-        // so a reload does not repeat it (the server also debounces). A person
-        // with no mailbox connected gets an instant empty answer.
+        // the hourly job stopped. Fire-and-forget, once per LOGIN in this tab:
+        // the stored mark names the person and when they signed in, so logging in
+        // again reads again while a reload does not (the server also debounces).
+        // A person with no mailbox connected gets an instant empty answer.
+        const syncMark = `${data.user.id}:${data.sessionIssuedAt}`;
         if (data.user.role !== 'SUPER_ADMIN' && typeof window !== 'undefined'
-            && !window.sessionStorage.getItem('docsnx_email_sync_run')) {
-          window.sessionStorage.setItem('docsnx_email_sync_run', '1');
+            && window.sessionStorage.getItem('docsnx_email_sync_run') !== syncMark) {
+          window.sessionStorage.setItem('docsnx_email_sync_run', syncMark);
           fetch('/api/email-sync/run', { method: 'POST', credentials: 'same-origin' })
             .then((r) => (r.ok ? r.json() : null))
             .then((j) => {
               if (j?.added > 0) {
+                window.dispatchEvent(new Event('docsnx:email-sync-changed'));
                 toast.message(`${j.added} new document${j.added === 1 ? '' : 's'} found in your email`, {
-                  action: { label: 'Review', onClick: () => router.push('/email-sync') },
+                  action: {
+                    label: 'Review',
+                    // Stay in the business they are in when they press it.
+                    onClick: () => {
+                      const id = activeCompanyFrom(window.location.pathname, window.location.search, data.companies);
+                      router.push(id ? `/email-sync?company=${id}` : '/email-sync');
+                    },
+                  },
                 });
               } else if (j?.needsReconnect) {
                 toast.message('Your email sync needs reconnecting', {
-                  action: { label: 'Open', onClick: () => router.push('/profile') },
+                  action: { label: 'Open', onClick: () => router.push('/settings') },
                 });
               }
             })
@@ -900,7 +935,7 @@ export default function Shell({ children }) {
         { name: 'Follow Up',        path: utilityNavPath('/follow-up', activeCompanyId), icon: CheckCircle2, count: followUpCount },
         { name: 'AI Analysis',      path: utilityNavPath('/analysis',  activeCompanyId), icon: Sparkles       },
         ...(user && user.role !== 'SUPER_ADMIN'
-          ? [{ name: 'Email Sync', path: '/email-sync', icon: Mail }]
+          ? [{ name: 'Email Sync', path: `/email-sync?company=${activeCompanyId}`, icon: Mail, count: emailSyncCount }]
           : []),
         // Documents kept for the company's CLIENTS rather than for the company
         // itself (src/lib/clientCategories.ts). One entry, not the two client
@@ -928,7 +963,7 @@ export default function Shell({ children }) {
         // card that connects one lives on /profile, which no menu links to, so
         // this row is how most people will find the feature at all.
         ...(user && user.role !== 'SUPER_ADMIN'
-          ? [{ name: 'Email Sync', path: '/email-sync', icon: Mail }]
+          ? [{ name: 'Email Sync', path: '/email-sync', icon: Mail, count: emailSyncCount }]
           : []),
       ],
     },
@@ -1143,7 +1178,8 @@ export default function Shell({ children }) {
 
   // '/billing' joins the exact-match list now that '/billing/credits' is its own
   // nav entry: the prefix rule would light up BOTH rows on the sub-page.
-  const isActivePath = (path) => {
+  const isActivePath = (itemPath) => {
+    const path = itemPath.split('?')[0]; // `pathname` never carries a query
     if (path === '/dashboard' || path === '/admin' || path === '/billing') return pathname === path;
     return pathname === path || pathname.startsWith(path + '/');
   };

@@ -4,6 +4,9 @@ Description=docsnx daily email-sync digest (push for unreviewed documents)
 # what docsnx.service still declares. A missing local unit must not make the
 # timer's job unstartable.
 After=network-online.target
+# The hourly read starts at the same minute: wait for it, so what it finds is in
+# this push. Ordering only; it does not start the read.
+After=docsnx-emailsync.service
 Wants=network-online.target
 
 [Service]

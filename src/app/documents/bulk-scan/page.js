@@ -701,7 +701,7 @@ export default function BulkScanPage() {
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: hit.map((i) => i.id) }),
-    }).catch(() => {});
+    }).then(() => window.dispatchEvent(new Event('docsnx:email-sync-changed'))).catch(() => {});
   };
   useEffect(() => {
     const handed = takeEmailImport();
@@ -730,7 +730,7 @@ export default function BulkScanPage() {
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids }),
-    }).catch(() => {});
+    }).then(() => window.dispatchEvent(new Event('docsnx:email-sync-changed'))).catch(() => {});
   }, [status, saveResults]);
 
   const removeFile = (index) => {

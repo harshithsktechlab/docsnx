@@ -1,18 +1,9 @@
 import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 import { db, withTenant } from '../db';
 import { vaultJsonFiles } from '@/db/schema';
-import {
-  type Drive,
-  type TenantDriveRow,
-  DRIVE_FILE_SCOPE,
-  downloadDriveFileBuffer,
-  ensureFolderPath,
-  getTenantDriveContext,
-  isDriveReauthRequired,
-  moveDriveFile,
-  uploadFileToDriveFolder,
-  withDriveRetry,
-} from '../googleDrive';
+import type { TenantDriveRow } from '../googleDrive';
+import { makeFileRef, parseFileRef } from '../storageDrives/fileRef';
+import { resolveStorageForObject, resolveWriteStorage } from '../storageDrives/resolve';
 import { type CategoryKey, categoryLabel } from '../documentCategories';
 import { openJson, sealJson } from '../tenantCrypto';
 import { VaultError, toVaultError } from './vaultErrors';
@@ -134,27 +125,6 @@ function storeAad(
 }
 
 
-async function driveContext(
-  tenant: TenantDriveRow & { id: string }
-): Promise<{ drive: Drive; rootFolderId: string }> {
-  let context;
-  try {
-    context = await getTenantDriveContext(tenant);
-  } catch (error) {
-    if (isDriveReauthRequired(error)) {
-      throw new VaultError('DRIVE_NOT_CONNECTED', `tenant ${tenant.id} grant unusable`, error);
-    }
-    throw toVaultError(error, `tenant ${tenant.id} Drive context`);
-  }
-  if (!context) {
-    throw new VaultError(
-      'DRIVE_NOT_CONNECTED',
-      `tenant ${tenant.id} has no usable credentials — no grant stored, or one granted without ${DRIVE_FILE_SCOPE}`,
-    );
-  }
-  return { drive: context.drive, rootFolderId: context.folderId };
-}
-
 async function readPointer(
   tenantId: string,
   companyId: string | null | undefined,
@@ -204,11 +174,14 @@ export async function readJsonStore<R = Record<string, unknown>>(
     ctx.tenantId, ctx.companyId, module, categoryKey, pointer.revision);
   if (cached) return { store: cached, pointer };
 
-  const { drive } = await driveContext(ctx.tenant);
+  // The store is read from the drive it was written to, which is not
+  // necessarily the drive this workspace writes to today.
+  const pointerRef = parseFileRef(pointer.driveFileId);
+  const { backend } = await resolveStorageForObject(ctx.tenant, pointerRef.connectionId);
 
   let raw: Buffer;
   try {
-    raw = await downloadDriveFileBuffer(drive, pointer.driveFileId);
+    raw = await backend.download(pointerRef.itemId);
   } catch (error) {
     const vaultError = toVaultError(error, `read store ${module}/${categoryLabel(categoryKey)}`);
     if (vaultError.code === 'VAULT_FILE_MISSING') {
@@ -300,9 +273,29 @@ async function writeStore<R = Record<string, unknown>>(
     store.updatedAt = new Date().toISOString();
     store.updatedBy = ctx.userId ?? null;
 
-    const { drive, rootFolderId } = await driveContext(ctx.tenant);
-    const folderId = await ensureFolderPath(
-      drive, rootFolderId, jsonFolderPath(module, { companyId: ctx.companyId }));
+    // Where this workspace writes NOW — which, after a drive switch, is not
+    // where the store file currently lives. See "ROLL FORWARD" below.
+    const { backend, rootFolderId, connectionId } = await resolveWriteStorage(ctx.tenant, ctx.companyId);
+    const folderId = await backend.ensureFolderPath(
+      rootFolderId, jsonFolderPath(module, { companyId: ctx.companyId }));
+
+    // ── ROLL FORWARD ───────────────────────────────────────────────────────
+    // A store small enough to be re-sealed and re-uploaded whole on every write
+    // is also small enough to MOVE with the first write after a switch. The
+    // store was read above from its old drive, so it is already in hand: write
+    // it to the new drive as a fresh file and repoint the row, and from then on
+    // the category's metadata lives on the drive the workspace chose.
+    //
+    // Without this, a record added after the switch would put its file on the
+    // new drive but its metadata into the old drive's store — and revoking the
+    // old drive would take down records the user thinks are on the new one.
+    //
+    // The old copy is deliberately left where it is: deleting from a drive the
+    // user is moving away from is not ours to do. Documents' own files are not
+    // touched either; those migrate in a later step, not here.
+    const pointerRef = pointer?.driveFileId ? parseFileRef(pointer.driveFileId) : null;
+    const rollingForward = Boolean(pointerRef) && pointerRef!.connectionId !== connectionId;
+    const existingItemId = pointerRef && !rollingForward ? pointerRef.itemId : null;
 
     // ── THE FILE FOLLOWS ITS FOLDER ────────────────────────────────────────
     // The pointer's folder is where the file actually IS; `folderId` is where
@@ -316,8 +309,8 @@ async function writeStore<R = Record<string, unknown>>(
     //
     // Costs nothing in the steady state — the ids match and `moveDriveFile`
     // returns immediately.
-    if (pointer?.driveFileId && pointer.driveFolderId !== folderId) {
-      await moveDriveFile(drive, pointer.driveFileId, pointer.driveFolderId, folderId);
+    if (existingItemId && pointer!.driveFolderId !== folderId) {
+      await backend.move(existingItemId, pointer!.driveFolderId, folderId);
     }
 
     const { envelope, keyVersion } = await sealJson(ctx.tenantId, store, {
@@ -332,16 +325,14 @@ async function writeStore<R = Record<string, unknown>>(
     // The envelope goes up as a STRING, not a Buffer: googleapis calls
     // `body.pipe()` on anything that is not a string, so a Buffer fails with
     // "body.pipe is not a function" at request time.
-    const { id: driveFileId } = await withDriveRetry(() =>
-      uploadFileToDriveFolder(
-        drive,
-        folderId,
-        buildJsonFileName(module, categoryKey),
-        'application/json',
-        envelope,
-        pointer?.driveFileId
-      )
-    );
+    const { id: itemId } = await backend.upload({
+      folderId,
+      name: buildJsonFileName(module, categoryKey),
+      mimeType: 'application/json',
+      body: envelope,
+      existingId: existingItemId,
+    });
+    const driveFileId = makeFileRef(connectionId, itemId);
 
     await persistPointer(ctx.tenantId, ctx.companyId, module, categoryKey, {
       driveFileId,

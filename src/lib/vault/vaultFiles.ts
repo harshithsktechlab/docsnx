@@ -1,21 +1,10 @@
 import crypto from 'crypto';
-import { Readable } from 'stream';
-import {
-  type Drive,
-  type TenantDriveRow,
-  DRIVE_FILE_SCOPE,
-  deleteDriveFile,
-  downloadDriveFileBuffer,
-  ensureFolderPath,
-  getTenantDriveContext,
-  isDriveReauthRequired,
-  setDriveAppProperties,
-  uploadFileToDriveFolder,
-  withDriveRetry,
-} from '../googleDrive';
+import type { TenantDriveRow } from '../googleDrive';
+import { makeFileRef, parseFileRef } from '../storageDrives/fileRef';
+import { resolveStorageForObject, resolveWriteStorage } from '../storageDrives/resolve';
 import { type CategoryKey, categoryLabel } from '../documentCategories';
 import { openBuffer, sealBuffer } from '../tenantCrypto';
-import { VaultError, toVaultError } from './vaultErrors';
+import { toVaultError } from './vaultErrors';
 import {
   buildDocumentFileName,
   documentAppProperties,
@@ -106,34 +95,6 @@ function fileAad(
 }
 
 /**
- * Resolves a Drive client and the tenant's root folder.
- *
- * A dead grant is reported as DRIVE_NOT_CONNECTED rather than falling back to
- * local disk: the tenant chose Drive, and quietly writing their documents to
- * this server's filesystem instead would be worse than a clear "reconnect".
- */
-async function driveContext(
-  tenant: TenantDriveRow & { id: string }
-): Promise<{ drive: Drive; rootFolderId: string }> {
-  let context;
-  try {
-    context = await getTenantDriveContext(tenant);
-  } catch (error) {
-    if (isDriveReauthRequired(error)) {
-      throw new VaultError('DRIVE_NOT_CONNECTED', `tenant ${tenant.id} grant unusable`, error);
-    }
-    throw toVaultError(error, `tenant ${tenant.id} Drive context`);
-  }
-  if (!context) {
-    throw new VaultError(
-      'DRIVE_NOT_CONNECTED',
-      `tenant ${tenant.id} has no usable credentials — no grant stored, or one granted without ${DRIVE_FILE_SCOPE}`,
-    );
-  }
-  return { drive: context.drive, rootFolderId: context.folderId };
-}
-
-/**
  * Encrypts a document and files it under its category folder.
  *
  * Creates `Documents/<module_key>/<document_key>/` on first use for that
@@ -145,11 +106,16 @@ export async function storeDocumentFile(
 ): Promise<StoredDocumentFile> {
   const { tenant, documentId, ownerId, categoryKey, bytes, fileId } = input;
 
-  const { drive, rootFolderId } = await driveContext(tenant);
+  // A replace-in-place stays on the drive the file already lives on; anything
+  // new goes to wherever this workspace writes NOW. That is what lets a
+  // workspace switch drives without stranding or splitting its older files.
+  const existing = input.existingFileId ? parseFileRef(input.existingFileId) : null;
+  const { backend, rootFolderId, connectionId } = existing
+    ? await resolveStorageForObject(tenant, existing.connectionId)
+    : await resolveWriteStorage(tenant, input.companyId);
 
   try {
-    const folderId = await ensureFolderPath(
-      drive,
+    const folderId = await backend.ensureFolderPath(
       rootFolderId,
       documentFolderPath(categoryKey, { companyId: input.companyId })
     );
@@ -168,22 +134,19 @@ export async function storeDocumentFile(
 
     // application/octet-stream, not the real type: Drive should not advertise
     // that this is a PDF when its contents are ciphertext.
-    const { id: driveFileId } = await withDriveRetry(() =>
-      uploadFileToDriveFolder(
-        drive,
-        folderId,
-        fileName,
-        'application/octet-stream',
-        Readable.from(framed),
-        input.existingFileId ?? undefined
-      )
-    );
+    const { id: itemId } = await backend.upload({
+      folderId,
+      name: fileName,
+      mimeType: 'application/octet-stream',
+      body: framed,
+      existingId: existing?.itemId ?? null,
+    });
 
     // Ownership tagged twice: in the filename, and here where it survives the
-    // user renaming the file in their own Drive and stays queryable.
-    await setDriveAppProperties(
-      drive,
-      driveFileId,
+    // user renaming the file in their own Drive and stays queryable. (A drive
+    // with no such facility skips it; the database pointers are the authority.)
+    await backend.setMarker(
+      itemId,
       documentAppProperties({
         tenantId: tenant.id,
         documentId,
@@ -194,7 +157,7 @@ export async function storeDocumentFile(
     );
 
     return {
-      driveFileId,
+      driveFileId: makeFileRef(connectionId, itemId),
       driveFolderId: folderId,
       contentHash,
       encryptedSize: framed.length,
@@ -232,11 +195,12 @@ export interface OpenDocumentFileInput {
 /** Fetches and decrypts one file of a document. */
 export async function openDocumentFile(input: OpenDocumentFileInput): Promise<Buffer> {
   const { tenant, documentId, categoryKey, driveFileId, fileId } = input;
-  const { drive } = await driveContext(tenant);
+  const ref = parseFileRef(driveFileId);
+  const { backend } = await resolveStorageForObject(tenant, ref.connectionId);
 
   let framed: Buffer;
   try {
-    framed = await downloadDriveFileBuffer(drive, driveFileId);
+    framed = await backend.download(ref.itemId);
   } catch (error) {
     const vaultError = toVaultError(error, `download ${driveFileId}`);
     // A pointer to a file the user trashed is missing, not a transport failure.
@@ -260,9 +224,10 @@ export async function trashDocumentFile(
   tenant: TenantDriveRow & { id: string },
   driveFileId: string
 ): Promise<void> {
-  const { drive } = await driveContext(tenant);
+  const ref = parseFileRef(driveFileId);
+  const { backend } = await resolveStorageForObject(tenant, ref.connectionId);
   try {
-    await deleteDriveFile(drive, driveFileId);
+    await backend.remove(ref.itemId);
   } catch (error) {
     throw toVaultError(error, `trash ${driveFileId}`);
   }
@@ -298,10 +263,27 @@ export async function purgeDocumentFiles(
   const failed: Array<{ driveFileId: string; error: unknown }> = [];
   if (ids.length === 0) return { purged, failed };
 
-  const { drive } = await driveContext(tenant);
+  // One record can own objects on more than one drive (pages written before a
+  // switch, an attachment added after it), so each id is resolved to its own
+  // drive. A drive that cannot be reached fails ITS ids and leaves the rest.
+  const contexts = new Map<string, Awaited<ReturnType<typeof resolveStorageForObject>> | Error>();
   for (const driveFileId of ids) {
+    const ref = parseFileRef(driveFileId);
+    const key = ref.connectionId ?? '';
+    if (!contexts.has(key)) {
+      try {
+        contexts.set(key, await resolveStorageForObject(tenant, ref.connectionId));
+      } catch (error) {
+        contexts.set(key, error as Error);
+      }
+    }
+    const ctx = contexts.get(key)!;
+    if (ctx instanceof Error) {
+      failed.push({ driveFileId, error: toVaultError(ctx, `purge ${driveFileId}`) });
+      continue;
+    }
     try {
-      await deleteDriveFile(drive, driveFileId, { permanent: true });
+      await ctx.backend.remove(ref.itemId, { permanent: true });
       purged.push(driveFileId);
     } catch (error) {
       failed.push({ driveFileId, error: toVaultError(error, `purge ${driveFileId}`) });

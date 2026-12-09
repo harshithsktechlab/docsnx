@@ -98,52 +98,67 @@ export async function getUserFromRequest(req: Request): Promise<AuthUser | null>
     const decoded = verifyToken(token);
     if (!decoded || !decoded.userId) return null;
     
-    const user = await db.query.users.findFirst({
-      where: (users, { eq }) => eq(users.id, decoded.userId),
-      with: {
-        permissions: true,
-        tenant: true,
-      },
-    });
-    
+    const user = await loadAuthUser(decoded.userId);
     if (!user) return null;
 
-    // A token outlives the account it was minted for: removal and turning
-    // sign-in off both have to end sessions already open, not just refuse the
-    // next login. The JWT is valid for 7 days, so this check is the only thing
-    // that does it.
-    if (user.deletedAt || user.signInDisabledAt) return null;
-
-    // A seat that is still an unanswered invitation (or was declined / removed)
-    // is not an account the person can use, whatever token they hold (0082).
-    if (user.membershipStatus !== 'active') return null;
-
-    // Remove password hash for security
-    const { passwordHash, ...safeUser } = user;
-    
-    /**
-     * Subscription state, per axis and for the account as a whole. A null expiry
-     * is lifetime, not lapsed — see planGate.
-     *
-     * Both are computed here, once, so every downstream gate reads the same
-     * answer. `hasPermission`, `hasCompanyAccess` and `accessibleCompanies` all
-     * branch on these three lines further down this file.
-     */
-    // EXPIRED, not "unpaid" — see the note above `tenantFullyExpired`. These
-    // feed `hasPermission` and the company gates, which have never refused a
-    // tenant for simply not having chosen a plan yet.
-    const lapsedOn = (axis: 'personal' | 'business') =>
-      axisStatus(safeUser.tenant, axis).isExpired;
-
-    return {
-      ...safeUser,
-      isExpired: tenantFullyExpired(safeUser.tenant),
-      planExpiry: { personal: lapsedOn('personal'), business: lapsedOn('business') },
-    };
+    // When this session's token was signed, i.e. when the person logged in.
+    return { ...user, sessionIssuedAt: (decoded as { iat?: number }).iat ?? null };
   } catch (error) {
     console.error('Error resolving user from request:', error);
     return null;
   }
+}
+
+/**
+ * The same account `getUserFromRequest` returns, for a caller that has already
+ * established WHO this is by some other signed means — an OAuth `state`, on a
+ * callback the SameSite=Strict session cookie is not sent to.
+ *
+ * It authenticates nothing: never pass it an id taken from a request as-is.
+ */
+export async function loadAuthUser(userId: string): Promise<AuthUser | null> {
+  const user = await db.query.users.findFirst({
+    where: (users, { eq }) => eq(users.id, userId),
+    with: {
+      permissions: true,
+      tenant: true,
+    },
+  });
+  
+  if (!user) return null;
+
+  // A token outlives the account it was minted for: removal and turning
+  // sign-in off both have to end sessions already open, not just refuse the
+  // next login. The JWT is valid for 7 days, so this check is the only thing
+  // that does it.
+  if (user.deletedAt || user.signInDisabledAt) return null;
+
+  // A seat that is still an unanswered invitation (or was declined / removed)
+  // is not an account the person can use, whatever token they hold (0082).
+  if (user.membershipStatus !== 'active') return null;
+
+  // Remove password hash for security
+  const { passwordHash, ...safeUser } = user;
+  
+  /**
+   * Subscription state, per axis and for the account as a whole. A null expiry
+   * is lifetime, not lapsed — see planGate.
+   *
+   * Both are computed here, once, so every downstream gate reads the same
+   * answer. `hasPermission`, `hasCompanyAccess` and `accessibleCompanies` all
+   * branch on these three lines further down this file.
+   */
+  // EXPIRED, not "unpaid" — see the note above `tenantFullyExpired`. These
+  // feed `hasPermission` and the company gates, which have never refused a
+  // tenant for simply not having chosen a plan yet.
+  const lapsedOn = (axis: 'personal' | 'business') =>
+    axisStatus(safeUser.tenant, axis).isExpired;
+
+  return {
+    ...safeUser,
+    isExpired: tenantFullyExpired(safeUser.tenant),
+    planExpiry: { personal: lapsedOn('personal'), business: lapsedOn('business') },
+  };
 }
 
 /**

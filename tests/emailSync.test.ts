@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { isLockedNote, LOCKED_NOTE, UNAVAILABLE_NOTE } from '../src/lib/emailSync/types';
 import {
   cleanFilename, cleanSubject, isCandidateAttachment, parseSenderEmail, MIN_IMAGE_BYTES, MAX_ATTACHMENT_BYTES,
 } from '../src/lib/emailSync/rules';
@@ -152,5 +153,33 @@ describe('providerFetch 403 handling', () => {
     } finally {
       globalThis.fetch = real;
     }
+  });
+});
+
+describe('listGmail with no new mail', () => {
+  it('treats the 204 empty reply as an empty list', async () => {
+    const { listGmail } = await import('../src/lib/emailSync/gmail');
+    const real = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (url: string) => String(url).includes('oauth2.')
+        ? new Response(JSON.stringify({ access_token: 't' }), { status: 200 })
+        : new Response(null, { status: 204 })) as typeof fetch;
+      const out = await listGmail({ refreshToken: 'r' }, new Date());
+      expect(out).toEqual({ found: [], newestSeen: null, truncated: false });
+    } finally {
+      globalThis.fetch = real;
+    }
+  });
+});
+
+describe('isLockedNote', () => {
+  it('knows a locked PDF by the current note and by the one older rows carry', () => {
+    expect(isLockedNote(LOCKED_NOTE)).toBe(true);
+    expect(isLockedNote('Password-protected PDF — Power Scan cannot open it. Add it from the Document Manager, which asks for the password.')).toBe(true);
+  });
+
+  it('leaves other "add manually" rows alone', () => {
+    expect(isLockedNote(UNAVAILABLE_NOTE)).toBe(false);
+    expect(isLockedNote(null)).toBe(false);
   });
 });

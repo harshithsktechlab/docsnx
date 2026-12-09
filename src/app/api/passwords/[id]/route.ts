@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { deletePasswordInVault, revealPassword, storePasswordInVault } from '@/lib/vault/vaultPasswords';
 import { vaultErrorResponse } from '@/lib/vault/vaultErrors';
-import { requireDriveConnected } from '@/lib/vault/vaultMode';
+import { requireStorageConnected } from '@/lib/vault/vaultMode';
 import { resolveHolder, assertHolderInTenant, holderErrorResponse } from '@/lib/records/handler';
 import { isWorkspaceMember } from '@/lib/records/workspaceMembers';
 import { serverError } from '@/lib/routeError';
@@ -186,7 +186,7 @@ export async function PUT(req: NextRequest, { params }: { params: Promise<{ id: 
       return NextResponse.json({ error: 'That user is not part of this workspace' }, { status: 400 });
     }
 
-    const blocked = requireDriveConnected(user.tenant);
+    const blocked = await requireStorageConnected(user.tenant, scope.companyId);
     if (blocked) return blocked;
 
     const ctx = {

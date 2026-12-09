@@ -11,7 +11,7 @@ import { parseQueryParams, buildListQueryHelper } from '@/lib/api-pagination';
 import { splitFilterValues } from '@/lib/listFilters';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { driveReauthResponse, uploadTypeResponse, storageLimitResponse } from '@/lib/uploadErrors';
-import { requireDriveConnected } from '@/lib/vault/vaultMode';
+import { requireStorageConnected } from '@/lib/vault/vaultMode';
 import { resolveUtilityCompany } from '@/lib/records/companyScope';
 import { isClientModule, keysForWorkspace } from '@/lib/documentCategories';
 import { contextForClient } from '@/lib/clients/clientScope';
@@ -421,9 +421,6 @@ export async function POST(req: Request) {
     const gate = requireActivePlan(user);
     if (gate) return gate;
 
-    const driveRequired = requireDriveConnected(user.tenant);
-    if (driveRequired) return driveRequired;
-
     const formData = await req.formData();
     const replaceId = formData.get('replaceId') as string | null;
 
@@ -490,6 +487,13 @@ export async function POST(req: Request) {
     // `createRecord` rather than filed somewhere the member cannot see it.
     const writeScope = await resolveUtilityCompany(req, user);
     if ('error' in writeScope) return writeScope.error;
+
+    // Whether THIS workspace has a drive to store into — Personal, a company on
+    // "same as Personal", or a company with its own. Asked once the workspace is
+    // proven, because the answer is a property of the workspace.
+    const driveRequired = await requireStorageConnected(user.tenant, writeScope.companyId);
+    if (driveRequired) return driveRequired;
+
     let writeCtx = await documentManagerContext(user, requiredPermission, writeScope.companyId);
     if (writeCtx.keys.length === 0) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });

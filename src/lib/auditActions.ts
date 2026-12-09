@@ -190,6 +190,17 @@ export const ACTIONS = {
      */
     operator_inspect: 'google_drive.operator_inspect',
   },
+  /** A OneDrive was linked, unlinked or revoked as a storage drive. */
+  onedrive: {
+    connect: 'onedrive.connect',
+    disconnect: 'onedrive.disconnect',
+    revoke: 'onedrive.revoke',
+  },
+  /** Which drive a workspace stores into changed. Names no provider's grant. */
+  storage: {
+    provider_switched: 'storage.provider_switched',
+    company_source_changed: 'storage.company_source_changed',
+  },
   /** A person linked or unlinked a mailbox for attachment sync. */
   email_sync: {
     connect: 'email_sync.connect',
@@ -390,6 +401,7 @@ const VERB_LABELS: Record<string, string> = {
   bulk_export: 'Downloaded',
   restore: 'Restored',
   connect: 'Connected',
+  switch: 'Switched',
   disconnect: 'Disconnected',
   revoke: 'Disconnected',
   integration_enabled: 'Enabled',
@@ -442,6 +454,8 @@ const VERB_LABELS: Record<string, string> = {
   tenant_switched: 'Switched',
   personal_account_created: 'Created',
   operator_inspect: 'Inspected',
+  provider_switched: 'Changed',
+  company_source_changed: 'Changed',
 };
 
 /**
@@ -507,6 +521,8 @@ const ENTITY_LABELS: Record<string, string> = {
   tenant: 'Account',
   auth: 'Sign-in',
   google_drive: 'Google Drive',
+  onedrive: 'OneDrive',
+  storage: 'Storage',
   email_sync: 'Email sync',
   backup: 'Backup',
   whatsapp: 'WhatsApp',

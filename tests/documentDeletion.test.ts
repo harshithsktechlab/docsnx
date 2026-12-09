@@ -55,6 +55,11 @@ const EXEMPT: Record<string, string> = {
   // on disk until it is purged; filtering them out here would leave exactly
   // those behind, permanently, in the one operation whose entire purpose is
   // that nothing survives it.
+  // Storage status. Counts what each drive still holds, and a trashed document
+  // keeps its file on the drive until it is purged — the count has to include it,
+  // or the admin is told a drive is empty while it can still be restored from.
+  'lib/storageDrives/status.ts':
+    'counts files held per drive — a trashed document still owns its file',
   'lib/account/accountErasure.ts':
     'erasure — a soft-deleted row still owns files, and this is what removes them',
 };

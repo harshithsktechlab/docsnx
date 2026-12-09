@@ -1,14 +1,13 @@
 import { NextResponse } from 'next/server';
-import { and, eq } from 'drizzle-orm';
-import { db, withTenant } from '@/lib/db';
-import { emailConnections, users } from '@/db/schema';
-import { getUserFromRequest, hasCompanyAccess } from '@/lib/auth';
+import { withTenant } from '@/lib/db';
+import { getUserFromRequest, hasCompanyAccess, hasPersonalAccess, loadAuthUser } from '@/lib/auth';
 import { getAppBaseUrl } from '@/lib/appUrl';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { verifyEmailOAuthState } from '@/lib/emailSync/oauthState';
 import { gmailAccountEmail, gmailExchangeCode, gmailHasReadScope } from '@/lib/emailSync/gmail';
 import { outlookAccountEmail, outlookExchangeCode, outlookHasReadScope } from '@/lib/emailSync/outlook';
 import { sealRefreshToken } from '@/lib/emailSync/connections';
+import { saveConnectedMailbox } from '@/lib/emailSync/shares';
 import { syncConnection } from '@/lib/emailSync/sync';
 import { ReauthRequiredError } from '@/lib/emailSync/types';
 
@@ -17,8 +16,9 @@ export const dynamic = 'force-dynamic';
 /** First sync reads this far back, so the first list is not empty. */
 const FIRST_SYNC_LOOKBACK_DAYS = 7;
 
-function backTo(req: Request, status: string, origin?: string) {
-  const url = new URL('/profile', origin || getAppBaseUrl(req));
+function backTo(req: Request, status: string, origin?: string, companyId?: string | null) {
+  const url = new URL('/settings', origin || getAppBaseUrl(req));
+  if (companyId) url.searchParams.set('company', companyId);
   url.searchParams.set('email_sync', status);
   return NextResponse.redirect(url);
 }
@@ -35,17 +35,17 @@ export async function GET(req: Request, ctx: { params: Promise<{ provider: strin
   const { provider } = await ctx.params;
   const { searchParams } = new URL(req.url);
   const state = verifyEmailOAuthState(searchParams.get('state'));
-  const back = (status: string) => backTo(req, status, state?.origin);
+  const back = (status: string) => backTo(req, status, state?.origin, state?.companyId);
 
   try {
     if (!state || state.provider !== provider) return back('invalid_state');
     if (searchParams.get('error')) return back('cancelled');
 
-    const user = await db.query.users.findFirst({
-      where: eq(users.id, state.userId),
-      columns: { id: true, tenantId: true, role: true, deletedAt: true },
-    });
-    if (!user || user.tenantId !== state.tenantId || user.deletedAt || user.role === 'SUPER_ADMIN') {
+    // Loaded from the signed state, with the same refusals a session gets
+    // (removed, sign-in off, seat not active). Not from the cookie, which is
+    // usually absent here.
+    const user = await loadAuthUser(state.userId);
+    if (!user || user.tenantId !== state.tenantId || user.role === 'SUPER_ADMIN') {
       return back('forbidden');
     }
     // If the cookie did reach us it must be the same person.
@@ -54,10 +54,10 @@ export async function GET(req: Request, ctx: { params: Promise<{ provider: strin
 
     // Re-check the workspace the state carries: access may have changed in the
     // ten minutes since the flow began.
-    if (state.companyId) {
-      const sess = session ?? (await getUserFromRequest(req));
-      if (!sess || !(await hasCompanyAccess(sess, state.companyId))) return back('forbidden');
-    }
+    const allowed = state.companyId
+      ? await hasCompanyAccess(user, state.companyId)
+      : hasPersonalAccess(user);
+    if (!allowed) return back('forbidden');
 
     const code = searchParams.get('code');
     if (!code) return back('missing_code');
@@ -77,27 +77,16 @@ export async function GET(req: Request, ctx: { params: Promise<{ provider: strin
       : await outlookAccountEmail(tokens.accessToken);
     if (!accountEmail) return back('error');
 
-    const now = new Date();
     const sealed = sealRefreshToken(tokens.refreshToken);
-    const conn = await withTenant(user.tenantId, async (tx) => {
-      const [row] = await tx
-        .insert(emailConnections)
-        .values({
-          tenantId: user.tenantId,
-          userId: user.id,
-          companyId: state.companyId,
-          provider,
-          accountEmail,
-          refreshToken: sealed,
-          status: 'active',
-          cursorAt: new Date(now.getTime() - FIRST_SYNC_LOOKBACK_DAYS * 86_400_000),
-        })
-        // Reconnecting the same mailbox revives the row (and its candidates).
-        .onConflictDoUpdate({
-          target: [emailConnections.userId, emailConnections.provider, emailConnections.accountEmail],
-          set: { refreshToken: sealed, status: 'active', lastError: null, companyId: state.companyId, updatedAt: now },
-        })
-        .returning();
+    const { row: conn, addedHere } = await withTenant(user.tenantId, async (tx) => {
+      const saved = await saveConnectedMailbox(tx, {
+        tenantId: user.tenantId,
+        userId: user.id,
+        provider,
+        accountEmail,
+        refreshToken: sealed,
+        cursorAt: new Date(Date.now() - FIRST_SYNC_LOOKBACK_DAYS * 86_400_000),
+      }, state.companyId);
 
       await writeAudit({
         tenantId: user.tenantId,
@@ -107,15 +96,15 @@ export async function GET(req: Request, ctx: { params: Promise<{ provider: strin
         details: auditSentence('connect', { kind: 'Email sync', name: `${accountEmail} (${provider})` }),
         req,
         entityType: 'email_connections',
-        entityId: row.id,
+        entityId: saved.row.id,
       }, tx);
-      return row;
+      return saved;
     });
 
     // First look right away, so the person lands on a list rather than a promise.
     // Best-effort: the hourly job is the safety net.
     await syncConnection(conn).catch(() => undefined);
-    return back('connected');
+    return back(addedHere ? 'shared' : 'connected');
   } catch (err) {
     const message = err instanceof Error ? err.message : 'unknown';
     console.error('[email-sync] callback failed:', message);

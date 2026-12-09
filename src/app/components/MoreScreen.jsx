@@ -125,6 +125,11 @@ export default function MoreScreen({ companyId = null }) {
   const overviewLinks = [
     { name: 'Document Manager', path: utilityNavPath('/documents', companyId) },
     { name: 'AI Analysis', path: utilityNavPath('/analysis', companyId) },
+    // Documents found in a connected mailbox. The desktop rail carries this row
+    // (Shell.js, Overview group) with the same SUPER_ADMIN exclusion — the
+    // Overview card is already hidden for that role. /email-sync is not a path
+    // `utilityNavPath` knows, so the company rides as a query, as in the rail.
+    { name: 'Email Sync', path: companyId ? `/email-sync?company=${companyId}` : '/email-sync' },
     // Documents kept for the company's clients — business workspace only, the
     // same entry the desktop rail carries.
     ...(companyId && (clientCan(user, 'biz_client_individual', null, 'view') || clientCan(user, 'biz_client_company', null, 'view'))

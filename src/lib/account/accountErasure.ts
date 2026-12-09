@@ -42,6 +42,8 @@ import {
   getTenantDriveClient,
   revokeDriveTokens,
 } from '@/lib/googleDrive';
+import { purgeExtraDrives } from '@/lib/storageDrives/erasure';
+import { isLegacyGoogleRef } from '@/lib/storageDrives/fileRef';
 
 /** The tenant columns an erasure needs. Never assembled from a request body. */
 export interface ErasableTenant {
@@ -166,6 +168,14 @@ export async function purgeTenantDrive(tenant: ErasableTenant): Promise<DrivePur
     failures: [],
   };
 
+  // Drives held in storage_connections (OneDrive, a company's own drive) go
+  // first and independently: a tenant on OneDrive alone has no Google grant, and
+  // must not be skipped by the early return below.
+  const extra = await purgeExtraDrives(tenant.id, 'all');
+  outcome.folderDeleted = extra.folderDeleted;
+  outcome.grantRevoked = extra.grantsRevoked > 0;
+  outcome.failures.push(...extra.failures);
+
   const client = getTenantDriveClient(tenant.id, tenant.googleDriveTokens);
   if (!client) {
     // No usable credentials. Either the tenant never connected Drive, or the
@@ -224,7 +234,7 @@ export async function purgeTenantDrive(tenant: ErasableTenant): Promise<DrivePur
   }
 
   // ── 4. Hand the keys back ─────────────────────────────────────────────────
-  outcome.grantRevoked = await revokeDriveTokens(tenant.googleDriveTokens);
+  outcome.grantRevoked = (await revokeDriveTokens(tenant.googleDriveTokens)) || outcome.grantRevoked;
 
   if (outcome.failures.length > 0) {
     console.error(
@@ -250,7 +260,11 @@ async function collectRecordedDriveFileIds(tenantId: string): Promise<string[]> 
         .from(documents)
         .where(and(eq(documents.tenantId, tenantId), isNotNull(documents.fileDriveId)));
 
-      return [...new Set([...stores, ...files].map((r) => r.id).filter(Boolean))] as string[];
+      // Google-only: this sweep runs with the tenant's Google client, so a
+      // reference to another drive (`c:<id>:<item>`) is not an id it could use.
+      return [...new Set(
+        [...stores, ...files].map((r) => r.id).filter((id): id is string => Boolean(id) && isLegacyGoogleRef(id as string)),
+      )];
     });
   } catch (error) {
     console.error(`[erasure] tenant ${tenantId}: could not list recorded Drive file ids:`, error);

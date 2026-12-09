@@ -4,6 +4,7 @@ import { eq, and, or, isNull, gt, sql } from 'drizzle-orm';
 import { visibleDocument } from '@/lib/records/documentVisibility';
 import type { StorageStatus } from '@/lib/storagePressure';
 import { getDefaultPlan } from '@/lib/planProvisioning';
+import { findConnection } from '@/lib/storageDrives/connections';
 
 // Re-exported so existing server-side importers keep one entry point, while the
 // browser imports them straight from the dependency-free module.
@@ -34,6 +35,7 @@ export async function checkStorageLimit(
       where: eq(tenants.id, tenantId),
       columns: {
         googleDriveEnabled: true,
+        personalStorageProvider: true,
         // Which axes this tenant has, for the default-plan fallback below.
         accountType: true,
         subscriptionPlanId: true,
@@ -51,12 +53,23 @@ export async function checkStorageLimit(
     //    plan. Only a live grant earns this — a revoked one is cleared by
     //    handleDriveAuthFailure, which takes googleDriveEnabled down with it so
     //    the plan quota below applies again.
-    if (tenant.googleDriveEnabled && !opts.ignoreDriveBypass) {
-      const usage = tenant.driveUsageBytes;
-      const limit = tenant.driveLimitBytes;
-      const checkedAt = tenant.driveQuotaCheckedAt
-        ? new Date(tenant.driveQuotaCheckedAt).toISOString()
-        : null;
+    //
+    //    "Their own Drive" is whichever drive Personal writes to now: the
+    //    tenant's Google grant, or the Personal OneDrive connection. Only the
+    //    active one is measured — a drive kept just so older files keep opening
+    //    is not where new bytes go.
+    const onOneDrive = tenant.personalStorageProvider === 'onedrive';
+    const oneDrive = onOneDrive ? await findConnection(tenantId, null, 'onedrive') : null;
+    const driveEnabled = onOneDrive
+      ? Boolean(oneDrive?.tokens && oneDrive.enabled)
+      : tenant.googleDriveEnabled;
+    const driveName = onOneDrive ? 'OneDrive' : 'Google Drive';
+
+    if (driveEnabled && !opts.ignoreDriveBypass) {
+      const usage = onOneDrive ? oneDrive?.usageBytes : tenant.driveUsageBytes;
+      const limit = onOneDrive ? oneDrive?.limitBytes : tenant.driveLimitBytes;
+      const quotaAt = onOneDrive ? oneDrive?.quotaCheckedAt : tenant.driveQuotaCheckedAt;
+      const checkedAt = quotaAt ? new Date(quotaAt).toISOString() : null;
 
       // A real, measured ceiling. `limit` is 0 for a pooled Workspace account
       // that reports none, which is genuinely unlimited rather than full.
@@ -70,7 +83,7 @@ export async function checkStorageLimit(
           quotaCheckedAt: checkedAt,
           error: allowed
             ? undefined
-            : 'Your Google Drive is full. Free up space in Drive and try again.',
+            : `Your ${driveName} is full. Free up space and try again.`,
         };
       }
 

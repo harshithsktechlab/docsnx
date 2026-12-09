@@ -25,6 +25,13 @@ describe('pending upload hint', () => {
     expect(takePendingHint()).toBeNull();
   });
 
+  it('carries the mail row of an attachment sent by Email Sync', () => {
+    stashPendingFiles([file()], { emailCandidateId: 'mail-1' });
+
+    takePendingFiles();
+    expect(takePendingHint()).toEqual({ emailCandidateId: 'mail-1' });
+  });
+
   it('is not inherited by the next plain stash', () => {
     stashPendingFiles([file()], { categoryId: 'cat-1', read: false });
     // Never taken — the destination page was not mounted.

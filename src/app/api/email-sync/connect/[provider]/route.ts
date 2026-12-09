@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getUserFromRequest, hasCompanyAccess } from '@/lib/auth';
+import { getUserFromRequest, hasCompanyAccess, hasPersonalAccess } from '@/lib/auth';
 import { getRequestOrigin } from '@/lib/appUrl';
 import { isTrialEnded } from '@/lib/trial';
 import { gmailAuthUrl, isGmailConfigured } from '@/lib/emailSync/gmail';
@@ -9,9 +9,11 @@ import { isEmailProvider } from '@/lib/emailSync/types';
 
 export const dynamic = 'force-dynamic';
 
-/** Where every exit lands: the profile card, with a status for it to toast. */
-function backToProfile(req: Request, status: string) {
-  const url = new URL('/profile', getRequestOrigin(req));
+/** Where every exit lands: the card on Settings, with a status for it to toast. */
+function backToSettings(req: Request, status: string) {
+  const url = new URL('/settings', getRequestOrigin(req));
+  const companyId = new URL(req.url).searchParams.get('companyId');
+  if (companyId) url.searchParams.set('company', companyId);
   url.searchParams.set('email_sync', status);
   return NextResponse.redirect(url);
 }
@@ -28,22 +30,21 @@ export async function GET(req: Request, ctx: { params: Promise<{ provider: strin
   const { provider } = await ctx.params;
   const user = await getUserFromRequest(req);
   if (!user) return NextResponse.redirect(new URL('/login', getRequestOrigin(req)));
-  if (!isEmailProvider(provider)) return backToProfile(req, 'bad_provider');
-  if (user.role === 'SUPER_ADMIN') return backToProfile(req, 'forbidden');
+  if (!isEmailProvider(provider)) return backToSettings(req, 'bad_provider');
+  if (user.role === 'SUPER_ADMIN') return backToSettings(req, 'forbidden');
   if (isTrialEnded(user.tenant)) {
     return NextResponse.redirect(new URL('/billing?expired=1', getRequestOrigin(req)));
   }
 
   const configured = provider === 'gmail' ? isGmailConfigured() : isOutlookConfigured();
-  if (!configured) return backToProfile(req, 'not_configured');
+  if (!configured) return backToSettings(req, 'not_configured');
 
   // Which workspace approved files will upload into. The value is checked HERE
   // and baked into the signed state; the callback does not re-trust the URL.
   const requested = new URL(req.url).searchParams.get('companyId');
   const companyId = requested && requested !== 'personal' ? requested : null;
-  if (companyId && !(await hasCompanyAccess(user, companyId))) {
-    return backToProfile(req, 'forbidden');
-  }
+  const allowed = companyId ? await hasCompanyAccess(user, companyId) : hasPersonalAccess(user);
+  if (!allowed) return backToSettings(req, 'forbidden');
 
   const state = signEmailOAuthState({
     tenantId: user.tenantId,

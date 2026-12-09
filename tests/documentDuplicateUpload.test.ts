@@ -59,6 +59,10 @@ vi.mock('@/lib/db', () => {
   };
   return { db: chain, withTenant: async (_t: string, cb: any) => cb(chain) };
 });
+vi.mock('@/lib/storageDrives/readiness', () => ({
+  getStorageReadiness: vi.fn(async () => ({ ready: true, provider: 'google_drive' })),
+  notReadyMessage: vi.fn(() => ''),
+}));
 vi.mock('@/lib/auth', () => ({
   getUserFromRequest: vi.fn(async () => ({
     id: 'u1',

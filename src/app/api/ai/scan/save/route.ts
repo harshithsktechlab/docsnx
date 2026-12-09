@@ -46,7 +46,7 @@ import { autoUpdateProfile } from '@/lib/profileUpdater';
 import { writeAudit, ACTIONS } from '@/lib/audit';
 import { auditSentence, categoryPhrase, recordAction } from '@/lib/auditActions';
 import { resolveCategory } from '@/lib/documentCategoryResolver';
-import { usesVault } from '@/lib/vault/vaultMode';
+import { usesVaultFor } from '@/lib/vault/vaultMode';
 import {
   assertHolderInTenant,
   canAnyInScope,
@@ -418,8 +418,8 @@ export async function POST(req: Request) {
         }
 
         // ── Every record module, one path ─────────────────────────────────
-        if (recordFiles.length > 0 && !usesVault(user.tenant)) {
-          throw new Error('Google Drive must be connected before scanned files can be stored.');
+        if (recordFiles.length > 0 && !await usesVaultFor(user.tenant, companyId)) {
+          throw new Error('A storage drive (Google Drive or OneDrive) must be connected before scanned files can be stored.');
         }
 
         const created = await createRecord(
@@ -752,8 +752,8 @@ async function checkBatch({
       }
 
       const recordFiles = (fileIndices || []).map((i: number) => files?.[i]).filter(Boolean);
-      if (recordFiles.length > 0 && !usesVault(user.tenant)) {
-        fail({ error: 'Google Drive must be connected before scanned files can be stored.' });
+      if (recordFiles.length > 0 && !await usesVaultFor(user.tenant, companyId)) {
+        fail({ error: 'A storage drive (Google Drive or OneDrive) must be connected before scanned files can be stored.' });
         continue;
       }
 

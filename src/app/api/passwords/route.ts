@@ -12,7 +12,7 @@ import { parseQueryParams, buildListQueryHelper } from '@/lib/api-pagination';
 import { z } from 'zod';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { randomUUID } from 'crypto';
-import { requireDriveConnected } from '@/lib/vault/vaultMode';
+import { requireStorageConnected } from '@/lib/vault/vaultMode';
 import { resolveHolder, assertHolderInTenant, holderErrorResponse } from '@/lib/records/handler';
 import { isWorkspaceMember } from '@/lib/records/workspaceMembers';
 import { storePasswordInVault } from '@/lib/vault/vaultPasswords';
@@ -190,9 +190,9 @@ export async function POST(req: NextRequest) {
 
     const targetUserId = userId || user.id;
 
-    // Google Drive is mandatory — the secret is stored there, so without a
-    // grant there is nowhere to put it.
-    const blocked = requireDriveConnected(user.tenant);
+    // A drive is mandatory — the secret is stored there, so without a grant for
+    // THIS workspace there is nowhere to put it.
+    const blocked = await requireStorageConnected(user.tenant, writeScope.companyId);
     if (blocked) return blocked;
 
     const recordId = randomUUID();
