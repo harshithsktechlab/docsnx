@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { AlertTriangle, Cloud, HardDrive, Loader2, ShieldCheck, Unplug } from 'lucide-react';
 import {
@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Progress } from '@/components/ui/progress';
 import { onedriveResult, DRIVE_CHECKBOX_LABEL } from '@/lib/googleConnectResults';
 import { storagePressure } from '@/lib/storagePressure';
 import { apiCall } from '@/lib/net/apiRequest';
@@ -32,7 +33,7 @@ function statusBadge(d) {
   if (!d.scopeOk) return <Badge variant="warning">Permission missing</Badge>;
   if (d.active && d.enabled) return <Badge variant="success">In use for new files</Badge>;
   if (d.active) return <Badge variant="warning">In use &mdash; paused</Badge>;
-  return <Badge variant="secondary">Connected</Badge>;
+  return <Badge variant="secondary">Standby</Badge>;
 }
 
 /**
@@ -48,6 +49,9 @@ function statusBadge(d) {
  */
 export default function StorageCard({ workspaceId = null, workspaceName = '', googleQuota = null, onChanged }) {
   const [status, setStatus] = useState(null);
+  const [adminUrl, setAdminUrl] = useState(null);
+  const [migration, setMigration] = useState(null);
+  const lastMigration = useRef(null);
   const [busy, setBusy] = useState(null);
   // A company that picked "different drive" but has none connected yet.
   const [wantsOwn, setWantsOwn] = useState(false);
@@ -57,7 +61,7 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
   const load = useCallback(async () => {
     try {
       const { json } = await apiCall(`/api/storage/connections${q}`);
-      if (json?.success) setStatus(json.storage);
+      if (json?.success) { setStatus(json.storage); setAdminUrl(json.oneDriveAdminConsentUrl || null); setMigration(json.migration || null); }
       else toast.error(json?.error || 'Could not load storage status.');
     } catch (err) {
       console.error('[storage] load threw', err);
@@ -66,6 +70,33 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
   }, [q]);
 
   useEffect(() => { setStatus(null); setWantsOwn(false); load(); }, [load]);
+
+  const moving = migration && (migration.status === 'running' || migration.status === 'queued');
+
+  // While files are being moved the card follows along, and the status call also
+  // restarts a move whose runner died with a server restart.
+  useEffect(() => {
+    if (!moving) return undefined;
+    const timer = setInterval(load, 2000);
+    return () => clearInterval(timer);
+  }, [moving, load]);
+
+  // Say how a move ended, once, when it was seen running.
+  useEffect(() => {
+    const previous = lastMigration.current;
+    lastMigration.current = migration;
+    if (!previous || !migration || previous.id !== migration.id) return;
+    const wasMoving = previous.status === 'running' || previous.status === 'queued';
+    if (!wasMoving) return;
+    if (migration.status === 'done') {
+      toast.success(migration.movedFiles > 0
+        ? 'All your files were moved. The previous drive was disconnected.'
+        : 'Done. Nothing needed moving.');
+      onChanged?.();
+    } else if (migration.status === 'partial' || migration.status === 'failed') {
+      onChanged?.();
+    }
+  }, [migration, onChanged]);
 
   // The Microsoft callback returns here with ?onedrive=<status>.
   useEffect(() => {
@@ -121,27 +152,35 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
   const activeDrive = status.drives.find((d) => d.active);
   const where = isCompany ? workspaceName || 'this company' : 'Personal';
 
-  /** What a switch leaves behind, said before it happens. */
+  /** What a switch does to the files already stored, said before it happens. */
   const switchWarning = (toProvider) => {
     const old = status.drives.find((d) => d.provider !== toProvider && d.connected && holdsText(d.holds));
     if (!old) return null;
-    return `${holdsText(old.holds)} stay on ${LABEL[old.provider]} and keep opening while it stays connected. `
-      + `Files you save from now on go to ${LABEL[toProvider]}. Continue?`;
+    return `${holdsText(old.holds)} on ${LABEL[old.provider]} will be moved to ${LABEL[toProvider]} automatically. `
+      + `You can keep working while this happens, and ${LABEL[old.provider]} is disconnected when it finishes. `
+      + 'Your originals are left in that drive. Continue?';
   };
 
   const connect = (provider) => {
-    const warning = !activeDrive || activeDrive.provider === provider ? null : switchWarning(provider);
+    // Refreshing the sign-in of a drive on standby must not make it the active
+    // drive again (that would also start a move). Only a drive that is not
+    // connected at all is connected AS the new active drive.
+    const standby = status.drives.some((d) => d.provider === provider && d.connected && !d.active);
+    const warning = standby || !activeDrive || activeDrive.provider === provider ? null : switchWarning(provider);
     if (warning && !window.confirm(warning)) return;
     const params = new URLSearchParams({ returnTo: window.location.pathname + window.location.search });
     if (workspaceId) params.set('companyId', workspaceId);
+    if (standby) params.set('activate', '0');
     window.location.href = `${CONNECT_PATH[provider]}?${params.toString()}`;
   };
 
-  const useDrive = async (provider) => {
+  const switchDrive = async (provider) => {
     const warning = switchWarning(provider);
     if (warning && !window.confirm(warning)) return;
     await call(`use:${provider}`, 'PUT', { action: 'use', provider }, `New files will go to ${LABEL[provider]}.`);
   };
+
+  const retryMove = () => call('retry', 'PUT', { action: 'retry_migration' }, 'Trying again.');
 
   const pause = (d, enabled) => call(
     `pause:${d.provider}`, 'PATCH', { provider: d.provider, enabled },
@@ -149,6 +188,7 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
   );
 
   const disconnect = async (d) => {
+    if (moving) { toast.info('Your files are being moved. Disconnect once that finishes.'); return; }
     if (!window.confirm(`Disconnect ${d.label}? DocsNX will lose access to the account.`)) return;
     let res = await call(`disc:${d.provider}`, 'DELETE', { provider: d.provider }, `${d.label} disconnected.`);
     if (res?.status === 'HAS_FILES') {
@@ -170,7 +210,7 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
     const connected = status.drives.find((d) => d.connected && d.scopeOk && d.enabled)
       || status.drives.find((d) => d.connected && d.scopeOk);
     if (connected) {
-      await useDrive(connected.provider);
+      await switchDrive(connected.provider);
     } else {
       setWantsOwn(true);
     }
@@ -235,7 +275,75 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
           </div>
         )}
 
-        {showDrives && status.drives.map((d) => {
+        {migration && (moving || migration.status === 'partial' || migration.status === 'failed') && (
+          moving ? (
+            <div className="flex flex-col gap-2 rounded-xl border border-primary/40 bg-primary/5 p-4" role="status" aria-live="polite">
+              <p className="flex items-center gap-2 font-bold text-foreground">
+                <Loader2 className="size-4 animate-spin" />
+                {(() => {
+                  const from = status.drives.filter((d) => d.connected && !d.active).map((d) => d.label).join(' and ');
+                  return `Moving your files${from ? ` from ${from}` : ''}${activeDrive ? ` to ${activeDrive.label}` : ''}`;
+                })()}
+              </p>
+              {(() => {
+                const total = migration.totalFiles || 0;
+                const done = Math.min(migration.doneFiles || 0, total);
+                const scanning = total === 0 && migration.processedStores === 0;
+                const finishing = total > 0 && done >= total;
+                const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+                return (
+                  <>
+                    <Progress value={scanning ? 5 : total > 0 ? pct : Math.round((migration.processedStores / Math.max(migration.totalStores, 1)) * 100)} />
+                    <p className="flex flex-wrap items-baseline justify-between gap-x-3 font-bold text-foreground">
+                      <span>
+                        {scanning && 'Checking which files need to move…'}
+                        {!scanning && total > 0 && !finishing && `Copying files: ${done} of ${total}`}
+                        {!scanning && finishing && `All ${total} file${total === 1 ? '' : 's'} copied. Finishing up…`}
+                        {!scanning && total === 0 && 'Updating your records…'}
+                      </span>
+                      {total > 0 && <span className="tabular-nums text-muted-foreground">{pct}%</span>}
+                    </p>
+                    {migration.failedStores > 0 && (
+                      <p className="text-warning-text">
+                        {migration.failedStores} folder{migration.failedStores === 1 ? '' : 's'} could not be moved so far. You can retry when this finishes.
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
+              <p className="text-muted-foreground">
+                You can keep working. Files keep opening while they move, and the previous drive is disconnected when
+                this finishes.
+              </p>
+            </div>
+          ) : (
+            <Alert variant={migration.status === 'failed' ? 'destructive' : 'warning'}>
+              <AlertTriangle size={14} />
+              <AlertDescription className="flex flex-col gap-2 text-xs">
+                <span>
+                  {migration.status === 'failed' ? 'Your files could not be moved.' : 'Some files could not be moved yet.'}{' '}
+                  {migration.error || ''} Nothing was deleted: the files are still in your previous drive. Fix the problem above, then press Try again.
+                </span>
+                <span>
+                  <Button size="sm" variant="outline" disabled={Boolean(busy)} onClick={retryMove} className="font-bold text-xs">
+                    {busy === 'retry' ? <Loader2 className="size-4 animate-spin" /> : 'Try again'}
+                  </Button>
+                </span>
+              </AlertDescription>
+            </Alert>
+          )
+        )}
+
+        {showDrives && activeDrive && (
+          <p className="text-muted-foreground">
+            Using <span className="font-bold text-foreground">{activeDrive.label}</span> for new files.
+            {status.drives.some((d) => d.connected && !d.active)
+              ? ` ${status.drives.filter((d) => d.connected && !d.active).map((d) => d.label).join(' and ')} ${moving ? 'is being emptied.' : 'is on standby and still opens files saved there.'}`
+              : ''}
+          </p>
+        )}
+
+        {showDrives && [...status.drives].sort((a, b) => Number(b.active) - Number(a.active)).map((d) => {
           // Personal's Google grant keeps its quota on the tenant, not on a connection row.
           const quota = d.quota
             || (!isCompany && d.provider === 'google_drive' && googleQuota
@@ -245,8 +353,12 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
             ? storagePressure({ currentBytes: quota.usageBytes, limitBytes: quota.limitBytes })
             : 'ok';
           const held = holdsText(d.holds);
+          const standby = d.connected && !d.active;
           return (
-            <div key={d.provider} className="flex flex-col gap-3 rounded-xl border border-border bg-background/20 p-4">
+            <div
+              key={d.provider}
+              className={`flex flex-col gap-3 rounded-xl border p-4 ${standby ? 'border-border/60 bg-muted/30 opacity-60 hover:opacity-100 focus-within:opacity-100 transition-opacity' : 'border-border bg-background/20'}`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="flex items-center gap-2 text-sm font-bold text-foreground">
                   <Cloud size={14} /> {d.label}
@@ -295,8 +407,9 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
 
               {held && !d.active && (
                 <p className="text-muted-foreground">
-                  Previous drive: {held} saved here stay here
-                  {d.connected ? ' and keep opening while it stays connected.' : ', and cannot be opened until you reconnect it.'}
+                  {moving
+                    ? `Moving ${held} to ${activeDrive?.label || 'the new drive'}.`
+                    : `${held} saved here ${d.connected ? 'could not be moved yet and still open from here.' : 'cannot be opened until you reconnect it.'}`}
                 </p>
               )}
               {held && d.active && (
@@ -319,45 +432,79 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
                 </label>
               )}
 
-              {d.provider === 'google_drive' && (
+              {d.provider === 'google_drive' && !standby && (
                 <p className="text-muted-foreground leading-relaxed">
                   On Google&rsquo;s consent screen, tick{' '}
                   <span className="font-semibold text-foreground">&ldquo;{DRIVE_CHECKBOX_LABEL}&rdquo;</span>.
                   It is optional there, and without it nothing can be saved.
                 </p>
               )}
-              {d.provider === 'onedrive' && (
+              {d.provider === 'onedrive' && !standby && (
                 <p className="text-muted-foreground leading-relaxed">
                   Microsoft will ask to let DocsNX read and write your files. DocsNX only uses its own{' '}
                   <span className="font-mono">DocsNX_Data</span> folder.
                 </p>
               )}
 
+              {d.provider === 'onedrive' && d.configured && !d.connected && adminUrl && (
+                <div className="flex flex-col gap-2 rounded-lg border border-border p-3">
+                  <p className="font-bold text-foreground">Work or school account?</p>
+                  <p className="text-muted-foreground leading-relaxed">
+                    If Microsoft says <span className="font-semibold text-foreground">&ldquo;Need admin approval&rdquo;</span>,
+                    your organization only lets an admin approve new apps. Send your IT admin this link. They
+                    approve DocsNX once, and everyone in the organization can then connect. Personal Microsoft
+                    accounts (outlook.com, hotmail.com) need no approval.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      readOnly
+                      value={adminUrl}
+                      onFocus={(e) => e.target.select()}
+                      className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-1 font-mono text-[11px]"
+                      aria-label="Admin approval link"
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="font-bold text-xs"
+                      onClick={async () => {
+                        try { await navigator.clipboard.writeText(adminUrl); toast.success('Approval link copied.'); }
+                        catch { toast.error('Could not copy. Select the link and copy it.'); }
+                      }}
+                    >
+                      Copy link
+                    </Button>
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-2">
                 {d.connected && d.scopeOk && !d.active && (
                   <Button
                     size="sm"
-                    disabled={busy === `use:${d.provider}`}
-                    onClick={() => useDrive(d.provider)}
+                    disabled={busy === `use:${d.provider}` || moving}
+                    onClick={() => switchDrive(d.provider)}
                     className="font-bold text-xs"
                   >
-                    {busy === `use:${d.provider}` ? <Loader2 className="size-4 animate-spin" /> : `Use ${d.label} for new files`}
+                    {busy === `use:${d.provider}` ? <Loader2 className="size-4 animate-spin" /> : `Switch to ${d.label}`}
                   </Button>
                 )}
-                <Button
-                  size="sm"
-                  variant={d.connected ? 'outline' : 'default'}
-                  disabled={!d.configured || Boolean(busy)}
-                  onClick={() => connect(d.provider)}
-                  className="font-bold text-xs"
-                >
-                  {d.connected ? `Reconnect ${d.label}` : `Connect ${d.label}`}
-                </Button>
+                {(!d.connected || !d.scopeOk) && (
+                  <Button
+                    size="sm"
+                    variant={d.connected ? 'outline' : 'default'}
+                    disabled={!d.configured || Boolean(busy)}
+                    onClick={() => connect(d.provider)}
+                    className="font-bold text-xs"
+                  >
+                    {d.connected ? `Reconnect ${d.label}` : `Connect ${d.label}`}
+                  </Button>
+                )}
                 {d.connected && (
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={Boolean(busy)}
+                    disabled={Boolean(busy) || moving}
                     onClick={() => disconnect(d)}
                     className="font-bold text-xs text-danger-action hover:bg-destructive/10"
                   >
@@ -365,6 +512,20 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
                   </Button>
                 )}
               </div>
+              {d.connected && d.scopeOk && d.configured && (
+                <p className="text-xs text-muted-foreground">
+                  Having trouble with this drive?{' '}
+                  <button
+                    type="button"
+                    disabled={Boolean(busy)}
+                    onClick={() => connect(d.provider)}
+                    className="underline underline-offset-2 hover:text-foreground disabled:opacity-50"
+                  >
+                    Sign in again
+                  </button>
+                  {d.active ? '.' : ' (it stays on standby).'}
+                </p>
+              )}
             </div>
           );
         })}

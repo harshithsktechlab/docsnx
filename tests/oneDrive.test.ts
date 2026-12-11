@@ -34,7 +34,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const {
   createOneDriveSession, uploadOneDriveFile, downloadOneDriveFile, deleteOneDriveFile, moveOneDriveFile,
-  ensureOneDriveFolderPath, ensureOneDriveRoot, findOneDriveRoot, getOneDriveQuota, hasOneDriveFileScope,
+  ensureOneDriveFolderPath, findOneDriveChildByName, ensureOneDriveRoot, findOneDriveRoot, getOneDriveQuota, hasOneDriveFileScope,
   parseOneDriveTokens, serializeOneDriveTokens, OneDriveError, OneDriveReauthError, SIMPLE_UPLOAD_MAX, UPLOAD_CHUNK, oneDriveAuthUrl,
 } = await import('@/lib/oneDrive');
 const { isRevokedGrantError, isQuotaError } = await import('@/lib/googleDrive');
@@ -260,5 +260,42 @@ describe('quota', () => {
   it('returns null, not zero, when it cannot read — a missing metric is not a full disk', async () => {
     responder = () => json({}, 500);
     expect(await getOneDriveQuota(session())).toBeNull();
+  });
+});
+
+describe('admin approval', () => {
+  it('builds a link an organization admin can open, carrying only the client id', async () => {
+    const { oneDriveAdminConsentUrl, ADMIN_CONSENT_STATE } = await import('@/lib/oneDrive');
+    const url = new URL(oneDriveAdminConsentUrl());
+    expect(url.pathname).toBe('/organizations/v2.0/adminconsent');
+    expect(url.searchParams.get('redirect_uri')).toMatch(/\/api\/auth\/microsoft\/callback$/);
+    expect(url.searchParams.get('scope')).toBe('https://graph.microsoft.com/.default');
+    expect(url.searchParams.get('state')).toBe(ADMIN_CONSENT_STATE);
+    expect(url.searchParams.has('client_secret')).toBe(false);
+  });
+
+  it('recognises the errors that mean an admin must approve', async () => {
+    const { isAdminApprovalError } = await import('@/lib/oneDrive');
+    expect(isAdminApprovalError('consent_required', null)).toBe(true);
+    expect(isAdminApprovalError('access_denied', 'AADSTS90094: The grant requires admin permission.')).toBe(true);
+    expect(isAdminApprovalError('access_denied', 'AADSTS65004: User declined to consent')).toBe(false);
+    expect(isAdminApprovalError(null, null)).toBe(false);
+  });
+});
+
+describe('finding a file by name', () => {
+  it('addresses it by path inside the folder and returns its id', async () => {
+    responder = () => json({ id: 'f1', file: {} });
+    const found = await findOneDriveChildByName(session(), 'folder1', 'doc-1__f-x.enc');
+    expect(found).toEqual([{ id: 'f1' }]);
+    expect(calls[0].method).toBe('GET');
+    expect(calls[0].url).toContain('/me/drive/items/folder1:/doc-1__f-x.enc');
+  });
+
+  it('says nothing found for a 404, and ignores a folder of that name', async () => {
+    responder = () => json({ error: { code: 'itemNotFound' } }, 404);
+    expect(await findOneDriveChildByName(session(), 'folder1', 'nope')).toEqual([]);
+    responder = () => json({ id: 'd1', folder: {} });
+    expect(await findOneDriveChildByName(session(), 'folder1', 'a-folder')).toEqual([]);
   });
 });

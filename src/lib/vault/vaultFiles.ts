@@ -106,13 +106,14 @@ export async function storeDocumentFile(
 ): Promise<StoredDocumentFile> {
   const { tenant, documentId, ownerId, categoryKey, bytes, fileId } = input;
 
-  // A replace-in-place stays on the drive the file already lives on; anything
-  // new goes to wherever this workspace writes NOW. That is what lets a
-  // workspace switch drives without stranding or splitting its older files.
-  const existing = input.existingFileId ? parseFileRef(input.existingFileId) : null;
-  const { backend, rootFolderId, connectionId } = existing
-    ? await resolveStorageForObject(tenant, existing.connectionId)
-    : await resolveWriteStorage(tenant, input.companyId);
+  // New bytes go to the drive this workspace writes to NOW. A replace overwrites
+  // the existing file in place only when that file already lives there; a file
+  // left on a previous drive is not overwritten (it may be mid-move to this one,
+  // and a stale copy of the edit would be worse than a fresh file) — the caller
+  // takes the returned id, so the record simply points at the new file.
+  const { backend, rootFolderId, connectionId } = await resolveWriteStorage(tenant, input.companyId);
+  const requested = input.existingFileId ? parseFileRef(input.existingFileId) : null;
+  const existing = requested && requested.connectionId === connectionId ? requested : null;
 
   try {
     const folderId = await backend.ensureFolderPath(

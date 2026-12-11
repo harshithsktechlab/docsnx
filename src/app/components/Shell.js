@@ -64,7 +64,7 @@ import { usePushNotifications } from '@/lib/usePushNotifications';
 import { FontSizeToggle } from '@/components/FontSizeToggle';
 import { ThemeToggle, useAppTheme } from '@/components/ThemeToggle';
 import { NAV_MODULES, BUSINESS_NAV_MODULES, UTILITY_MODULES, TENANT_SPECIFIC_PATHS, utilityNavPath } from '@/lib/moduleRegistry';
-import { workspaceMenu, defaultCompanyId, companyHome, activeCompanyFrom, companyFromPath, PERSONAL_HOME } from '@/lib/workspaceNav';
+import { workspaceMenu, canAddCompany, defaultCompanyId, companyHome, activeCompanyFrom, companyFromPath, PERSONAL_HOME } from '@/lib/workspaceNav';
 import { moduleIcon } from '@/lib/moduleIcons';
 import ModuleFlyout from '@/app/components/ModuleFlyout';
 import WorkspaceSwitcher from '@/app/components/WorkspaceSwitcher';
@@ -1215,7 +1215,8 @@ export default function Shell({ children }) {
   // gets no chip at all rather than a chip that opens onto a single row naming
   // where they already are. That is only honest because `defaultCompanyId` has
   // already put them IN that one workspace — see the fallback up there.
-  const showSwitcher = !isSuperAdmin && !lock.fullyLapsed && switcherMenu.hasChoice;
+  const showSwitcher = !isSuperAdmin && !lock.fullyLapsed
+    && (switcherMenu.hasChoice || canAddCompany(accountType, user));
   const workspaceSwitcher = (variant) => (
     <WorkspaceSwitcher
       variant={variant}

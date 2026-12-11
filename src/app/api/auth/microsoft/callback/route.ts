@@ -6,7 +6,9 @@ import { getUserFromRequest } from '@/lib/auth';
 import { getAppBaseUrl } from '@/lib/appUrl';
 import { sanitizeReturnTo } from '@/lib/googleDrive';
 import {
+  ADMIN_CONSENT_STATE,
   createOneDriveSession,
+  isAdminApprovalError,
   fetchOneDriveAccountEmail,
   hasOneDriveFileScope,
   oneDriveExchangeCode,
@@ -14,9 +16,11 @@ import {
 } from '@/lib/oneDrive';
 import {
   activateProvider,
+  getWriteTarget,
   companyOfTenant,
   saveConnection,
 } from '@/lib/storageDrives/connections';
+import { ensureMigration } from '@/lib/storageDrives/migrationJob';
 import { verifyStorageOAuthState } from '@/lib/storageDrives/oauthState';
 import { ACTIONS, auditSentence, writeAudit } from '@/lib/audit';
 
@@ -36,15 +40,40 @@ function backTo(req: Request, returnTo: string, status: string, origin?: string)
  * from Microsoft. The role is re-checked against the database because it may
  * have changed since the state was issued.
  */
+/**
+ * An IT admin lands here after the approval link, not a user connecting a
+ * drive: there is no DocsNX session or signed state, and nothing is stored. A
+ * static page tells them what happened.
+ */
+function adminConsentPage(approved: boolean) {
+  const title = approved ? 'DocsNX is approved' : 'DocsNX was not approved';
+  const body = approved
+    ? 'Your organization can now connect OneDrive to DocsNX. You can close this tab and ask your colleague to connect again.'
+    : 'Approval was not completed, so nothing changed. You can close this tab or open the approval link again.';
+  return new NextResponse(
+    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">`
+    + `<title>${title}</title><body style="font-family:system-ui,sans-serif;max-width:32rem;margin:15vh auto;padding:0 1rem">`
+    + `<h1>${title}</h1><p>${body}</p></body>`,
+    { status: 200, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } },
+  );
+}
+
 export async function GET(req: Request) {
   const params = new URL(req.url).searchParams;
+  if (params.get('state') === ADMIN_CONSENT_STATE) {
+    return adminConsentPage(params.get('admin_consent')?.toLowerCase() === 'true' && !params.get('error'));
+  }
   const state = verifyStorageOAuthState(params.get('state'));
   const returnTo = state?.returnTo ?? '/dashboard';
   const back = (status: string) => backTo(req, returnTo, status, state?.origin);
 
   try {
     if (!state || state.provider !== 'onedrive') return back('invalid_state');
-    if (params.get('error')) return back('cancelled');
+    if (params.get('error')) {
+      return back(isAdminApprovalError(params.get('error'), params.get('error_description'))
+        ? 'admin_approval'
+        : 'cancelled');
+    }
 
     const initiator = await db.query.users.findFirst({
       where: eq(users.id, state.userId),
@@ -80,7 +109,15 @@ export async function GET(req: Request) {
       sealedTokens: serializeOneDriveTokens(tokens),
       accountEmail,
     });
-    if (state.activate) await activateProvider(state.tenantId, state.companyId, 'onedrive');
+    if (state.activate) {
+      const before = await getWriteTarget(state.tenantId, state.companyId);
+      await activateProvider(state.tenantId, state.companyId, 'onedrive');
+      await ensureMigration({
+        tenantId: state.tenantId, actor: initiator, req,
+        leave: { provider: before.provider, companyId: before.scopeCompanyId },
+        workspace: state.companyId ?? null,
+      });
+    }
 
     await withTenant(state.tenantId, async (tx) => {
       await writeAudit({

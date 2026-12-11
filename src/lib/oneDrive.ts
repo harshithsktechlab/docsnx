@@ -75,6 +75,34 @@ export function oneDriveAuthUrl(req: Request, state: string): string {
   return `${AUTHORITY}/authorize?${p}`;
 }
 
+/**
+ * The link an IT admin opens to approve DocsNX for their whole organization.
+ *
+ * Organizations that restrict user consent show their staff "Need admin
+ * approval" instead of the consent screen. `/organizations` lets any work or
+ * school admin sign in to their own directory, so one link serves every
+ * customer. Public by nature: it carries only the app's client id.
+ */
+export const ADMIN_CONSENT_STATE = 'admin_consent';
+
+export function oneDriveAdminConsentUrl(req?: Request): string {
+  const p = new URLSearchParams({
+    client_id: process.env.MICROSOFT_CLIENT_ID || '',
+    redirect_uri: oneDriveRedirectUri(req),
+    // The v2.0 endpoint refuses a request without `scope` (AADSTS900144).
+    // `.default` approves exactly the permissions listed on the app registration.
+    scope: 'https://graph.microsoft.com/.default',
+    state: ADMIN_CONSENT_STATE,
+  });
+  return `https://login.microsoftonline.com/organizations/v2.0/adminconsent?${p}`;
+}
+
+/** True when Microsoft's error says an admin has to approve the app. */
+export function isAdminApprovalError(error: string | null, description: string | null): boolean {
+  if (error === 'consent_required') return true;
+  return /AADSTS(90094|65001|65002|900941|90095)\b/.test(description || '');
+}
+
 /* ------------------------------------------------------------------ *
  * Tokens
  * ------------------------------------------------------------------ */
@@ -485,6 +513,21 @@ export async function findOneDriveRoot(session: OneDriveSession, cachedId?: stri
   } catch {
     return null;
   }
+}
+
+/**
+ * A file directly inside a folder, by name. Graph names are case-insensitive and
+ * unique within a folder, so there is at most one; none gives an empty list.
+ */
+export async function findOneDriveChildByName(
+  session: OneDriveSession,
+  folderId: string,
+  name: string,
+): Promise<Array<{ id: string }>> {
+  const res = await graphFetch(session, `/me/drive/items/${seg(folderId)}:/${seg(name)}?$select=id,file`, { allow: [404] });
+  if (res.status === 404) return [];
+  const j = await res.json();
+  return j?.id && j?.file ? [{ id: String(j.id) }] : [];
 }
 
 export async function findOneDriveFolderPath(

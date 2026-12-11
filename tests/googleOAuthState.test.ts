@@ -106,6 +106,10 @@ describe('Google OAuth state', () => {
 });
 
 describe('sanitizeReturnTo', () => {
+  it('keeps the company a Settings page was opened for', () => {
+    expect(sanitizeReturnTo('/settings?company=3f2a-bc_9')).toBe('/settings?company=3f2a-bc_9');
+  });
+
   it('keeps allow-listed internal paths', () => {
     for (const path of ['/settings', '/onboarding', '/backup', '/dashboard']) {
       expect(sanitizeReturnTo(path)).toBe(path);
@@ -122,6 +126,9 @@ describe('sanitizeReturnTo', () => {
     expect(sanitizeReturnTo('/documents/../admin')).toBe('/dashboard');
     expect(sanitizeReturnTo('/documents//evil.example.com')).toBe('/dashboard');
     expect(sanitizeReturnTo('/documents?x=1')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/settings?company=abc&x=1')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/settings?company=//evil.example.com')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/api?company=abc')).toBe('/dashboard');
     expect(sanitizeReturnTo('/documentsx')).toBe('/dashboard');
     expect(sanitizeReturnTo('/api/auth/me')).toBe('/dashboard');
   });

@@ -200,6 +200,8 @@ export const ACTIONS = {
   storage: {
     provider_switched: 'storage.provider_switched',
     company_source_changed: 'storage.company_source_changed',
+    migration_started: 'storage.migration_started',
+    migration_completed: 'storage.migration_completed',
   },
   /** A person linked or unlinked a mailbox for attachment sync. */
   email_sync: {
@@ -402,6 +404,7 @@ const VERB_LABELS: Record<string, string> = {
   restore: 'Restored',
   connect: 'Connected',
   switch: 'Switched',
+  migrate: 'Moved',
   disconnect: 'Disconnected',
   revoke: 'Disconnected',
   integration_enabled: 'Enabled',

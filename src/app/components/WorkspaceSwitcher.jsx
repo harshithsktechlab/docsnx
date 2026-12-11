@@ -40,12 +40,14 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { Building2, Check, ChevronDown, ChevronRight, UserCheck, X } from 'lucide-react';
+import { Building2, Check, ChevronDown, ChevronRight, Plus, UserCheck, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
 import { anchorMenu } from '@/components/ui/row-actions-menu';
+import AddCompanyDialog from '@/app/components/AddCompanyDialog';
 import {
   workspaceMenu,
+  canAddCompany,
   businessHref,
   activeWorkspace,
   companyHome,
@@ -92,6 +94,9 @@ export default function WorkspaceSwitcher({
   const menu = workspaceMenu(accountType, companies, user);
   const active = activeWorkspace(activeCompanyId, companies);
   const straightIn = businessHref(menu.companies);
+  // The account owner is always offered "Add company" — see AddCompanyDialog.
+  const canAdd = canAddCompany(accountType, user);
+  const [addOpen, setAddOpen] = useState(false);
 
   const [open, setOpen] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -154,9 +159,10 @@ export default function WorkspaceSwitcher({
 
   // Nothing to switch between: a personal-only tenant, or a member with no
   // company access yet. This is most tenants, and they see no chip at all.
-  if (menu.rowCount === 0) return null;
+  if (menu.rowCount === 0 && !canAdd) return null;
 
-  const inBusiness = active.kind === 'business';
+  // An owner with a business half and no company yet has nowhere else to be.
+  const inBusiness = active.kind === 'business' || !menu.hasPersonal;
   const Icon = inBusiness ? Building2 : UserCheck;
   // What the chip reads. `companyName` is null when the id in the URL names a
   // company this member cannot reach — the chip degrades to a bare "Business"
@@ -224,7 +230,7 @@ export default function WorkspaceSwitcher({
   // to a screen reader, and this is the only cue that work is waiting elsewhere.
   const ariaLabel = `Workspace: ${fullLabel}${showDot ? ' — unread notifications in another workspace' : ''}`;
 
-  if (menu.rowCount === 1 && menu.companies.length <= 1) {
+  if (!canAdd && menu.rowCount === 1 && menu.companies.length <= 1) {
     return (
       <div className={chipClass} aria-label={ariaLabel}>
         {chipInner}
@@ -319,6 +325,20 @@ export default function WorkspaceSwitcher({
           </>
         )
       )}
+
+      {canAdd && (
+        <button
+          type="button"
+          onClick={() => { close(); setAddOpen(true); }}
+          className={cn(
+            'mt-1 flex w-full items-center gap-2 rounded-lg border border-dashed border-border/80 px-3 text-left font-medium text-primary transition-colors hover:bg-primary/10',
+            isMobile ? 'min-h-11 py-2.5 text-sm' : 'py-2 text-xs',
+          )}
+        >
+          <Plus size={isMobile ? 16 : 14} className="shrink-0" />
+          <span>Add company</span>
+        </button>
+      )}
     </div>
   );
 
@@ -344,6 +364,7 @@ export default function WorkspaceSwitcher({
   return (
     <>
       {trigger}
+      {canAdd && <AddCompanyDialog open={addOpen} onOpenChange={setAddOpen} />}
 
       {mounted && open && createPortal(
         isMobile ? (

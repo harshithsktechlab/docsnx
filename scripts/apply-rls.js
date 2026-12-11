@@ -54,6 +54,7 @@ const tenantScopedTables = [
   // Extra storage drives — OneDrive and per-company drives (drizzle/0106).
   // Holds encrypted OAuth tokens, so a missing policy would be a credential leak.
   'storage_connections',
+  'storage_migrations',
   'payments',
   // Vault. These hold wrapped key material and Drive pointers — a missing
   // policy here would let one tenant enumerate another's wrapped keys.

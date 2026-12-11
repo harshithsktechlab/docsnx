@@ -1,4 +1,4 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNotNull, ne } from 'drizzle-orm';
 import { withTenant } from '../db';
 import { storageConnections, tenants } from '@/db/schema';
 import { ACTIONS, auditSentence, writeAudit } from '../audit';
@@ -26,7 +26,7 @@ type TenantFacts = {
 };
 
 export type ManageResult =
-  | { ok: true; revoked?: boolean }
+  | { ok: true; revoked?: boolean; left?: { provider: StorageProvider; companyId: string | null } }
   | { ok: false; code: 'NOT_CONNECTED' | 'HAS_FILES' | 'NOT_FOUND'; message: string; holds?: { documents: number; stores: number } };
 
 const label = STORAGE_PROVIDER_LABEL;
@@ -43,7 +43,7 @@ async function isConnected(
 }
 
 /** Make an ALREADY CONNECTED drive the one this workspace writes to. */
-export async function useDrive(
+export async function activateDrive(
   actor: Actor,
   tenant: TenantFacts,
   companyId: string | null,
@@ -68,23 +68,27 @@ export async function useDrive(
       details: auditSentence('switch', {
         kind: 'storage drive',
         name: label[provider],
-        note: `new files now go here instead of ${label[before.provider]}; files already stored stay where they are`,
+        note: `files are being moved here from ${label[before.provider]}`,
       }),
       req,
       entityType: 'tenants',
       entityId: tenant.id,
     }, tx);
   });
-  return { ok: true };
+
+  // What the switch left behind, so the caller can move its files and unlink it.
+  const changed = before.provider !== provider || before.scopeCompanyId !== companyId;
+  return changed ? { ok: true, left: { provider: before.provider, companyId: before.scopeCompanyId } } : { ok: true };
 }
 
 /** A company goes back to using whatever Personal uses. */
-export async function useSameAsPersonal(
+export async function followPersonalDrive(
   actor: Actor,
   tenantId: string,
   companyId: string,
   req: Request,
 ): Promise<ManageResult> {
+  const before = await getWriteTarget(tenantId, companyId);
   await followPersonal(tenantId, companyId);
   flushTenant(tenantId);
   await withTenant(tenantId, async (tx) => {
@@ -96,14 +100,16 @@ export async function useSameAsPersonal(
       details: auditSentence('switch', {
         kind: 'storage drive',
         name: 'Same as Personal',
-        note: 'new files now go to the drive Personal uses; files already stored stay where they are',
+        note: 'files are being moved to the drive Personal uses',
       }),
       req,
       entityType: 'companies',
       entityId: companyId,
     }, tx);
   });
-  return { ok: true };
+  return before.scopeCompanyId === companyId
+    ? { ok: true, left: { provider: before.provider, companyId } }
+    : { ok: true };
 }
 
 /** Pause or resume writing to a drive. The stored grant is kept either way. */
@@ -134,6 +140,42 @@ export async function setDriveEnabled(
       .where(and(eq(storageConnections.id, row.id), eq(storageConnections.tenantId, tenant.id)));
   });
   return { ok: true };
+}
+
+/**
+ * Whether another stored Google grant could belong to the SAME Google account as
+ * the one being disconnected.
+ *
+ * Revoking at Google withdraws the app's permission for the whole account, not
+ * for one stored token — so revoking the grant of one workspace also kills the
+ * grant another workspace holds on that account, and its files stop opening
+ * until someone signs in again. When the accounts match, or either email is
+ * unknown (so we cannot tell), the revoke is skipped: the stored grant is still
+ * wiped here, and the user can remove the app in their Google account if they
+ * want it gone there too.
+ */
+export async function sharesGoogleAccount(
+  tenant: { id: string; googleDriveTokens?: unknown; googleAccountEmail?: string | null },
+  disconnecting: { legacy: boolean; connectionId: string | null; accountEmail: string | null },
+): Promise<boolean> {
+  const others: Array<string | null> = [];
+  if (!disconnecting.legacy && tenant.googleDriveTokens) others.push(tenant.googleAccountEmail ?? null);
+  const rows = await withTenant(tenant.id, (tx) =>
+    tx.select({ email: storageConnections.accountEmail }).from(storageConnections).where(and(
+      eq(storageConnections.tenantId, tenant.id),
+      eq(storageConnections.provider, 'google_drive'),
+      isNotNull(storageConnections.tokens),
+      disconnecting.connectionId ? ne(storageConnections.id, disconnecting.connectionId) : undefined,
+    )),
+  );
+  for (const r of rows) others.push(r.email ?? null);
+  if (others.length === 0) return false;
+
+  const mine = disconnecting.accountEmail?.trim().toLowerCase() || null;
+  return others.some((email) => {
+    const theirs = email?.trim().toLowerCase() || null;
+    return !mine || !theirs || mine === theirs;
+  });
 }
 
 /**
@@ -175,7 +217,15 @@ export async function disconnectDrive(
   }
 
   const rawTokens = legacy ? tenant.googleDriveTokens : row!.tokens;
-  const revoked = provider === 'google_drive' && rawTokens ? await revokeDriveTokens(rawTokens) : false;
+  const keepGoogleGrant = provider === 'google_drive' && Boolean(rawTokens)
+    && await sharesGoogleAccount(tenant, {
+      legacy,
+      connectionId: legacy ? null : row!.id,
+      accountEmail: legacy ? tenant.googleAccountEmail ?? null : row!.accountEmail ?? null,
+    });
+  const revoked = provider === 'google_drive' && rawTokens && !keepGoogleGrant
+    ? await revokeDriveTokens(rawTokens)
+    : false;
 
   // The decrypted stores were opened under a grant that is being withdrawn.
   flushTenant(tenant.id);
@@ -225,7 +275,9 @@ export async function disconnectDrive(
         kind: label[provider],
         note: provider === 'onedrive'
           ? 'Microsoft has no revoke call, so the access was removed here only'
-          : revoked ? 'the access was also revoked at Google' : 'the access could not be revoked at Google',
+          : keepGoogleGrant
+            ? 'it was not revoked at Google because another workspace uses the same Google account'
+            : revoked ? 'the access was also revoked at Google' : 'the access could not be revoked at Google',
       }),
       req,
       entityType: legacy ? 'tenants' : 'storage_connections',

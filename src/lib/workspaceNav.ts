@@ -106,6 +106,23 @@ export function workspaceMenu(
 }
 
 /**
+ * May this viewer be OFFERED an "Add company" row?
+ *
+ * Only the account owner (POST /api/companies is TENANT_ADMIN-only) and only on
+ * an account that has a business half. Whether a slot is actually free is the
+ * server's call — the dialog asks it — so this is about showing the door, not
+ * about the room behind it. A personal-only tenant is sent to Billing to get a
+ * business plan, not offered a form that can only 403.
+ */
+export function canAddCompany(
+  accountType: string | null | undefined,
+  viewer?: Viewer | null,
+): boolean {
+  return viewer?.role === 'TENANT_ADMIN'
+    && (accountType === 'business' || accountType === 'both');
+}
+
+/**
  * ╔══════════════════════════════════════════════════════════════════════════╗
  * ║   THE WORKSPACE TO OPEN WHEN THE URL NAMES NONE                          ║
  * ╚══════════════════════════════════════════════════════════════════════════╝

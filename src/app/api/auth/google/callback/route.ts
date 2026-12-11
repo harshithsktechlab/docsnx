@@ -13,7 +13,8 @@ import {
 } from '@/lib/googleDrive';
 import { eq } from 'drizzle-orm';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
-import { activateProvider, companyOfTenant, saveConnection } from '@/lib/storageDrives/connections';
+import { activateProvider, companyOfTenant, getWriteTarget, saveConnection } from '@/lib/storageDrives/connections';
+import { ensureMigration } from '@/lib/storageDrives/migrationJob';
 import { verifyStorageOAuthState } from '@/lib/storageDrives/oauthState';
 
 export const dynamic = 'force-dynamic';
@@ -123,7 +124,13 @@ export async function GET(req: Request) {
         accountEmail,
       });
       if (extendedState.activate) {
+        const before = await getWriteTarget(initiator.tenantId, extendedState.companyId);
         await activateProvider(initiator.tenantId, extendedState.companyId, 'google_drive');
+        await ensureMigration({
+          tenantId: initiator.tenantId, actor: initiator, req,
+          leave: { provider: before.provider, companyId: before.scopeCompanyId },
+          workspace: extendedState.companyId,
+        });
       }
       await withTenant(initiator.tenantId, async (tx) => {
         await writeAudit({
@@ -148,6 +155,7 @@ export async function GET(req: Request) {
     // nothing about where files go; connecting Google AFTER choosing OneDrive is
     // an explicit "use Google again" unless the flow said not to switch.
     const switchToGoogle = extendedState ? extendedState.activate : true;
+    const personalBefore = await getWriteTarget(initiator.tenantId, null);
 
     await withTenant(initiator.tenantId, async (tx) => {
       await tx
@@ -181,6 +189,14 @@ export async function GET(req: Request) {
         entityId: initiator.tenantId,
       }, tx);
     });
+
+    if (switchToGoogle) {
+      await ensureMigration({
+        tenantId: initiator.tenantId, actor: initiator, req,
+        leave: { provider: personalBefore.provider, companyId: personalBefore.scopeCompanyId },
+        workspace: null,
+      });
+    }
 
     return back('connected');
   } catch (error) {

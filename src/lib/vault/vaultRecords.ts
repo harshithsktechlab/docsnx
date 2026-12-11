@@ -3,6 +3,7 @@ import { db, withTenant } from '../db';
 import { vaultJsonFiles } from '@/db/schema';
 import type { TenantDriveRow } from '../googleDrive';
 import { makeFileRef, parseFileRef } from '../storageDrives/fileRef';
+import { rewriteRecordRefs } from '../storageDrives/storeRefs';
 import { resolveStorageForObject, resolveWriteStorage } from '../storageDrives/resolve';
 import { type CategoryKey, categoryLabel } from '../documentCategories';
 import { openJson, sealJson } from '../tenantCrypto';
@@ -295,7 +296,21 @@ async function writeStore<R = Record<string, unknown>>(
     // touched either; those migrate in a later step, not here.
     const pointerRef = pointer?.driveFileId ? parseFileRef(pointer.driveFileId) : null;
     const rollingForward = Boolean(pointerRef) && pointerRef!.connectionId !== connectionId;
-    const existingItemId = pointerRef && !rollingForward ? pointerRef.itemId : null;
+    let existingItemId = pointerRef && !rollingForward ? pointerRef.itemId : null;
+    // Rolling forward onto a drive that already holds a store of this name — the
+    // workspace went there before and came back — means a plain create would
+    // leave a SECOND same-named file (Google allows duplicates; OneDrive
+    // replaces by path). Reuse the one that is there: we are about to write the
+    // current content over it anyway. Best-effort: if the lookup fails we fall
+    // back to creating, which is what happened before.
+    if (rollingForward && backend.findByName) {
+      try {
+        const same = await backend.findByName(folderId, buildJsonFileName(module, categoryKey));
+        if (same.length > 0) existingItemId = same[0].id;
+      } catch {
+        /* create a fresh file instead */
+      }
+    }
 
     // ── THE FILE FOLLOWS ITS FOLDER ────────────────────────────────────────
     // The pointer's folder is where the file actually IS; `folderId` is where
@@ -366,6 +381,32 @@ export async function upsertRecord<R = Record<string, unknown>>(
   return await writeStore<R>(ctx, module, categoryKey, (records) => {
     records[recordId] = mutate(records[recordId]);
   });
+}
+
+/**
+ * Points a category's records at files that have moved to another drive.
+ *
+ * `mapping` is old ref → new ref. Runs inside the same lock, revision bump and
+ * roll-forward as any other store write, so the store file itself also lands on
+ * the drive this workspace writes to now and the pointer row follows it.
+ *
+ * Reports which old refs were actually replaced. A ref that no longer matches
+ * (the record was edited while its file was being copied) is left alone, and the
+ * caller discards the now-unused copy.
+ */
+export async function rewriteStoreRefs(
+  ctx: VaultCtx,
+  module: VaultModule,
+  categoryKey: CategoryKey,
+  mapping: ReadonlyMap<string, string>,
+): Promise<{ result: UpsertResult; replaced: Set<string> }> {
+  const replaced = new Set<string>();
+  const result = await writeStore<Record<string, unknown>>(ctx, module, categoryKey, (records) => {
+    for (const record of Object.values(records)) {
+      for (const old of rewriteRecordRefs(record, mapping)) replaced.add(old);
+    }
+  });
+  return { result, replaced };
 }
 
 /** Marks a record deleted in the store without removing it, so restore works. */

@@ -3,6 +3,7 @@ import {
   deleteOneDriveFile,
   downloadOneDriveFile,
   ensureOneDriveFolderPath,
+  findOneDriveChildByName,
   moveOneDriveFile,
   uploadOneDriveFile,
 } from '../oneDrive';
@@ -22,6 +23,7 @@ export function oneDriveBackend(session: OneDriveSession): StorageBackend {
     upload: ({ folderId, name, body, existingId }) =>
       uploadOneDriveFile(session, { folderId, name, body, existingId }),
     download: (id) => downloadOneDriveFile(session, id),
+    findByName: (folderId, name) => findOneDriveChildByName(session, folderId, name),
     remove: (id, opts) => deleteOneDriveFile(session, id, opts),
     move: (id, from, to) => moveOneDriveFile(session, id, from, to),
     async setMarker() {

@@ -2,9 +2,11 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getUserFromRequest } from '@/lib/auth';
 import { requireTrialNotEnded } from '@/lib/planGate';
+import { isOneDriveConfigured, oneDriveAdminConsentUrl } from '@/lib/oneDrive';
 import { serverError } from '@/lib/routeError';
 import { companyOfTenant } from '@/lib/storageDrives/connections';
-import { disconnectDrive, setDriveEnabled, useDrive, useSameAsPersonal, type ManageResult } from '@/lib/storageDrives/manage';
+import { disconnectDrive, setDriveEnabled, activateDrive, followPersonalDrive, type ManageResult } from '@/lib/storageDrives/manage';
+import { ensureMigration, getMigrationStatus, hasActiveMigration } from '@/lib/storageDrives/migrationJob';
 import { getWorkspaceStorageStatus } from '@/lib/storageDrives/status';
 import { STORAGE_PROVIDERS } from '@/lib/storageDrives/types';
 
@@ -29,6 +31,7 @@ const workspace = z.object({ companyId: z.string().uuid().nullish() });
 const putSchema = workspace.and(z.discriminatedUnion('action', [
   z.object({ action: z.literal('use'), provider }),
   z.object({ action: z.literal('same_as_personal') }),
+  z.object({ action: z.literal('retry_migration') }),
 ]));
 const patchSchema = workspace.and(z.object({ provider, enabled: z.boolean() }));
 const deleteSchema = workspace.and(z.object({ provider, confirm: z.boolean().optional() }));
@@ -66,7 +69,14 @@ export async function GET(req: Request) {
     const ws = await resolveCompany(user.tenantId, new URL(req.url).searchParams.get('companyId'));
     if (!ws.ok) return ws.response;
 
-    return NextResponse.json({ success: true, storage: await getWorkspaceStorageStatus(user.tenant, ws.companyId) });
+    return NextResponse.json({
+      success: true,
+      storage: await getWorkspaceStorageStatus(user.tenant, ws.companyId),
+      // Also resumes a move whose runner died with a restart.
+      migration: await getMigrationStatus({ tenantId: user.tenantId, actor: user, req }),
+      // For a work or school admin who has to approve the app once.
+      oneDriveAdminConsentUrl: isOneDriveConfigured() ? oneDriveAdminConsentUrl(req) : null,
+    });
   } catch (error) {
     return serverError(error, 'loading storage status');
   }
@@ -81,11 +91,28 @@ export async function PUT(req: Request) {
     const ws = await resolveCompany(user.tenantId, parsed.data.companyId);
     if (!ws.ok) return ws.response;
 
+    if (parsed.data.action === 'retry_migration') {
+      const migration = await ensureMigration({ tenantId: user.tenantId, actor: user, req, workspace: ws.companyId });
+      return NextResponse.json({ success: true, migration });
+    }
+
+    let result: ManageResult;
     if (parsed.data.action === 'same_as_personal') {
       if (!ws.companyId) return NextResponse.json({ error: 'Only a company can follow Personal.' }, { status: 400 });
-      return respond(await useSameAsPersonal(user, user.tenantId, ws.companyId, req));
+      result = await followPersonalDrive(user, user.tenantId, ws.companyId, req);
+    } else {
+      result = await activateDrive(user, user.tenant, ws.companyId, parsed.data.provider, req);
     }
-    return respond(await useDrive(user, user.tenant, ws.companyId, parsed.data.provider, req));
+
+    // The switch only decides where NEW files go; moving the existing ones and
+    // unlinking the old drive is a background job the card then watches.
+    if (result.ok && result.left) {
+      const migration = await ensureMigration({
+        tenantId: user.tenantId, actor: user, req, leave: result.left, workspace: ws.companyId,
+      });
+      return respond(result, { migration });
+    }
+    return respond(result);
   } catch (error) {
     return serverError(error, 'changing the storage drive');
   }
@@ -114,6 +141,16 @@ export async function DELETE(req: Request) {
     if (!parsed.success) return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
     const ws = await resolveCompany(user.tenantId, parsed.data.companyId);
     if (!ws.ok) return ws.response;
+
+    // A drive that files are being moved off must stay connected until the move ends.
+    if (await hasActiveMigration(user.tenantId)) {
+      return NextResponse.json({
+        success: false,
+        status: 'MIGRATION_RUNNING',
+        error: 'Your files are being moved to the new drive. Disconnect once that finishes.',
+        message: 'Your files are being moved to the new drive. Disconnect once that finishes.',
+      }, { status: 409 });
+    }
 
     return respond(
       await disconnectDrive(user, user.tenant, ws.companyId, parsed.data.provider, parsed.data.confirm === true, req),

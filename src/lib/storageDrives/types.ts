@@ -36,6 +36,12 @@ export interface StorageBackend {
   upload(args: UploadArgs): Promise<{ id: string }>;
   download(id: string): Promise<Buffer>;
   /**
+   * Files in `folderId` with exactly this name (live ones, never the bin). Used
+   * to recognise a copy left behind by an earlier move so it can be reused
+   * instead of uploaded again. Optional: without it every copy is uploaded.
+   */
+  findByName?(folderId: string, name: string): Promise<Array<{ id: string }>>;
+  /**
    * Trashes by default; `permanent` removes outright. Already-gone is success.
    */
   remove(id: string, opts?: { permanent?: boolean }): Promise<void>;

@@ -118,9 +118,20 @@ const RETURN_TO_SECTION_PATH = new RegExp(
   'i',
 );
 
+/**
+ * Settings (and the other account pages) are opened per workspace with
+ * `?company=<id>`; the shell reads it to keep the chip and rail on that company.
+ * Dropping it sent a Business admin who connected Drive/OneDrive/mail from
+ * Settings back to the PERSONAL dashboard, so exactly that one parameter, with a
+ * plain id value, is allowed after an allow-listed path. Nothing else is.
+ */
+const RETURN_TO_COMPANY_QUERY = /^(\/[a-z]+)\?company=([A-Za-z0-9_-]{1,64})$/;
+
 export function sanitizeReturnTo(returnTo: string | null | undefined): string {
   if (!returnTo) return '/dashboard';
   if (RETURN_TO_ALLOWLIST.includes(returnTo)) return returnTo;
+  const withCompany = RETURN_TO_COMPANY_QUERY.exec(returnTo);
+  if (withCompany && RETURN_TO_ALLOWLIST.includes(withCompany[1])) return returnTo;
   return RETURN_TO_SECTION_PATH.test(returnTo) ? returnTo : '/dashboard';
 }
 

@@ -22,6 +22,7 @@ let ops: Op[] = [];
 
 function fakeDrive(name: string, provider: 'google_drive' | 'onedrive', connectionId: string | null) {
   const files = new Map<string, Buffer>();
+  const names = new Map<string, string>();
   let n = 0;
   const backend = {
     provider,
@@ -30,8 +31,11 @@ function fakeDrive(name: string, provider: 'google_drive' | 'onedrive', connecti
       ops.push({ drive: name, op: 'upload', args: [a.name, a.existingId ?? null] });
       const id = a.existingId ?? `${name}-file-${++n}`;
       files.set(id, Buffer.isBuffer(a.body) ? a.body : Buffer.from(a.body));
+      names.set(id, a.name);
       return { id };
     }),
+    findByName: vi.fn(async (_folderId: string, name: string) =>
+      [...names].filter(([id, n2]) => n2 === name && files.has(id)).map(([id]) => ({ id }))),
     download: vi.fn(async (id: string) => {
       ops.push({ drive: name, op: 'download', args: [id] });
       const f = files.get(id);
@@ -156,14 +160,24 @@ describe('documents', () => {
     expect(ONEDRIVE.backend.download).not.toHaveBeenCalled();
   });
 
-  it('a replace overwrites IN PLACE on the file\'s own drive, not the new one', async () => {
+  it('a replace of a file left on the previous drive writes a fresh file on the current one', async () => {
     const onGoogle = await store();
     active = 'onedrive';
     const replaced = await store({ bytes: Buffer.from('v2'), existingFileId: onGoogle.driveFileId });
 
-    expect(replaced.driveFileId).toBe(onGoogle.driveFileId);
-    expect(ONEDRIVE.backend.upload).not.toHaveBeenCalled();
-    expect(GOOGLE.backend.upload).toHaveBeenLastCalledWith(expect.objectContaining({ existingId: onGoogle.driveFileId }));
+    // Not overwritten in place: the old file may be mid-move, and a stale copy of the edit is worse.
+    expect(replaced.driveFileId).not.toBe(onGoogle.driveFileId);
+    expect(replaced.driveFileId.startsWith('c:')).toBe(true);
+    expect(ONEDRIVE.backend.upload).toHaveBeenLastCalledWith(expect.objectContaining({ existingId: null }));
+    expect(GOOGLE.backend.upload).toHaveBeenCalledTimes(1); // only the original write
+  });
+
+  it('a replace of a file already on the current drive still overwrites it in place', async () => {
+    const first = await store();
+    const replaced = await store({ bytes: Buffer.from('v2'), existingFileId: first.driveFileId });
+
+    expect(replaced.driveFileId).toBe(first.driveFileId);
+    expect(GOOGLE.backend.upload).toHaveBeenLastCalledWith(expect.objectContaining({ existingId: first.driveFileId }));
   });
 
   it('one record\'s files on two drives are each deleted from their own drive', async () => {
@@ -260,5 +274,32 @@ describe('record stores', () => {
     expect(isLegacyGoogleRef(pointer!.driveFileId)).toBe(true);
     const { store } = await readJsonStore(CTX as any, 'identity' as any, CAT as any);
     expect(Object.keys(store.records).sort()).toEqual(['r1', 'r2', 'r3']);
+  });
+
+  it('switching BACK reuses the store file still on that drive instead of adding a second one', async () => {
+    await put('r1');
+    const original = pointer!.driveFileId;
+    active = 'onedrive';
+    await put('r2');
+    active = 'google';
+    await put('r3');
+    // Same file, overwritten with the current content — not a same-named twin.
+    expect(GOOGLE.backend.upload).toHaveBeenLastCalledWith(expect.objectContaining({ existingId: original }));
+    expect(pointer!.driveFileId).toBe(original);
+    expect(GOOGLE.files.size).toBe(1);
+  });
+
+  it('still creates a fresh file when the lookup finds nothing or fails', async () => {
+    await put('r1');
+    active = 'onedrive';
+    await put('r2');
+    expect(ONEDRIVE.backend.findByName).toHaveBeenCalledTimes(1);
+    expect(ONEDRIVE.backend.upload).toHaveBeenCalledWith(expect.objectContaining({ existingId: null }));
+
+    active = 'google';
+    GOOGLE.backend.findByName.mockRejectedValueOnce(new Error('boom'));
+    await put('r3');
+    expect(GOOGLE.backend.upload).toHaveBeenLastCalledWith(expect.objectContaining({ existingId: null }));
+    expect(isLegacyGoogleRef(pointer!.driveFileId)).toBe(true);
   });
 });

@@ -2172,6 +2172,38 @@ export const storageConnections = pgTable("storage_connections", {
   companyUq: uniqueIndex("storage_connections_company_uq").on(t.tenantId, t.companyId, t.provider).where(sql`company_id IS NOT NULL`),
 }));
 
+/**
+ * One run of "move this tenant's stored files to the drives its workspaces write
+ * to now" (0108). See src/lib/storageDrives/migrate.ts.
+ */
+export const storageMigrations = pgTable("storage_migrations", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  status: varchar("status", { length: 16 }).default('queued').notNull(), // queued | running | done | partial | failed
+  totalStores: integer("total_stores").default(0).notNull(),
+  processedStores: integer("processed_stores").default(0).notNull(),
+  failedStores: integer("failed_stores").default(0).notNull(),
+  movedFiles: integer("moved_files").default(0).notNull(),
+  // File-level progress: files that need copying (known after the scan) and files handled so far.
+  totalFiles: integer("total_files").default(0).notNull(),
+  doneFiles: integer("done_files").default(0).notNull(),
+  // Workspaces this run covers: 'personal' and/or company ids. NULL = every workspace.
+  scopeWorkspaces: jsonb("scope_workspaces").$type<string[] | null>(),
+  lastError: text("last_error"),
+  rerun: boolean("rerun").default(false).notNull(),
+  leaveProvider: varchar("leave_provider", { length: 16 }),
+  leaveCompanyId: uuid("leave_company_id"),
+  createdBy: uuid("created_by"),
+  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
+  startedAt: timestamp("started_at", { withTimezone: true }),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  activeUq: uniqueIndex("storage_migrations_active_uq").on(t.tenantId).where(sql`status IN ('queued', 'running')`),
+  tenantIdx: index("storage_migrations_tenant_idx").on(t.tenantId, t.createdAt),
+}));
+
 // ─── 6 Additional High-Value Enterprise Record Vaults ────────────────────────
 
 

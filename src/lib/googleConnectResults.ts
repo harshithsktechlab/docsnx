@@ -145,13 +145,24 @@ export const ONEDRIVE_RESULTS: Record<string, ConnectResult> = {
   cancelled: {
     ok: false,
     message: 'OneDrive connection was cancelled.',
-    detail: 'You closed Microsoft’s consent screen before finishing, so nothing was connected.',
+    detail:
+      'You closed Microsoft’s consent screen before finishing, so nothing was connected. If it said ' +
+      '“Need admin approval”, send your IT admin the approval link shown under OneDrive on this page.',
     tone: 'info',
   },
   invalid_state: {
     ok: false,
     message: 'That connection link expired. Please try again.',
     detail: 'The connection link expired before Microsoft sent you back. Nothing was changed. Start again.',
+    tone: 'error',
+  },
+  admin_approval: {
+    ok: false,
+    message: 'Your organization needs to approve DocsNX before you can connect OneDrive.',
+    detail:
+      'Your Microsoft 365 organization only lets an admin approve new apps, so OneDrive was not ' +
+      'connected. Send your IT admin the approval link shown under OneDrive on this page. Once they ' +
+      'approve DocsNX, connect again. Or connect with a personal Microsoft account instead.',
     tone: 'error',
   },
   missing_code: {

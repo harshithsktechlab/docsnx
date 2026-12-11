@@ -26,6 +26,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   workspaceMenu,
+  canAddCompany,
   defaultCompanyId,
   businessHref,
   activeWorkspace,
@@ -396,5 +397,27 @@ describe('isAccountPath', () => {
     expect(isAccountPath('/settings/anything')).toBe(false);
     expect(isAccountPath('/dashboard')).toBe(false);
     expect(isAccountPath(null)).toBe(false);
+  });
+});
+
+describe('canAddCompany — who is offered the "Add company" row', () => {
+  it('offers it to the owner of a business or combined account', () => {
+    expect(canAddCompany('business', { role: 'TENANT_ADMIN' })).toBe(true);
+    expect(canAddCompany('both', { role: 'TENANT_ADMIN' })).toBe(true);
+  });
+
+  it('does not offer it on a personal-only account — that needs a plan, not a slot', () => {
+    expect(canAddCompany('personal', { role: 'TENANT_ADMIN' })).toBe(false);
+  });
+
+  it('does not offer it to members, whom POST /api/companies would refuse', () => {
+    expect(canAddCompany('business', { role: 'USER' })).toBe(false);
+    expect(canAddCompany('both', { role: 'MANAGER' })).toBe(false);
+  });
+
+  it('does not offer it when nothing is known about the viewer', () => {
+    expect(canAddCompany('business', null)).toBe(false);
+    expect(canAddCompany('business', undefined)).toBe(false);
+    expect(canAddCompany(undefined, { role: 'TENANT_ADMIN' })).toBe(false);
   });
 });

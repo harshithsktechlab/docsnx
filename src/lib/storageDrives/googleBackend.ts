@@ -4,6 +4,7 @@ import {
   deleteDriveFile,
   downloadDriveFileBuffer,
   ensureFolderPath,
+  escapeDriveQueryValue,
   moveDriveFile,
   setDriveAppProperties,
   uploadFileToDriveFolder,
@@ -42,6 +43,19 @@ export function googleBackend(drive: Drive): StorageBackend {
     },
 
     download: (id) => downloadDriveFileBuffer(drive, id),
+
+    async findByName(folderId, name) {
+      const { data } = await withDriveRetry(() =>
+        drive.files.list({
+          q: `'${escapeDriveQueryValue(folderId)}' in parents and name='${escapeDriveQueryValue(name)}' `
+            + `and trashed=false`,
+          fields: 'files(id)',
+          spaces: 'drive',
+          pageSize: 10,
+        }),
+      );
+      return (data?.files ?? []).filter((f: any) => f?.id).map((f: any) => ({ id: String(f.id) }));
+    },
 
     remove: (id, opts) => deleteDriveFile(drive, id, opts),
 
