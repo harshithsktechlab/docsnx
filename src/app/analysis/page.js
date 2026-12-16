@@ -11,18 +11,21 @@ import {
   Activity,
   Car,
   Briefcase,
-  Shield
+  Shield,
+  Lock
 } from 'lucide-react';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Modal } from '@/components/ui/Modal';
 import PageContainer from '@/app/components/PageContainer';
 import { cn } from '@/lib/utils';
 import { useWorkspaceApi } from '@/lib/net/useWorkspaceApi';
 import { usePermittedCategories, navModulesFrom } from '@/lib/usePermittedCategories';
 import { BUSINESS_NAV_MODULES } from '@/lib/moduleRegistry';
+import { CATCH_ALL_MODULE_KEYS } from '@/lib/documentCategories';
 import { moduleIcon } from '@/lib/moduleIcons';
 
 
@@ -47,6 +50,17 @@ export default function AnalysisPage() {
   const [analysis, setAnalysis] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // What generating would cost, when the API said so. Only set on the empty state.
+  const [creditCost, setCreditCost] = useState(null);
+  /**
+   * Whether the tenant admin lets this member spend credits on a fresh analysis
+   * (`ai_analysis` in the permission matrix). The API reports it on every
+   * response, including the cache-only read that opens the page, so it is known
+   * before the first click. Starts `true`: the server is the gate, and a button
+   * that refuses before anything has loaded would refuse admins too.
+   */
+  const [canRefresh, setCanRefresh] = useState(true);
+  const [showNoPermission, setShowNoPermission] = useState(false);
 
   /**
    * ── ONE PAGE, TWO WORKSPACES ──────────────────────────────────────────────
@@ -70,7 +84,10 @@ export default function AnalysisPage() {
     if (!companyId) return PERSONAL_CATEGORIES;
     return navModulesFrom(
       permittedCategories, BUSINESS_NAV_MODULES, 'business', `/business/${companyId}`,
-    ).map((m) => ({ id: m.key, label: m.name, icon: moduleIcon(m.key) }));
+    )
+      // Others is in the rail (0068) but holds nothing a category analysis can read.
+      .filter((m) => !CATCH_ALL_MODULE_KEYS.includes(m.key))
+      .map((m) => ({ id: m.key, label: m.name, icon: moduleIcon(m.key) }));
   }, [companyId, permittedCategories]);
 
   /**
@@ -82,19 +99,41 @@ export default function AnalysisPage() {
    */
   const [activeCategory, setActiveCategory] = useState('medical');
 
+  /**
+   * `isManual` is the ONLY way this page spends credits. Without it the request
+   * is `cacheOnly`: the API returns what this member has saved, or `null`, and
+   * never calls the model. Opening the page or switching tabs used to generate
+   * a fresh analysis whenever nothing was saved — a billed call against the
+   * workspace's shared wallet, made by whoever happened to look.
+   */
   const fetchAnalysis = async (category, isManual = false) => {
     setLoading(true);
     setError('');
     setAnalysis(null);
+    setCreditCost(null);
 
     try {
-      const { json } = await api(`/api/analysis?category=${category}${isManual ? '&refresh=true' : ''}`,
+      const { json } = await api(`/api/analysis?category=${category}${isManual ? '&refresh=true' : '&cacheOnly=true'}`,
         // A cold cache means several model calls; the 45s default would abandon
         // a request that was still working and report it as a timeout.
         { timeoutMs: 180_000 });
       
+      if (typeof json.canRefresh === 'boolean') setCanRefresh(json.canRefresh);
+
+      if (json.errorCode === 'NO_REFRESH_PERMISSION') {
+        // Revoked since the page loaded. Say so in the popup, and put back the
+        // saved analysis this request cleared — reading it is still allowed.
+        setCanRefresh(false);
+        setShowNoPermission(true);
+        fetchAnalysis(category);
+        return;
+      }
+
       if (json.success && json.analysis) {
         setAnalysis(json.analysis);
+      } else if (json.success) {
+        // Nothing saved yet: show the empty state, which offers to generate.
+        setCreditCost(json.creditCost ?? null);
       } else {
         setError(json.error || 'Failed to generate category analysis.');
       }
@@ -132,6 +171,15 @@ export default function AnalysisPage() {
     fetchAnalysis(activeCategory);
   }, [activeCategory, categories]);
 
+  /** Every button that would call the model goes through here. */
+  const requestRefresh = () => {
+    if (!canRefresh) {
+      setShowNoPermission(true);
+      return;
+    }
+    fetchAnalysis(activeCategory, true);
+  };
+
   const handleCategoryChange = (val) => {
     setActiveCategory(val);
   };
@@ -150,7 +198,7 @@ export default function AnalysisPage() {
           </p>
         </div>
         <Button 
-          onClick={() => fetchAnalysis(activeCategory, true)} 
+          onClick={requestRefresh}
           disabled={loading}
           className="bg-primary hover:bg-primary/90 text-primary-foreground font-semibold flex items-center gap-2 rounded-xl transition-all duration-300 shadow-md shadow-primary/10"
         >
@@ -195,7 +243,7 @@ export default function AnalysisPage() {
           ) : error ? (
             <div className="flex flex-col items-center justify-center gap-4 py-20 bg-destructive/5 border border-destructive/20 rounded-2xl">
               <p className="text-danger-text font-medium">{error}</p>
-              <Button onClick={() => fetchAnalysis(activeCategory, true)} variant="outline">
+              <Button onClick={requestRefresh} variant="outline">
                 <RefreshCw className="mr-2 h-4 w-4" /> Try Again
               </Button>
             </div>
@@ -284,9 +332,39 @@ export default function AnalysisPage() {
               </div>
 
             </div>
-          ) : null}
+          ) : (
+            // Nothing saved for this member yet. Generating is a billed AI call
+            // against the workspace's credits, so it waits for a click.
+            <div className="flex flex-col items-center justify-center gap-4 py-20 bg-primary/5 border border-primary/20 rounded-2xl text-center">
+              <Sparkles className="h-8 w-8 text-primary" />
+              <p className="text-foreground font-medium">No analysis yet for this category.</p>
+              <p className="text-sm text-muted-foreground max-w-md">
+                {canRefresh
+                  ? `Generating one uses AI credits${creditCost ? ` (about ${creditCost})` : ''} from your workspace balance.`
+                  : 'Generating one needs permission from your account admin.'}
+              </p>
+              <Button onClick={requestRefresh}>
+                <Sparkles className="mr-2 h-4 w-4" /> Generate analysis
+              </Button>
+            </div>
+          )}
         </div>
       </Tabs>
+
+      <Modal
+        isOpen={showNoPermission}
+        onClose={() => setShowNoPermission(false)}
+        title="Permission required"
+        maxWidth="max-w-md"
+        footer={<Button onClick={() => setShowNoPermission(false)}>OK</Button>}
+      >
+        <div className="flex items-start gap-3">
+          <Lock className="h-5 w-5 text-primary flex-shrink-0 mt-0.5" />
+          <p className="text-sm text-foreground">
+            You do not have permission to refresh this analysis. Please contact your account admin to get access.
+          </p>
+        </div>
+      </Modal>
     </PageContainer>
   );
 }

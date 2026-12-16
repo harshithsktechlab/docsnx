@@ -20,7 +20,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
       return NextResponse.json({ error: 'Add-on not found.' }, { status: 404 });
     }
 
-    const { name, description, price, priceYearly, priceOneTime, priceUsd, priceYearlyUsd, priceOneTimeUsd, billingCycle, aiCredits, extraMembers, extraMembersPerCompany, extraCompanies, storageLimitGB, isActive } = await req.json();
+    const { name, description, price, priceYearly, priceOneTime, priceUsd, priceYearlyUsd, priceOneTimeUsd, billingCycle, aiCredits, extraMembers, extraMembersPerCompany, extraCompanies, storageLimitGB, migrationGb, isActive } = await req.json();
 
     const [updatedAddon] = await db.update(addons).set({
       name: name !== undefined ? name.trim() : undefined,
@@ -41,6 +41,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
       extraMembersPerCompany: extraMembersPerCompany !== undefined ? Number(extraMembersPerCompany) : undefined,
       extraCompanies: extraCompanies !== undefined ? Number(extraCompanies) : undefined,
       storageLimitGB: storageLimitGB !== undefined ? Number(storageLimitGB) : undefined,
+      migrationGb: migrationGb !== undefined ? Math.max(0, Math.trunc(Number(migrationGb) || 0)) : undefined,
       isActive: isActive !== undefined ? isActive : undefined,
     }).where(eq(addons.id, id)).returning();
 

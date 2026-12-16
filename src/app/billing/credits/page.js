@@ -159,6 +159,14 @@ export default function CreditHistoryPage() {
       render: amountCell,
     },
     {
+      header: 'Pool',
+      key: 'pool',
+      className: 'whitespace-nowrap',
+      render: (tx) => (
+        <Badge variant="outline" className="capitalize">{tx.pool === 'business' ? 'Business' : 'Personal'}</Badge>
+      ),
+    },
+    {
       header: 'Balance After',
       key: 'balanceAfter',
       sortable: true,
@@ -166,7 +174,7 @@ export default function CreditHistoryPage() {
       render: (tx) => Number(tx.balanceAfter).toLocaleString(),
     },
     {
-      header: 'Member',
+      header: 'User',
       key: 'user',
       render: (tx) => (
         <span className="text-sm font-medium">{tx.user?.name || 'System / Auto'}</span>
@@ -199,7 +207,7 @@ export default function CreditHistoryPage() {
     },
     {
       key: 'userId',
-      label: 'Members',
+      label: 'Users',
       options: (filterOptions.users || []).map((u) => ({
         value: u.id,
         label: u.name,
@@ -222,14 +230,14 @@ export default function CreditHistoryPage() {
       <div className="flex items-baseline justify-between gap-4">
         <span className="text-2xl font-black">{amountCell(tx)}</span>
         <span className="text-xs text-muted-foreground">
-          Balance: <strong className="font-semibold text-foreground">{Number(tx.balanceAfter).toLocaleString()}</strong>
+          {tx.pool === 'business' ? 'Business' : 'Personal'} balance: <strong className="font-semibold text-foreground">{Number(tx.balanceAfter).toLocaleString()}</strong>
         </span>
       </div>
 
       <p className="text-sm font-semibold leading-relaxed text-foreground">{tx.description}</p>
 
       <div className="border-t border-border/50 pt-2.5 text-xs text-muted-foreground">
-        Member: <strong className="font-semibold text-foreground">{tx.user?.name || 'System / Auto'}</strong>
+        User: <strong className="font-semibold text-foreground">{tx.user?.name || 'System / Auto'}</strong>
       </div>
     </div>
   );
@@ -274,6 +282,12 @@ export default function CreditHistoryPage() {
             <p className="text-4xl font-black text-primary mt-2">
               {Number(summary?.balance ?? 0).toLocaleString()}
             </p>
+            {/* Two pools: the household spends Personal, the companies Business. */}
+            <p className="text-xs text-muted-foreground mt-2">
+              Personal <strong className="font-semibold text-foreground">{Number(summary?.personal ?? 0).toLocaleString()}</strong>
+              {' · '}
+              Business <strong className="font-semibold text-foreground">{Number(summary?.business ?? 0).toLocaleString()}</strong>
+            </p>
           </CardHeader>
         </Card>
 
@@ -306,7 +320,7 @@ export default function CreditHistoryPage() {
           <CardHeader className="px-0 pt-0 pb-4">
             <CardTitle className="text-lg uppercase tracking-wider text-muted-foreground">Action Costs</CardTitle>
             <CardDescription>
-              Costs are calculated from your member allowance ({aiCosts.multiplier} members).
+              Each AI action costs a fixed number of credits.
             </CardDescription>
           </CardHeader>
           <CardContent className="px-0 pb-0">
@@ -323,9 +337,6 @@ export default function CreditHistoryPage() {
                     </span>
                   </div>
                   <span className="text-3xl font-black text-foreground">{aiCosts.costs[tile.key]}</span>
-                  <span className="text-xs text-muted-foreground mt-1">
-                    ({aiCosts.baseCosts[tile.key]} base × {aiCosts.multiplier} members)
-                  </span>
                 </div>
               ))}
             </div>
@@ -356,10 +367,11 @@ export default function CreditHistoryPage() {
       {tabs.length > 1 && (
         <p className="text-xs text-muted-foreground -mt-2">
           {activeWorkspace === null
-            ? 'Every workspace. The balance above is the account\u2019s single shared wallet — '
-              + 'the badges show what each workspace has spent from it.'
-            : 'Spending filed to this workspace. The balance above is the account\u2019s '
-              + 'single shared wallet, not this workspace\u2019s own.'}
+            ? 'Every workspace. Personal credits are spent by the personal workspace and Business credits by the companies — '
+              + 'the badges show what each workspace has spent.'
+            : activeWorkspace === 'personal'
+              ? 'The Personal credit pool: what the personal workspace has spent, and the Personal credits added.'
+              : 'What this company has spent, and the Business credits added. If a pool runs out you are asked before the other is used.'}
         </p>
       )}
 

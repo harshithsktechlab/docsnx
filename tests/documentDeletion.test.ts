@@ -55,6 +55,16 @@ const EXEMPT: Record<string, string> = {
   // on disk until it is purged; filtering them out here would leave exactly
   // those behind, permanently, in the one operation whose entire purpose is
   // that nothing survives it.
+  // Storage status. Counts what each drive still holds, and a trashed document
+  // keeps its file on the drive until it is purged — the count has to include it,
+  // or the admin is told a drive is empty while it can still be restored from.
+  'lib/storageDrives/status.ts':
+    'counts files held per drive — a trashed document still owns its file',
+  // Which item ids the records still use, so that deleting an old drive's leftovers can
+  // never touch one. A trashed document still names its file, and that file is in use
+  // until it is purged — leaving it out would let it be deleted.
+  'lib/storageDrives/refScan.ts':
+    'collects every id a record still names — a trashed document still owns its file',
   'lib/account/accountErasure.ts':
     'erasure — a soft-deleted row still owns files, and this is what removes them',
 };
@@ -272,6 +282,24 @@ describe('findDeletedTwin', () => {
     await expect(findDeletedTwin(tx, 't1', candidate)).resolves.toEqual({
       id: 'doc-1', title: 'Passport', fileName: 'passport.pdf', reason: 'title',
     });
+  });
+
+  it("is scoped to ONE client's documents when given a client — a re-created client never revives an earlier one's", async () => {
+    // Ram Das is deleted and added again. His new PAN card has the very title the old
+    // one had; without this it revived the old row IN PLACE, still under the old
+    // client, and the new client then read back nothing ("Record vanished").
+    const { findDeletedTwin } = await import('@/lib/records/documentVisibility');
+    const CLIENT = '6f800ebb-84e6-4e96-ad13-ca84db000001';
+    const scoped = fakeTx([]);
+    await findDeletedTwin(scoped.tx, 't1', { ...candidate, clientId: CLIENT });
+    expect(boundValues(scoped.calls.where)).toContain(CLIENT);
+
+    // Not given a client — every document that is not a client's — the predicate is
+    // exactly what it always was.
+    const plain = fakeTx([]);
+    await findDeletedTwin(plain.tx, 't1', candidate);
+    expect(boundValues(plain.calls.where)).not.toContain(CLIENT);
+    expect(boundValues(plain.calls.where).length).toBeLessThan(boundValues(scoped.calls.where).length);
   });
 
   it('returns null rather than undefined when nothing matches', async () => {

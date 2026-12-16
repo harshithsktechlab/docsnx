@@ -29,7 +29,10 @@
  *  name : display label shown in the sidebar
  * ────────────────────────────────────────────────────────────────────────────
  */
-import { DOCUMENT_CATEGORY_MODULES, UNCATEGORIZED, isBusinessModule } from './documentCategories';
+import {
+  BUSINESS_UNCATEGORIZED, DOCUMENT_CATEGORY_MODULES, UNCATEGORIZED, isBusinessModule,
+} from './documentCategories';
+import { CLIENT_INDIVIDUAL_MODULE, CLIENT_COMPANY_MODULE } from './clientCategories';
 import { RECORD_SCOPES, BUSINESS_BASE } from './records/registry';
 import { permissionsForLevel } from './permissionLevels';
 
@@ -41,10 +44,10 @@ import { permissionsForLevel } from './permissionLevels';
  */
 export const UTILITY_MODULES = [
   { key: 'profiles',           path: '/profile',            name: 'Profiles'           },
-  { key: null,                 path: '/users',              name: 'Members'     },
+  { key: null,                 path: '/users',              name: 'Users'       },
   { key: 'passwords',          path: '/passwords',          name: 'Passwords'          },
   { key: 'todos',              path: '/todos',              name: 'To-Dos'             },
-  { key: 'emergency_contacts', path: '/important-contacts', name: 'Important Contacts' },
+  { key: 'emergency_contacts', path: '/important-contacts', name: 'Important Contacts', hidden: true },
 ];
 
 /**
@@ -112,10 +115,10 @@ export function subCategoryPath(moduleKey, documentKey) {
  * RECORD_SCOPES, so in phase 1 a sub-category still opens the bespoke page that
  * owns it; when phase 2 merges those pages the paths change in one place.
  *
- * `other` is deliberately excluded: it is the catch-all for a scan whose module
- * could not be determined, reachable from the documents list, and a sidebar
- * entry called "Others" alongside 14 real modules would invite filing into it.
- * It IS still a permission key — see PERMISSION_MODULE_KEYS.
+ * The catch-all (`other`, and `biz_other` for a company) is INCLUDED, last —
+ * its module number is the highest in each taxonomy. It holds what the
+ * classifier could not place, grouped by the member's own labels (0068), and
+ * a member has to be able to find it. It was hidden from the rail until then.
  */
 /**
  * Shared builder for both rails.
@@ -128,7 +131,6 @@ export function subCategoryPath(moduleKey, documentKey) {
  * @param {readonly import('./documentCategories').DocumentCategoryModule[]} modules
  */
 const navModulesOf = (modules) => modules
-  .filter((m) => m.moduleKey !== UNCATEGORIZED.moduleKey)
   .map((m) => {
     const subCategories = m.subCategories.map((s) => ({
       documentKey: s.documentKey,
@@ -159,7 +161,7 @@ const navModulesOf = (modules) => modules
 
 /**
  * The PERSONAL sidebar. Unchanged in meaning from before the business account:
- * the personal modules, catch-all excluded.
+ * the personal modules, with Others last.
  *
  * Business modules are deliberately NOT here. They are not a personal user's
  * navigation, and a tenant on `account_type = 'personal'` must never see
@@ -230,14 +232,35 @@ export const TENANT_SPECIFIC_PATHS = [
  * invisible in testing because TENANT_ADMIN short-circuits to true.
  * `tests/permissionKeys.test.ts` enforces this.
  */
-export const PERMISSION_MODULE_KEYS = [
+// A Set because the two catch-alls are now in ALL_NAV_MODULES too; they stay
+// named here so they remain grantable even if the rail ever drops them again.
+/**
+ * ── ACTIONS, NOT DATA ──────────────────────────────────────────────────────
+ * Permission keys that gate something a member DOES rather than a table they
+ * read. `ai_analysis` is the Refresh / Generate button on the analysis page:
+ * a billed model call against the workspace's shared credits, so the tenant
+ * admin decides who may press it. `canAdd` is the grant; viewing a saved
+ * analysis stays gated by the record permissions, as it always was.
+ *
+ * Seeded to members of BOTH accounts — analysis exists in each — but kept out
+ * of SHARED_UTILITY_KEYS, whose meaning is "a table split by company_id".
+ */
+export const ACCOUNT_FEATURE_KEYS = ['ai_analysis'];
+
+export const PERMISSION_MODULE_KEYS = [...new Set([
   ...ALL_NAV_MODULES.map((m) => m.key),
   UNCATEGORIZED.moduleKey, // `other` — grantable, so an unfiled scan is reachable
+  BUSINESS_UNCATEGORIZED.moduleKey, // `biz_other` — the same, for a company
+  // Client Documents: one grantable key per client type. They are not nav modules
+  // (the sidebar has a single "Client Documents" entry), so they are named here.
+  CLIENT_INDIVIDUAL_MODULE,
+  CLIENT_COMPANY_MODULE,
   ...UTILITY_MODULES.filter((m) => m.key !== null).map((m) => m.key),
   'audit_logs', // sidebar entry is TENANT_ADMIN-only (Account group in Shell.js);
                 // /api/audit-logs additionally hard-gates on role
   'invoices',   // reached from Billing, not the sidebar
-];
+  ...ACCOUNT_FEATURE_KEYS,
+])];
 
 /**
  * ╔══════════════════════════════════════════════════════════════════════════╗
@@ -287,7 +310,8 @@ export const PERSONAL_PERMISSION_KEYS = PERMISSION_MODULE_KEYS.filter(
 );
 
 export const BUSINESS_PERMISSION_KEYS = PERMISSION_MODULE_KEYS.filter(
-  (key) => isBusinessModule(key) || SHARED_UTILITY_KEYS.includes(key),
+  (key) => isBusinessModule(key) || SHARED_UTILITY_KEYS.includes(key)
+    || ACCOUNT_FEATURE_KEYS.includes(key),
 );
 
 /**

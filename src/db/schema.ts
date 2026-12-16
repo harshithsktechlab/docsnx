@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, boolean, jsonb, timestamp, integer, bigint, decimal, pgEnum, uniqueIndex, index } from "drizzle-orm/pg-core";
+import { pgTable, uuid, varchar, text, boolean, jsonb, timestamp, integer, smallint, bigint, decimal, pgEnum, uniqueIndex, index, primaryKey, date, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { relations, sql } from "drizzle-orm";
 
 export const roleEnum = pgEnum("role", ["SUPER_ADMIN", "TENANT_ADMIN", "STANDARD"]);
@@ -22,6 +22,13 @@ export const tenants = pgTable("tenants", {
   contactName: varchar("contact_name", { length: 255 }),
   id: uuid("id").primaryKey().defaultRandom(),
   name: varchar("name", { length: 255 }).notNull(),
+  /**
+   * The personal side's own name on a combo (`account_type = 'both'`) tenant,
+   * added by 0089. `name` stays the account / business name. NULL = no separate
+   * personal name; readers fall back to `name` (`personalWorkspaceName()` in
+   * src/lib/workspaceName.ts).
+   */
+  personalWorkspaceName: varchar("personal_workspace_name", { length: 255 }),
   apiKey: text("api_key"), // encrypted at rest
   aiProvider: varchar("ai_provider", { length: 50 }).default("gemini").notNull(),
   // Keep in sync with DEFAULT_GEMINI_MODEL in src/lib/aiModels.ts — Drizzle
@@ -70,13 +77,29 @@ export const tenants = pgTable("tenants", {
   /** Add-on companies, on top of the business plan's `maxCompanies`. */
   extraCompanies: integer("extra_companies").default(0).notNull(),
   /**
-   * The ONE AI wallet, and it stays one. Split per workspace it would need a
-   * transfer UI, a top-up per company and an answer to "which pot does a
-   * cross-workspace search spend from" — none of which was asked for. The
-   * per-workspace view people want is HISTORY, and that is
-   * `credit_transactions.companyId`.
+   * The PERSONAL AI pool — the household workspace's credits. It KEEPS the name
+   * it had when this was the one wallet (about twenty-five readers use it and a
+   * rename gains nothing); since 0086 it is half of a pair, with
+   * `aiCreditsBalanceBusiness` below.
+   *
+   * Which pool a call spends is decided by the workspace it ran in: the
+   * household draws on this one, a company on the business pool. A pool that
+   * cannot cover a call may borrow from the other only with a member's consent
+   * (`aiBorrow*`), never silently.
    */
   aiCreditsBalance: integer("ai_credits_balance").default(0).notNull(),
+  /** The BUSINESS AI pool — what the companies spend. Added in 0086. */
+  aiCreditsBalanceBusiness: integer("ai_credits_balance_business").default(0).notNull(),
+  /**
+   * A member's consent to spend the OTHER pool, valid until `aiBorrowExpiresAt`
+   * and only for calls made by `aiBorrowBy`. `aiBorrowFrom` is the pool being
+   * borrowed FROM ('personal' | 'business'). A consent, not a balance: it
+   * expires on its own and nothing needs to clear it.
+   */
+  aiBorrowFrom: varchar("ai_borrow_from", { length: 16 }),
+  aiBorrowExpiresAt: timestamp("ai_borrow_expires_at", { withTimezone: true }),
+  // Annotated: `users` already references `tenants`, so the cycle needs a stated type.
+  aiBorrowBy: uuid("ai_borrow_by").references((): AnyPgColumn => users.id, { onDelete: 'set null' }),
   googleDriveEnabled: boolean("google_drive_enabled").default(false).notNull(),
   googleDriveTokens: jsonb("google_drive_tokens"),
   // The tenant's dedicated /DocsNX_Data folder, and the file id of each synced
@@ -87,6 +110,14 @@ export const tenants = pgTable("tenants", {
   // Which Google account is linked, so an admin can tell at a glance whether the
   // grant landed on the account they intended.
   googleAccountEmail: varchar("google_account_email", { length: 255 }),
+  /**
+   * Which drive the PERSONAL workspace writes new files to (drizzle/0106):
+   * 'google_drive' = the grant on this row, 'onedrive' = the Personal row in
+   * `storage_connections`. Only decides where NEW objects go — each stored
+   * object's file reference records its own drive (see storageDrives/fileRef.ts),
+   * so switching never strands older documents.
+   */
+  personalStorageProvider: varchar("personal_storage_provider", { length: 16 }).default('google_drive').notNull(),
   /**
    * The tenant's MEASURED Google Drive consumption, last time we read it.
    *
@@ -152,14 +183,94 @@ export const tenants = pgTable("tenants", {
    */
   businessPlanNoticeStage: varchar("business_plan_notice_stage", { length: 16 }),
   businessPlanNoticeSentAt: timestamp("business_plan_notice_sent_at", { withTimezone: true }),
+  /**
+   * ── THE 7-DAY FREE TRIAL (0101) ──────────────────────────────────────────
+   *
+   * A trial is written into the ordinary plan/expiry columns above, so every
+   * existing gate ends it on time with no job to run. These columns only say
+   * that the term in them was NOT paid for. Rules: src/lib/trial.ts.
+   *
+   * `trialEligible` is set where a person opens their own account; it defaults
+   * to false so no account that predates trials, and none a super admin or a
+   * partner provisions, can start one.
+   *
+   * `trialStartedAt` set and `trialConvertedAt` null = on an unpaid trial
+   * (running, or over once `trialEndsAt` has passed).
+   */
+  trialEligible: boolean("trial_eligible").default(false).notNull(),
+  trialPlanId: uuid("trial_plan_id"),
+  trialStartedAt: timestamp("trial_started_at", { withTimezone: true }),
+  trialEndsAt: timestamp("trial_ends_at", { withTimezone: true }),
+  trialConvertedAt: timestamp("trial_converted_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
 });
 
+/**
+ * The PERSON, as distinct from their seat in a tenant (`users`). Added by 0081.
+ *
+ * PHASE 1 — a MIRROR. `users` is still the source of truth for credentials and
+ * every read; two triggers (users_identity_insert / users_identity_sync, see
+ * drizzle/0081_identities.sql) keep this table in step so no write site changes
+ * yet. Do not write here from application code until phase 2 flips the
+ * direction and drops the triggers.
+ *
+ * Has no tenant_id by design: a person spans tenants, and it is read before a
+ * tenant is known (login). So it carries no RLS policy — see
+ * GLOBAL_UNPOLICIED_TABLES in tests/rlsCoverage.test.ts. Column meanings are
+ * those documented on the same-named `users` columns below.
+ */
+export const identities = pgTable("identities", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  email: varchar("email", { length: 255 }),
+  phoneNumber: varchar("phone_number", { length: 50 }),
+  phoneDial: varchar("phone_dial", { length: 20 }),
+  passwordHash: text("password_hash").notNull(),
+  requiresPasswordChange: boolean("requires_password_change").default(true).notNull(),
+  resetToken: varchar("reset_token", { length: 255 }),
+  resetTokenExpiry: timestamp("reset_token_expiry", { withTimezone: true }),
+  emailVerified: boolean("email_verified").default(false).notNull(),
+  emailVerificationOtp: varchar("email_verification_otp", { length: 255 }),
+  emailVerificationOtpExpiry: timestamp("email_verification_otp_expiry", { withTimezone: true }),
+  phoneVerified: boolean("phone_verified").default(false).notNull(),
+  phoneVerificationOtp: varchar("phone_verification_otp", { length: 255 }),
+  phoneVerificationOtpExpiry: timestamp("phone_verification_otp_expiry", { withTimezone: true }),
+  consentDataProcessing: boolean("consent_data_processing").default(false).notNull(),
+  consentTimestamp: timestamp("consent_timestamp", { withTimezone: true }),
+  consentIpAddress: varchar("consent_ip_address", { length: 45 }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+}, (table) => {
+  return {
+    /** One live identity per handset / address — the rule `users` enforces today, moved to the person. */
+    phoneDialIdx: uniqueIndex("identities_phone_dial_uq")
+      .on(table.phoneDial)
+      .where(sql`phone_dial IS NOT NULL AND deleted_at IS NULL`),
+    emailIdx: uniqueIndex("identities_email_uq")
+      .on(table.email)
+      .where(sql`email IS NOT NULL AND deleted_at IS NULL`),
+  };
+});
+
 export const users = pgTable("users", {
   id: uuid("id").primaryKey().defaultRandom(),
   tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  /**
+   * The person this seat belongs to (0081). NULLABLE in phase 1 — the insert
+   * sites do not set it, a BEFORE INSERT trigger does. Phase 2 sets it in code
+   * and makes it NOT NULL.
+   */
+  identityId: uuid("identity_id").references(() => identities.id),
+  /**
+   * 'pending' | 'active' | 'declined' | 'removed' (0081). 'pending' is an
+   * invitation the person has not accepted. A pending seat DOES count toward
+   * member limits (`seatPredicate` ignores this column; it frees a seat only when
+   * `deleted_at` is set), but only an 'active' one may sign in to this tenant.
+   * Every pre-0081 row is 'active'.
+   */
+  membershipStatus: varchar("membership_status", { length: 16 }).default('active').notNull(),
   /**
    * NULLABLE since 0040, and no longer carrying a table-level UNIQUE.
    *
@@ -320,45 +431,41 @@ export const users = pgTable("users", {
    * session for a row with this set, which ends any session already open.
    */
   signInDisabledAt: timestamp("sign_in_disabled_at", { withTimezone: true }),
+  /**
+   * The member chose their own password (0071). NULL = invited and not yet
+   * finished: login refuses them and points at /activate. Every user that
+   * existed before 0071 was backfilled, so this only ever gates new invitees.
+   */
+  activatedAt: timestamp("activated_at", { withTimezone: true }),
+  /** When the last invite went out — the Members screen's badge and the resend cooldown. */
+  invitedAt: timestamp("invited_at", { withTimezone: true }),
 }, (table) => {
   return {
     /**
-     * One live account per handset, PLATFORM-WIDE. Added by 0039.
+     * Lookup indexes for a handset / address (0082). They were UNIQUE
+     * (`users_phone_dial_uq` 0039, `users_email_uq` 0040) while one `users` row
+     * was one person; a person may now hold a seat in several tenants, so the
+     * same number legitimately appears on more than one row.
      *
-     * Not tenant-scoped, and it cannot be: sign-in resolves the number before
-     * there is a session, so there is no tenant to scope by. The consequence is
-     * a product rule, not just a constraint — one person cannot hold a member
-     * seat in two tenants under the same mobile number.
+     * Uniqueness moved to `identities` (identities_phone_dial_uq /
+     * identities_email_uq) and, per tenant, to `users_identity_tenant_uq` below.
+     * The triggers from 0081/0082 still raise `users_phone_dial_uq` /
+     * `users_email_uq` BY NAME for a clash, because src/lib/dbErrors.ts matches
+     * on those names — they no longer exist as indexes.
      *
-     * Partial on two counts. `phone_dial IS NOT NULL` because a great many rows
-     * have no number and NULLs must not collide (Postgres would allow that
-     * anyway; the predicate keeps the index small). `deleted_at IS NULL` because
-     * a soft-deleted account must not hold its number hostage against the person
-     * re-registering — and it matches the sign-in lookup, which filters the same
-     * way.
+     * Partial on `deleted_at IS NULL` like the sign-in lookup that uses them.
      */
-    phoneDialIdx: uniqueIndex("users_phone_dial_uq")
+    phoneDialIdx: index("users_phone_dial_idx")
       .on(table.phoneDial)
       .where(sql`phone_dial IS NOT NULL AND deleted_at IS NULL`),
-
-    /**
-     * One live account per email address. Added by 0040, replacing the baseline
-     * `users_email_unique` table constraint.
-     *
-     * The constraint had to go because the column became nullable and a plain
-     * UNIQUE cannot carry a predicate. Shaped exactly like the phone index
-     * above, and for the same two reasons: NULLs must not collide (many member
-     * rows now have no address at all), and a soft-deleted account must not
-     * hold an address hostage against the person re-registering.
-     *
-     * NOTE the second half is a REAL RELAXATION of the old constraint: two
-     * soft-deleted rows may now share an address, and a live row may take one a
-     * deleted row still holds. That matches how `users_phone_dial_uq` and the
-     * sign-in lookup in src/lib/authLookup.ts already treat deleted rows.
-     */
-    emailIdx: uniqueIndex("users_email_uq")
+    emailIdx: index("users_email_idx")
       .on(table.email)
       .where(sql`email IS NOT NULL AND deleted_at IS NULL`),
+
+    /** One live membership per person per tenant (0081). Phase 2 relies on it. */
+    identityTenantIdx: uniqueIndex("users_identity_tenant_uq")
+      .on(table.identityId, table.tenantId)
+      .where(sql`deleted_at IS NULL`),
   };
 });
 
@@ -419,6 +526,62 @@ export const profiles = pgTable("profiles", {
 });
 
 /**
+ * A member's profile photo (0080). Its own table so the base64 payload is never
+ * loaded by the `users` reads that getUserFromRequest, /api/auth/me and the
+ * roster make. Written only by /api/account/avatar, which resizes-and-caps it.
+ */
+export const userAvatars = pgTable("user_avatars", {
+  userId: uuid("user_id").references(() => users.id, { onDelete: 'cascade' }).primaryKey(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  /** Sniffed from the bytes by the server, never taken from the client. */
+  contentType: varchar("content_type", { length: 50 }).notNull(),
+  /** Base64 of the image bytes. */
+  data: text("data").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * The application's own logo (0091), uploaded by the super admin under
+ * Admin → Branding. One platform-wide row, no tenant. Its own table so the base64
+ * payload is never loaded by a `system_configs` read. NOT the invoice entity's
+ * logo (`system_configs.platform_logo`). No row means the built-in mark.
+ */
+export const appBranding = pgTable("app_branding", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  /** Sniffed from the bytes by the server, never taken from the client. */
+  logoContentType: varchar("logo_content_type", { length: 50 }).notNull(),
+  /** Base64 of the image bytes. */
+  logoData: text("logo_data").notNull(),
+  /** Doubles as the cache-busting version and the ETag. */
+  logoUpdatedAt: timestamp("logo_updated_at", { withTimezone: true }).defaultNow().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+/**
+ * The forgot-password code (0093). One row per person, platform-wide, no
+ * tenant: it is read before a tenant is known. Holds the keyed hash of a
+ * six-digit code and its attempt counter — never the code, and never in
+ * `reset_token`, which /api/auth/reset-password redeems without a limiter.
+ * `subject_id` is the identity id, or the user id for a row without one.
+ */
+export const passwordResetOtps = pgTable("password_reset_otps", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  subjectId: uuid("subject_id").notNull(),
+  otpHash: varchar("otp_hash", { length: 255 }).notNull(),
+  /** 'phone' (WhatsApp) or 'email' — where the code was delivered. */
+  channel: varchar("channel", { length: 8 }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  attempts: integer("attempts").default(0).notNull(),
+  lastSentAt: timestamp("last_sent_at", { withTimezone: true }).defaultNow().notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => ({
+  subjectIdx: uniqueIndex("password_reset_otps_subject_uq").on(table.subjectId),
+}));
+
+/**
  * ╔══════════════════════════════════════════════════════════════════════════╗
  * ║   COMPANIES — the business account's unit of ownership                   ║
  * ╚══════════════════════════════════════════════════════════════════════════╝
@@ -447,6 +610,13 @@ export const companies = pgTable("companies", {
   name: varchar("name", { length: 255 }).notNull(),
   /** The company's own folder under `DocsNX_Data/business/`. Cached like the tenant's. */
   driveFolderId: varchar("drive_folder_id", { length: 128 }),
+  /**
+   * Where this company's files go (drizzle/0106). 'personal' = "same as
+   * Personal": whatever drive Personal writes to, in this company's sub-folder.
+   * 'own' = the company has its own drive, `storage_provider` of it.
+   */
+  storageSource: varchar("storage_source", { length: 16 }).default('personal').notNull(),
+  storageProvider: varchar("storage_provider", { length: 16 }),
   isActive: boolean("is_active").default(true).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
@@ -564,6 +734,105 @@ export const companyProfiles = pgTable("company_profiles", {
 
 /**
  * ╔══════════════════════════════════════════════════════════════════════════╗
+ * ║   CLIENTS — the people and companies a business keeps documents FOR      ║
+ * ╚══════════════════════════════════════════════════════════════════════════╝
+ *
+ * An agent, adviser or consultant files their OWN company's paperwork under the
+ * `biz_*` modules and their clients' under the two client modules
+ * (src/lib/clientCategories.ts). A client belongs to ONE company workspace —
+ * `company_id` — and a document under a client module carries `documents.client_id`.
+ *
+ * Shaped like `company_profiles`: the basic info is a jsonb form payload, and
+ * the government identifiers inside it (`CLIENT_SEALED_KEYS`) are ciphertext.
+ * The three `*_hash` columns are keyed blind indexes of the same identifiers, so
+ * a scan can ask "which client has this PAN?" without decrypting anyone.
+ */
+export const clients = pgTable("clients", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'restrict' }).notNull(),
+  /** 'individual' | 'company' — CHECKed in drizzle/0097. */
+  clientType: varchar("client_type", { length: 16 }).notNull(),
+  displayName: varchar("display_name", { length: 255 }).notNull(),
+  details: jsonb("details"),
+  panHash: varchar("pan_hash", { length: 128 }),
+  gstinHash: varchar("gstin_hash", { length: 128 }),
+  cinHash: varchar("cin_hash", { length: 128 }),
+  nameNorm: varchar("name_norm", { length: 255 }),
+  isActive: boolean("is_active").default(true).notNull(),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+}, (table) => {
+  return {
+    nameIdx: uniqueIndex("clients_company_type_name_uq")
+      .on(table.companyId, table.clientType, sql`lower(display_name)`)
+      .where(sql`deleted_at IS NULL`),
+    tenantCompanyIdx: index("clients_tenant_company_idx")
+      .on(table.tenantId, table.companyId)
+      .where(sql`deleted_at IS NULL`),
+  };
+});
+
+/**
+ * Which KINDS of client a company keeps documents for: individuals, companies or
+ * both (drizzle/0099). Chosen once on the Client Documents page by a workspace
+ * admin. NO live row means "not chosen yet" — nothing is inferred from earlier
+ * configuration — and until it is chosen no kind can have clients, subcategories
+ * or documents. A kind cannot be turned off while it has live clients.
+ */
+export const clientTypeSettings = pgTable("client_type_settings", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'cascade' }).notNull(),
+  individualEnabled: boolean("individual_enabled").default(false).notNull(),
+  companyEnabled: boolean("company_enabled").default(false).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+}, (table) => {
+  return {
+    companyIdx: uniqueIndex("client_type_settings_company_uq")
+      .on(table.companyId)
+      .where(sql`deleted_at IS NULL`),
+    tenantIdx: index("client_type_settings_tenant_idx")
+      .on(table.tenantId)
+      .where(sql`deleted_at IS NULL`),
+  };
+});
+
+/**
+ * Which client subcategories a company has TICKED, per client type.
+ *
+ * Presence of a live row means enabled; the default is none. `module_key` /
+ * `document_key` are the DERIVED pair (`biz_client_individual` /
+ * `identity-pan_card`). Disabling soft-deletes the row and never touches the
+ * documents already filed under it.
+ */
+export const clientSubcategorySettings = pgTable("client_subcategory_settings", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'cascade' }).notNull(),
+  clientType: varchar("client_type", { length: 16 }).notNull(),
+  moduleKey: varchar("module_key", { length: 60 }).notNull(),
+  documentKey: varchar("document_key", { length: 60 }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+}, (table) => {
+  return {
+    keyIdx: uniqueIndex("client_subcategory_settings_uq")
+      .on(table.companyId, table.clientType, table.moduleKey, table.documentKey)
+      .where(sql`deleted_at IS NULL`),
+    tenantIdx: index("client_subcategory_settings_tenant_idx")
+      .on(table.tenantId)
+      .where(sql`deleted_at IS NULL`),
+  };
+});
+
+/**
+ * ╔══════════════════════════════════════════════════════════════════════════╗
  * ║   DOCUMENT CATEGORY MASTER — GLOBAL reference table (no tenant column)   ║
  * ╚══════════════════════════════════════════════════════════════════════════╝
  *
@@ -644,6 +913,13 @@ export const documents = pgTable("documents", {
    */
   companyId: uuid("company_id").references(() => companies.id, { onDelete: 'restrict' }),
   /**
+   * The CLIENT a document belongs to, for documents a business keeps for its
+   * clients (drizzle/0097). NULL for the company's own documents. CHECKed to be
+   * non-null exactly when the category is under a client module
+   * (src/lib/clientCategories.ts), and to imply a company.
+   */
+  clientId: uuid("client_id").references(() => clients.id, { onDelete: 'restrict' }),
+  /**
    * 'personal' | 'business'. Redundant with `company_id IS NULL`, deliberately.
    *
    * This is the key `documents` will be LIST-partitioned on when volume needs
@@ -658,6 +934,19 @@ export const documents = pgTable("documents", {
   accountScope: varchar("account_scope", { length: 16 }).default('personal').notNull(),
   isGlobal: boolean("is_global").default(false).notNull(),
   title: varchar("title", { length: 255 }).notNull(),
+  /**
+   * The member's own name for a document filed under a catch-all (0068) —
+   * "Gym Membership" under Others. A display label, never a category: it is
+   * not part of the Drive path or the encryption binding, and createRecord /
+   * PUT /api/documents/[id] null it whenever the document is filed elsewhere.
+   * See src/lib/records/customSubcategory.ts.
+   */
+  customSubcategory: varchar("custom_subcategory", { length: 120 }),
+  /**
+   * Degrees clockwise (0 | 90 | 180 | 270, CHECKed in 0085) the viewer shows the
+   * scan at. A display preference only — the stored bytes are never rotated.
+   */
+  rotation: smallint("rotation").notNull().default(0),
   // Master-list FK. The legacy free-text `category` column it replaced was
   // dropped in 0016 along with LEGACY_CATEGORY_MAP; every row now resolves
   // through this FK or through the denormalised pair below.
@@ -682,6 +971,12 @@ export const documents = pgTable("documents", {
    */
   fileSize: integer("file_size").default(0).notNull(),
   /**
+   * Plaintext bytes of the record's photo attachments (0069). Separate from
+   * fileSize because replacing the primary file overwrites that column, and the
+   * photos must stay billed. Quota sums the two.
+   */
+  attachmentSize: bigint("attachment_size", { mode: 'number' }).default(0).notNull(),
+  /**
    * How many pages the source file was split into. 0 when file-less, 1 for a
    * plain image, N for a PDF.
    *
@@ -698,7 +993,11 @@ export const documents = pgTable("documents", {
    */
   categoryModuleKey: varchar("category_module_key", { length: 60 }),
   categoryDocumentKey: varchar("category_document_key", { length: 60 }),
-  /** Drive's API takes file IDs; a URL cannot fetch, update or trash a file. */
+  /**
+   * Drive's API takes file IDs; a URL cannot fetch, update or trash a file.
+   * A plain id is on the tenant's own Google grant; `c:<connectionId>:<id>` is on
+   * a `storage_connections` drive — see src/lib/storageDrives/fileRef.ts.
+   */
   fileDriveId: varchar("file_drive_id", { length: 128 }),
   /** The category's JSON store on Drive, denormalised from vault_json_files. */
   jsonDriveId: varchar("json_drive_id", { length: 128 }),
@@ -779,6 +1078,26 @@ export const documents = pgTable("documents", {
   };
 });
 
+
+/**
+ * Every member a document belongs to — see drizzle/0066.
+ *
+ * `documents.holderId` stays the PRIMARY holder (the first one picked) so its
+ * many readers keep working; this is the full set. `isGlobal` ("All members")
+ * means no rows here. Written only through `setDocumentHolders` in
+ * src/lib/records/handler.ts, which keeps the two in step.
+ */
+export const documentHolders = pgTable("document_holders", {
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  // No FK onto documents.id — documents must stay partitionable (see
+  // tests/partitionReadiness.test.ts). Reads always come through a visible row.
+  documentId: uuid("document_id").notNull(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => ({
+  pk: primaryKey({ name: "document_holders_pk", columns: [table.documentId, table.userId] }),
+  tenantUserIdx: index("document_holders_tenant_user_idx").on(table.tenantId, table.userId),
+}));
 
 export const passwords = pgTable("passwords", {
   id: uuid("id").primaryKey().defaultRandom(),
@@ -891,6 +1210,41 @@ export const auditLogs = pgTable("audit_logs", {
   };
 });
 
+/**
+ * What people search for and which document it led to — one row per (tenant,
+ * keyword, document). The future tag source. See drizzle/0088.
+ *
+ *   documentId set   the keyword led to that document; `hitCount` = times opened
+ *   documentId NULL  the keyword found nothing; `hitCount` = times searched
+ *
+ * Keywords and `lastQueryText` are redacted before insert
+ * (src/lib/search/trackingTerms.ts). `documentTitle` is a snapshot of the
+ * plaintext title. Written when a search ENDS, never per keystroke.
+ */
+export const searchKeywords = pgTable("search_keywords", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  keyword: varchar("keyword", { length: 100 }).notNull(),
+  documentId: uuid("document_id").references(() => documents.id, { onDelete: 'cascade' }),
+  documentTitle: varchar("document_title", { length: 255 }),
+  categoryKey: varchar("category_key", { length: 200 }),
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'cascade' }),
+  hitCount: integer("hit_count").notNull().default(1),
+  lastQueryText: varchar("last_query_text", { length: 200 }),
+  lastResultCount: integer("last_result_count").notNull().default(0),
+  lastMatchedTier: varchar("last_matched_tier", { length: 16 }),
+  lastUserId: uuid("last_user_id").references(() => users.id, { onDelete: 'set null' }),
+  firstAt: timestamp("first_at", { withTimezone: true }).defaultNow().notNull(),
+  lastAt: timestamp("last_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => ({
+  // Partial, because a NULL document_id never collides under a plain unique index.
+  docUq: uniqueIndex("search_keywords_doc_uq").on(table.tenantId, table.keyword, table.documentId)
+    .where(sql`${table.documentId} IS NOT NULL`),
+  noDocUq: uniqueIndex("search_keywords_nodoc_uq").on(table.tenantId, table.keyword)
+    .where(sql`${table.documentId} IS NULL`),
+  keywordIdx: index("search_keywords_keyword_idx").on(table.tenantId, table.keyword),
+}));
+
 export const apiKeys = pgTable("api_keys", {
   id: uuid("id").primaryKey().defaultRandom(),
   label: varchar("label", { length: 255 }).notNull(),
@@ -906,8 +1260,16 @@ export const apiKeys = pgTable("api_keys", {
   lastResetAt: timestamp("last_reset_at", { withTimezone: true }).defaultNow().notNull(),
   errorCount: integer("error_count").default(0).notNull(),
   lastError: text("last_error"),
+  /** The last-resort key: tried after the pool, in place of GEMINI_API_KEY. */
+  isFallback: boolean("is_fallback").default(false).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (table) => {
+  return {
+    singleFallbackIdx: uniqueIndex("api_keys_single_fallback_uq")
+      .on(table.isFallback)
+      .where(sql`is_fallback`),
+  };
 });
 
 export const aiApiKeys = pgTable("ai_api_keys", {
@@ -938,6 +1300,21 @@ export const systemConfigs = pgTable("system_configs", {
   smtpSecure: boolean("smtp_secure").default(true).notNull(),
   smtpFrom: varchar("smtp_from", { length: 255 }).notNull(),
 
+  // ─── Email provider ──────────────────────────────────────────────────────
+  // WHICH transport carries platform mail. Exactly one is active at a time:
+  // `getMailer()` reads this column and builds only that provider, never
+  // falling back to another. Existing rows default to 'smtp' (unchanged).
+  // Secrets (`graph_client_secret`, `gmail_private_key`) are ENCRYPTED at rest
+  // via src/lib/encryption.ts and never returned to the browser.
+  emailProvider: varchar("email_provider", { length: 16 }).default("smtp").notNull(),
+  graphTenantId: varchar("graph_tenant_id", { length: 255 }),
+  graphClientId: varchar("graph_client_id", { length: 255 }),
+  graphClientSecret: text("graph_client_secret"),
+  graphSenderMailbox: varchar("graph_sender_mailbox", { length: 255 }),
+  gmailClientEmail: varchar("gmail_client_email", { length: 255 }),
+  gmailPrivateKey: text("gmail_private_key"),
+  gmailSenderMailbox: varchar("gmail_sender_mailbox", { length: 255 }),
+
   // ─── WhatsApp (Evolution API) ────────────────────────────────────────────
   // The platform's outbound WhatsApp sender, configured exactly like SMTP
   // above: one gateway for the whole platform, edited by a SUPER_ADMIN at
@@ -956,7 +1333,28 @@ export const systemConfigs = pgTable("system_configs", {
   aiCostCategoryAnalysis: decimal("ai_cost_category_analysis", { precision: 10, scale: 2 }).default("2.00").notNull(),
   aiCostPortfolioAnalysis: decimal("ai_cost_portfolio_analysis", { precision: 10, scale: 2 }).default("5.00").notNull(),
   aiCostBulkScan: decimal("ai_cost_bulk_scan", { precision: 10, scale: 2 }).default("10.00").notNull(),
+  /**
+   * Rupees per US dollar, used to write `tenant_ai_usages.cost_inr`. Set by a
+   * super admin in Admin → AI Settings. No default: a built-in rate would be a
+   * guess, so until it is set `cost_inr` is written as NULL.
+   */
+  usdInrRate: decimal("usd_inr_rate", { precision: 10, scale: 4 }),
+  /**
+   * The platform's full cost of an AI call = Gemini cost in INR × this.
+   * Set by the owner (2 for now); snapshotted onto each tenant_ai_usages row.
+   */
+  aiCostMultiplier: decimal("ai_cost_multiplier", { precision: 6, scale: 2 }).default("2.00").notNull(),
   maxUploadBytes: integer("max_upload_bytes"),
+  /** Bulk Scan limits (Admin → Field Config → File Size). NULL = built-in default. */
+  maxScanFiles: integer("max_scan_files"),
+  maxScanPages: integer("max_scan_pages"),
+  maxScanBytes: integer("max_scan_bytes"),
+  /** Free drive-to-drive migration per account, in GB (0111). NULL = built-in default. */
+  maxMigrationGb: integer("max_migration_gb"),
+  /** Daily "delete the old drive's data?" reminders per switch (0112). NULL = built-in default. */
+  oldDriveReminderDays: integer("old_drive_reminder_days"),
+  /** Super-admin-managed dropdown lists for the company profile form: `{ entityType: [{value,label}] }`. NULL = code defaults. */
+  profileFieldOptions: jsonb("profile_field_options"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
@@ -967,9 +1365,56 @@ export const tenantAiUsages = pgTable("tenant_ai_usages", {
   modelName: varchar("model_name", { length: 100 }).notNull(),
   promptTokens: integer("prompt_tokens").default(0).notNull(),
   completionTokens: integer("completion_tokens").default(0).notNull(),
+  /** USD. Input at the input rate, output + thinking at the output rate. */
   cost: decimal("cost", { precision: 10, scale: 5 }).notNull(),
+  // ─── Added in 0075. NULL / 0 on rows written before it (not backfilled). ──
+  /** The executeTenantWithRotation action: RECORD_ANALYSIS, BULK_SCAN, FIELD_READ, DOC_CLASSIFY, … */
+  action: varchar("action", { length: 64 }),
+  userId: uuid("user_id").references(() => users.id, { onDelete: 'set null' }),
+  /** Workspace the call was made from. NULL = the household. */
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'set null' }),
+  /** Gemini `thoughtsTokenCount` — billed at the output rate. */
+  thinkingTokens: integer("thinking_tokens").default(0).notNull(),
+  /** Input tokens served from cache (already included in promptTokens). */
+  cachedTokens: integer("cached_tokens").default(0).notNull(),
+  /** Which key paid: 'pool' (api_keys row), 'env' (GEMINI_API_KEY), 'tenant' (tenant's own key). */
+  keySource: varchar("key_source", { length: 16 }),
+  apiKeyId: uuid("api_key_id").references(() => apiKeys.id, { onDelete: 'set null' }),
+  /** Credits deducted for this call. 0 on the tenant's own key. */
+  creditsCharged: integer("credits_charged"),
+  /** The rate in force when the row was written, so old rows never move. */
+  usdInrRate: decimal("usd_inr_rate", { precision: 10, scale: 4 }),
+  /** cost × usdInrRate. NULL when no rate was configured. */
+  costInr: decimal("cost_inr", { precision: 12, scale: 4 }),
+  // ─── Added in 0076: what the call was ABOUT, and the final cost. ─────────
+  /**
+   * The saved record this call was for. No FK (see document_holders): linked
+   * after the user saves, by src/lib/aiUsageLink.ts. NULL on a row that was
+   * never saved = AI work the user discarded.
+   */
+  documentId: uuid("document_id"),
+  todoId: uuid("todo_id"),
+  contactId: uuid("contact_id"),
+  /** One Power Scan request — shared by its BULK_SCAN row and every FIELD_READ row. */
+  batchId: uuid("batch_id"),
+  /** Category the call was about; for CATEGORY_ANALYSIS, the analysed scope. */
+  moduleKey: varchar("module_key", { length: 64 }),
+  documentKey: varchar("document_key", { length: 100 }),
+  /** Files and pages sent (for CATEGORY_ANALYSIS, fileCount = records analysed). */
+  fileCount: integer("file_count"),
+  pageCount: integer("page_count"),
+  /** system_configs.ai_cost_multiplier in force when written. */
+  costMultiplier: decimal("cost_multiplier", { precision: 6, scale: 2 }),
+  /** costInr × costMultiplier — the platform's full cost. NULL when costInr is. */
+  finalCostInr: decimal("final_cost_inr", { precision: 12, scale: 4 }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
-});
+}, (table) => ({
+  tenantCreatedIdx: index("tenant_ai_usages_tenant_created_idx").on(table.tenantId, table.createdAt),
+  documentIdx: index("tenant_ai_usages_document_idx").on(table.documentId),
+  batchIdx: index("tenant_ai_usages_batch_idx").on(table.batchId),
+  createdIdx: index("tenant_ai_usages_created_idx").on(table.createdAt),
+  actionCreatedIdx: index("tenant_ai_usages_action_created_idx").on(table.action, table.createdAt),
+}));
 
 /**
  * Every movement of a tenant's AI credit balance — the history behind
@@ -1014,8 +1459,16 @@ export const creditTransactions = pgTable("credit_transactions", {
    * come back.
    */
   companyId: uuid("company_id").references(() => companies.id, { onDelete: 'set null' }),
+  /**
+   * Which POOL moved: 'personal' (`tenants.aiCreditsBalance`) or 'business'
+   * (`tenants.aiCreditsBalanceBusiness`). Added in 0086; every earlier row is
+   * 'personal', because the one wallet it was written against became that pool.
+   * Unlike `companyId` this IS a real distinction — a pool has its own balance.
+   */
+  pool: varchar("pool", { length: 16 }).default('personal').notNull(),
   /** Signed: positive grants credits, negative spends them. Never zero. */
   amount: integer("amount").notNull(),
+  /** The running total of THIS ROW'S POOL immediately after the movement. */
   balanceAfter: integer("balance_after").notNull(),
   /** A CREDIT_REASONS code from src/lib/creditLedger.ts. */
   reason: varchar("reason", { length: 64 }).notNull(),
@@ -1157,9 +1610,17 @@ export const notifications = pgTable("notifications", {
   };
 });
 
+/**
+ * Who has had a free trial: one per person, by email or by mobile number.
+ * Written when a trial STARTS (not at signup), and deliberately kept when the
+ * account is deleted, so closing it and signing up again buys no second week.
+ * Rows from the earlier trial scheme carry an email only and still count.
+ */
 export const trialUsedEmails = pgTable("trial_used_emails", {
   id: uuid("id").primaryKey().defaultRandom(),
-  email: varchar("email", { length: 255 }).unique().notNull(),
+  email: varchar("email", { length: 255 }).unique(),
+  /** Normalised dial string, the form `users.phone_dial` holds. */
+  phoneDial: varchar("phone_dial", { length: 20 }).unique(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -1265,7 +1726,18 @@ export const subscriptionPlans = pgTable("subscription_plans", {
   priceOneTimeUsd: decimal("price_one_time_usd", { precision: 12, scale: 2 }),
   amcAmount: decimal("amc_amount", { precision: 12, scale: 2 }).default("0").notNull(),
   amcAmountUsd: decimal("amc_amount_usd", { precision: 12, scale: 2 }),
+  /**
+   * The TOTAL credits one grant of this plan adds — always
+   * `aiCreditsPersonal + aiCreditsBusiness` (a CHECK in 0086 enforces it), kept
+   * so every reader that only wants "how many credits does this plan include"
+   * (homepage, /billing, meters) needs no change. Write the two parts, never
+   * this one on its own; see `setPlanCredits` in src/lib/planCredits.ts.
+   */
   aiCredits: integer("ai_credits").default(0).notNull(),
+  /** What a grant adds to the PERSONAL pool. */
+  aiCreditsPersonal: integer("ai_credits_personal").default(0).notNull(),
+  /** What a grant adds to the BUSINESS pool. */
+  aiCreditsBusiness: integer("ai_credits_business").default(0).notNull(),
   /**
    * PERSONAL member seats. Unchanged in meaning by 0057 on purpose — every
    * existing reader (`/api/users`, the admin tenant screens, the AI cost
@@ -1337,6 +1809,8 @@ export const addons = pgTable("addons", {
   /** Companies, on top of the plan's `maxCompanies`. */
   extraCompanies: integer("extra_companies").default(0).notNull(),
   storageLimitGB: integer("storage_limit_gb").default(0).notNull(),
+  /** Extra drive-to-drive migration one unit sells, in GB (0111). Consumed as it is used. */
+  migrationGb: integer("migration_gb").default(0).notNull(),
   isActive: boolean("is_active").default(true).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
@@ -1552,6 +2026,10 @@ export const discountCodes = pgTable("discount_codes", {
   expiresAt: timestamp("expires_at", { withTimezone: true }),
   planId: uuid("plan_id").references(() => subscriptionPlans.id, { onDelete: 'set null' }),
   addonId: uuid("addon_id").references(() => addons.id, { onDelete: 'set null' }),
+  // The restriction the admin ticks; empty = all. `planId` / `addonId` above are
+  // legacy (backfilled into these by 0072) and no longer written.
+  planIds: uuid("plan_ids").array().notNull().default(sql`'{}'::uuid[]`),
+  addonIds: uuid("addon_ids").array().notNull().default(sql`'{}'::uuid[]`),
   billingCycle: varchar("billing_cycle", { length: 50 }),
   isActive: boolean("is_active").default(true).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
@@ -1593,6 +2071,192 @@ export const userDevices = pgTable("user_devices", {
 export const userDevicesRelations = relations(userDevices, ({ one }) => ({
   user: one(users, { fields: [userDevices.userId], references: [users.id] }),
   tenant: one(tenants, { fields: [userDevices.tenantId], references: [tenants.id] }),
+}));
+
+/**
+ * A person's connected mailbox (drizzle/0104). Per USER, not per workspace —
+ * Drive belongs to the tenant, a mailbox belongs to a person. `refreshToken` is
+ * encryptField() ciphertext. `cursorAt` is the "mail since" watermark shared by
+ * the hourly job and the on-login catch-up.
+ */
+export const emailConnections = pgTable("email_connections", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  /**
+   * The mailbox's main workspace. NULL = the personal workspace. Further
+   * workspaces it may save into are rows in `emailConnectionShares`.
+   */
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'set null' }),
+  provider: varchar("provider", { length: 16 }).notNull(), // 'gmail' | 'outlook'
+  accountEmail: varchar("account_email", { length: 320 }).notNull(),
+  refreshToken: text("refresh_token").notNull(),
+  status: varchar("status", { length: 16 }).default('active').notNull(), // active | needs_reauth
+  cursorAt: timestamp("cursor_at", { withTimezone: true }).notNull(),
+  lastSyncAt: timestamp("last_sync_at", { withTimezone: true }),
+  lastError: text("last_error"),
+  dailyDigestEnabled: boolean("daily_digest_enabled").default(true).notNull(),
+  lastDigestAt: timestamp("last_digest_at", { withTimezone: true }),
+  /** The person was last in the app / review list. The daily push skips them. */
+  lastOpenedAt: timestamp("last_opened_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  userProviderAcctUq: uniqueIndex("email_connections_user_provider_acct_uq").on(t.userId, t.provider, t.accountEmail),
+  statusIdx: index("email_connections_status_idx").on(t.status),
+}));
+
+/**
+ * One more workspace a mailbox saves into (drizzle/0105): how a business uses
+ * the same mailbox as Personal without a second token or a second list.
+ */
+export const emailConnectionShares = pgTable("email_connection_shares", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  connectionId: uuid("connection_id").references(() => emailConnections.id, { onDelete: 'cascade' }).notNull(),
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'cascade' }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  connCompanyUq: uniqueIndex("email_connection_shares_conn_company_uq").on(t.connectionId, t.companyId),
+}));
+
+/**
+ * One attachment found in a connected mailbox (drizzle/0104). Metadata ONLY —
+ * never a body, snippet or attachment bytes; those are fetched from the provider
+ * on demand once the user approves the import.
+ */
+export const emailCandidates = pgTable("email_candidates", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  userId: uuid("user_id").references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  connectionId: uuid("connection_id").references(() => emailConnections.id, { onDelete: 'cascade' }).notNull(),
+  providerMessageId: varchar("provider_message_id", { length: 255 }).notNull(),
+  providerAttachmentId: varchar("provider_attachment_id", { length: 1024 }).notNull(),
+  senderEmail: varchar("sender_email", { length: 320 }),
+  subject: text("subject"),
+  filename: varchar("filename", { length: 500 }).notNull(),
+  mime: varchar("mime", { length: 255 }),
+  sizeBytes: integer("size_bytes"),
+  receivedAt: timestamp("received_at", { withTimezone: true }).notNull(),
+  status: varchar("status", { length: 16 }).default('pending').notNull(), // pending | dismissed | imported | failed
+  note: text("note"),
+  digestNotifiedAt: timestamp("digest_notified_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  attachmentUq: uniqueIndex("email_candidates_attachment_uq").on(t.connectionId, t.providerMessageId, sql`md5(${t.providerAttachmentId})`),
+  userStatusIdx: index("email_candidates_user_status_idx").on(t.userId, t.status, t.receivedAt),
+}));
+
+/**
+ * An extra storage drive (drizzle/0106): OneDrive for Personal, or a company's
+ * own Google Drive / OneDrive. The tenant's original Google grant is NOT here —
+ * it stays on `tenants` and is the "NULL connection" everywhere.
+ *
+ * `tokens` is encryptField() ciphertext. It goes NULL on disconnect when stored
+ * objects still point at the row, so the reconnect message can name the drive.
+ */
+export const storageConnections = pgTable("storage_connections", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  /** NULL = the Personal workspace. */
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'cascade' }),
+  provider: varchar("provider", { length: 16 }).notNull(), // 'google_drive' | 'onedrive'
+  tokens: text("tokens"),
+  accountEmail: varchar("account_email", { length: 320 }),
+  rootFolderId: varchar("root_folder_id", { length: 128 }),
+  enabled: boolean("enabled").default(true).notNull(),
+  status: varchar("status", { length: 16 }).default('active').notNull(), // active | needs_reauth | disconnected
+  usageBytes: bigint("usage_bytes", { mode: 'number' }),
+  limitBytes: bigint("limit_bytes", { mode: 'number' }),
+  quotaCheckedAt: timestamp("quota_checked_at", { withTimezone: true }),
+  /**
+   * Set when the admin switched this workspace to another account of the same
+   * provider (0113). The row is kept only so the files still naming it can be
+   * moved and the old account's data deleted; it is never written to.
+   */
+  replacedAt: timestamp("replaced_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  personalUq: uniqueIndex("storage_connections_personal_uq").on(t.tenantId, t.provider).where(sql`company_id IS NULL AND replaced_at IS NULL`),
+  companyUq: uniqueIndex("storage_connections_company_uq").on(t.tenantId, t.companyId, t.provider).where(sql`company_id IS NOT NULL AND replaced_at IS NULL`),
+}));
+
+/**
+ * One run of "move this tenant's stored files to the drives its workspaces write
+ * to now" (0108). See src/lib/storageDrives/migrate.ts.
+ */
+export const storageMigrations = pgTable("storage_migrations", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  status: varchar("status", { length: 16 }).default('queued').notNull(), // queued | running | done | partial | failed
+  totalStores: integer("total_stores").default(0).notNull(),
+  processedStores: integer("processed_stores").default(0).notNull(),
+  failedStores: integer("failed_stores").default(0).notNull(),
+  movedFiles: integer("moved_files").default(0).notNull(),
+  // File-level progress: files that need copying (known after the scan) and files handled so far.
+  totalFiles: integer("total_files").default(0).notNull(),
+  doneFiles: integer("done_files").default(0).notNull(),
+  // Bytes this run uploaded (0111). Summed over the tenant, it is the used part of the allowance.
+  movedBytes: bigint("moved_bytes", { mode: 'number' }).default(0).notNull(),
+  // Left on the old drive because the allowance ran out, and whether the user chose to skip them.
+  deferredFiles: integer("deferred_files").default(0).notNull(),
+  deferredBytes: bigint("deferred_bytes", { mode: 'number' }).default(0).notNull(),
+  deferredDismissedAt: timestamp("deferred_dismissed_at", { withTimezone: true }),
+  // Workspaces this run covers: 'personal' and/or company ids. NULL = every workspace.
+  scopeWorkspaces: jsonb("scope_workspaces").$type<string[] | null>(),
+  lastError: text("last_error"),
+  rerun: boolean("rerun").default(false).notNull(),
+  leaveProvider: varchar("leave_provider", { length: 16 }),
+  leaveCompanyId: uuid("leave_company_id"),
+  createdBy: uuid("created_by"),
+  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
+  startedAt: timestamp("started_at", { withTimezone: true }),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  activeUq: uniqueIndex("storage_migrations_active_uq").on(t.tenantId).where(sql`status IN ('queued', 'running')`),
+  tenantIdx: index("storage_migrations_tenant_idx").on(t.tenantId, t.createdAt),
+}));
+
+/**
+ * The files a drive-to-drive move left on an OLD drive, and where the admin is in
+ * deciding to delete them (0112). See src/lib/storageDrives/cleanup.ts.
+ */
+export const storageCleanups = pgTable("storage_cleanups", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  sourceKey: varchar("source_key", { length: 128 }).notNull(), // "<companyId|null>:<provider>[:<connectionId> once switched away]"
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'cascade' }),
+  provider: varchar("provider", { length: 16 }).notNull(),
+  connectionId: uuid("connection_id"), // NULL = the tenant's original Google grant
+  accountEmail: text("account_email"),
+  status: varchar("status", { length: 16 }).default('collecting').notNull(), // collecting | ready | deleting | deleted | unavailable
+  noticesSent: integer("notices_sent").default(0).notNull(),
+  lastNoticeOn: date("last_notice_on", { mode: 'string' }),
+  skippedAt: timestamp("skipped_at", { withTimezone: true }),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  deletedFiles: integer("deleted_files").default(0).notNull(),
+  lastError: text("last_error"),
+  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
+  createdBy: uuid("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  openUq: uniqueIndex("storage_cleanups_open_uq").on(t.tenantId, t.sourceKey).where(sql`status IN ('collecting', 'ready', 'deleting')`),
+  tenantIdx: index("storage_cleanups_tenant_idx").on(t.tenantId, t.createdAt),
+}));
+
+export const storageCleanupFiles = pgTable("storage_cleanup_files", {
+  cleanupId: uuid("cleanup_id").references(() => storageCleanups.id, { onDelete: 'cascade' }).notNull(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  itemId: varchar("item_id", { length: 255 }).notNull(),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.cleanupId, t.itemId] }),
 }));
 
 // ─── 6 Additional High-Value Enterprise Record Vaults ────────────────────────

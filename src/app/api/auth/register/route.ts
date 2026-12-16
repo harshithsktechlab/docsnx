@@ -2,12 +2,15 @@ import { NextResponse } from 'next/server';
 import { eq } from 'drizzle-orm';
 import { db } from '@/lib/db';
 import { tenants, users, profiles, companies } from '@/db/schema';
-import { hashPassword, signToken } from '@/lib/auth';
+import { comparePassword, hashPassword, signToken } from '@/lib/auth';
+import { attachSessionCookie } from '@/lib/account/memberships';
 import { newTenantPlanValues, recordSignupGrant } from '@/lib/planProvisioning';
 import { validateUserContacts } from '@/lib/userContactValidation';
 import { defaultWorkspaceName } from '@/lib/workspaceName';
 import { issueOtpChallenge, isFullyVerified } from '@/lib/otpChallenge';
+import { isWhatsAppEnabled } from '@/lib/whatsapp';
 import { isReclaimablePending } from '@/lib/pendingSignup';
+import { claimFromMatches, INVITE_UNAVAILABLE_MESSAGE } from '@/lib/account/invitedSignup';
 import { toDialString } from '@/lib/phone';
 import {
   isDuplicatePhone, DUPLICATE_PHONE_MESSAGE,
@@ -201,12 +204,94 @@ export async function POST(req: Request) {
     const collisions = [byEmail, byPhone].filter(Boolean) as NonNullable<typeof byEmail>[];
     const unique = collisions.filter((row, i) => collisions.findIndex((o) => o.id === row.id) === i);
 
+    // ── INVITED, AND SIGNING UP HERE INSTEAD OF USING THE LINK ──────────────
+    // A seat already holds the typed address and/or number and its person has
+    // never set a password. A code goes to the contacts that are BOTH typed here
+    // and on the invitation; once one is proved, /register asks whether to
+    // continue in that workspace or open an account of their own
+    // (./invite/verify and ./invite/complete). Only the code is written here,
+    // and neither the workspace nor the inviter is named yet.
+    const invite = await claimFromMatches(byEmail, byPhone);
+    if (invite.kind !== 'none') {
+      const refuse = () => NextResponse.json({
+        error: INVITE_UNAVAILABLE_MESSAGE,
+        fieldErrors: byEmail
+          ? { email: INVITE_UNAVAILABLE_MESSAGE }
+          : { phoneNumber: INVITE_UNAVAILABLE_MESSAGE },
+      }, { status: 409 });
+      if (invite.kind === 'blocked') return refuse();
+
+      const challenge = await issueOtpChallenge({
+        ...invite.anchor,
+        email: invite.matched.email ? invite.anchor.email : null,
+        phoneNumber: invite.matched.phone ? invite.anchor.phoneNumber : null,
+      }, { allChannels: true });
+
+      // No channel at all: a number-only invitation while WhatsApp is off.
+      if (!challenge.needsEmailCode && !challenge.needsPhoneCode) return refuse();
+
+      const arrived = [challenge.channels.email, challenge.channels.phone]
+        .some((outcome) => outcome === 'sent' || outcome === 'warm');
+      if (!arrived) {
+        return NextResponse.json({
+          error: 'We could not send your verification code. Please try again in a moment.',
+        }, { status: 503 });
+      }
+
+      // `success: false` on purpose: an older cached bundle then shows `error`
+      // instead of treating this as a finished sign-up.
+      return NextResponse.json({
+        success: false,
+        invitedSignup: true,
+        error: 'Please refresh this page to continue signing up.',
+        emailHint: challenge.emailHint,
+        phoneHint: challenge.phoneHint,
+        needsEmailCode: challenge.needsEmailCode,
+        needsPhoneCode: challenge.needsPhoneCode,
+      }, { status: 409 });
+    }
+
     // ── RECLAIM, OR REFUSE WITH SOMEWHERE TO GO ─────────────────────────────
     // `isReclaimablePending` (src/lib/pendingSignup.ts) states the rule; this
     // loop is only the part that has to go and count rows for it.
     const retiring: NonNullable<typeof byEmail>[] = [];
 
-    for (const row of unique) {
+    /**
+     * ── A MEMBER OPENING AN ACCOUNT OF THEIR OWN (0082) ─────────────────────
+     *
+     * The address AND the number both belong to ONE existing person, and that
+     * person holds only member seats (they were added to somebody's workspace).
+     * They are not "already registered" in the sense this route refuses — they
+     * have no account of their own — so the new tenant becomes a second seat on
+     * the SAME identity rather than a new person.
+     *
+     * Ownership is proved by their EXISTING password, before anything is
+     * created or sent. That is deliberate: a code sent from here to an address
+     * the caller merely typed would make /register a pump aimed at somebody
+     * else's phone, which is exactly what the pending-signup branch below
+     * refuses to be. The password typed on the form is therefore not a NEW
+     * password; the 0082 trigger forces the seat to carry the person's own.
+     *
+     * A wrong password falls through to the loop below and is refused with the
+     * same words as before, so nothing here confirms that the contacts matched.
+     */
+    let attachIdentityId: string | null = null;
+    if (byEmail && byPhone && byEmail.identityId && byEmail.identityId === byPhone.identityId) {
+      const seats = await db.query.users.findMany({
+        where: (users, { eq, and, isNull }) => and(
+          isNull(users.deletedAt),
+          eq(users.identityId, byEmail.identityId as string),
+        ),
+        columns: { id: true, role: true, activatedAt: true },
+      });
+      if (seats.length > 0 && seats.every((s) => s.role === 'STANDARD')
+        && seats.some((s) => s.activatedAt)
+        && await comparePassword(password, byEmail.passwordHash)) {
+        attachIdentityId = byEmail.identityId;
+      }
+    }
+
+    for (const row of attachIdentityId ? [] : unique) {
       // Everyone still live in that row's workspace, the row itself included.
       // A count of one is the proof that nothing was ever built behind it —
       // an account that never had a session cannot have added a member.
@@ -230,9 +315,38 @@ export async function POST(req: Request) {
       // would turn a refusal into a lookup of somebody else's details.
       const hitByEmail = row.id === byEmail?.id;
 
+      // ── A MEMBER SEAT IS AN ACCOUNT THAT ALREADY EXISTS ──────────────────
+      // Someone added to another workspace has a seat whatever its verification
+      // state, so this is "already registered" and never a verify flow. The
+      // pending branch below used to take them: it sent no code, showed the raw
+      // number, and the Resend that followed verified the SEAT and signed them
+      // into the workspace they were invited to — not into the account they
+      // asked for. Same words as a finished account, so nothing is disclosed
+      // about whose seat it is; the register page's existing hint tells a member
+      // where their own account is opened.
+      if (row.role === 'STANDARD') {
+        // Invited and never set up: there is no password to sign in with, so
+        // "sign in" would be a dead end. Reached only when the other contact
+        // typed here belongs to somebody else — otherwise it is a claim, above.
+        if (!row.activatedAt) {
+          const message = 'You were added to an account but have not set it up yet. Use “Set up my account” on the sign-in page first, then come back to open your own account.';
+          return NextResponse.json({
+            error: message,
+            fieldErrors: hitByEmail ? { email: message } : { phoneNumber: message },
+            requiresActivation: true,
+          }, { status: 409 });
+        }
+        const message = hitByEmail ? 'Email already registered' : DUPLICATE_PHONE_MESSAGE;
+        return NextResponse.json({
+          error: message,
+          fieldErrors: hitByEmail ? { email: message } : { phoneNumber: message },
+          accountExists: true,
+        }, { status: 400 });
+      }
+
       // A finished account. Same wording it has always answered with; the flag
       // is what lets the register page offer Sign in instead of a dead toast.
-      if (isFullyVerified(row)) {
+      if (isFullyVerified(row, { whatsappEnabled: await isWhatsAppEnabled() })) {
         const message = hitByEmail ? 'Email already registered' : DUPLICATE_PHONE_MESSAGE;
         return NextResponse.json({
           error: message,
@@ -253,8 +367,8 @@ export async function POST(req: Request) {
       // handset. /api/auth/resend-otp is the right door — it answers identically
       // for a real identifier and an unknown one, which is why it can afford to.
       const pendingMessage = hitByEmail
-        ? 'This email address already has a sign-up waiting to be verified. Enter the code we sent you, or sign in.'
-        : 'This mobile number already has a sign-up waiting to be verified. Enter the code we sent you, or sign in.';
+        ? 'This email address already has a sign-up waiting to be verified. Tap Resend on the next screen to get a code, or sign in.'
+        : 'This mobile number already has a sign-up waiting to be verified. Tap Resend on the next screen to get a code, or sign in.';
 
       return NextResponse.json({
         error: pendingMessage,
@@ -291,9 +405,10 @@ export async function POST(req: Request) {
      * expiry as "never expires". A null here would hand every new account an
      * unlimited free workspace — the exact opposite of what this change is for.
      *
-     * `trial_used_emails` is no longer read or written. The table stays: it
-     * holds the history of who took a trial while trials existed, and nothing
-     * else in the product consults it.
+     * `trialEligible` below lets the new account try one plan free for 7 days,
+     * from /billing and not from here: `trial_used_emails` is written when a
+     * trial STARTS (src/lib/account/startTrial.ts), so an abandoned sign-up
+     * does not spend anyone's trial.
      */
     const planValues: ReturnType<typeof newTenantPlanValues> = {
       ...newTenantPlanValues(null),
@@ -342,11 +457,16 @@ export async function POST(req: Request) {
       const [tenant] = await tx.insert(tenants).values({
         name: workspaceName,
         accountType,
+        // May start the 7-day free trial from /billing (src/lib/trial.ts).
+        trialEligible: true,
         ...planValues,
       }).returning();
 
       const [user] = await tx.insert(users).values({
         tenantId: tenant.id,
+        // Set for a member opening their own account: the seat then shares the
+        // person's identity (and, via the 0082 trigger, their credentials).
+        identityId: attachIdentityId ?? undefined,
         email: lowerEmail,
         passwordHash,
         name,
@@ -394,7 +514,9 @@ export async function POST(req: Request) {
         details: auditSentence('register', {
           kind: 'account',
           name: workspaceName,
-          note: 'its admin was created and is pending first-login verification',
+          note: attachIdentityId
+            ? 'opened by an existing user of another account; it signs in with their existing password'
+            : 'its admin was created and is pending first-login verification',
         }),
         req,
         entityType: 'tenants',
@@ -407,11 +529,25 @@ export async function POST(req: Request) {
       await recordSignupGrant(tx as any, {
         tenantId: tenant.id,
         amount: planValues.aiCreditsBalance,
+        businessAmount: planValues.aiCreditsBalanceBusiness,
         userId: user.id,
       });
 
       return { tenant, user };
     });
+
+    // An existing member whose proved contacts already cover everything an admin
+    // must verify has nothing left to prove: start the session here, exactly as
+    // sign-in would, and let the page carry on to choosing a plan.
+    if (attachIdentityId && isFullyVerified(result.user, { whatsappEnabled: await isWhatsAppEnabled() })) {
+      const response = NextResponse.json({
+        success: true,
+        requireVerification: false,
+        message: 'Your account is ready. Choose a plan to activate it.',
+      });
+      attachSessionCookie(response, req, signToken({ userId: result.user.id, role: result.user.role }));
+      return response;
+    }
 
     // ── ONE CODE, TWO CHANNELS, ONE PLACE THAT KNOWS HOW ────────────────────
     // This route used to mint, hash, store and send its own — the fourth copy

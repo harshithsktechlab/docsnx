@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { loadRefLookups, pointerValues } from '@/lib/records/fieldRefsServer';
 import { db, withTenant } from '@/lib/db';
 import { documents, documentCategories, users, companyAccess } from '@/db/schema';
 import { eq, and, desc, count, isNull, inArray, ilike, or } from 'drizzle-orm';
@@ -10,9 +11,12 @@ import { parseQueryParams, buildListQueryHelper } from '@/lib/api-pagination';
 import { splitFilterValues } from '@/lib/listFilters';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { driveReauthResponse, uploadTypeResponse, storageLimitResponse } from '@/lib/uploadErrors';
-import { requireDriveConnected } from '@/lib/vault/vaultMode';
+import { requireStorageConnected } from '@/lib/vault/vaultMode';
 import { resolveUtilityCompany } from '@/lib/records/companyScope';
-import { keysForWorkspace } from '@/lib/documentCategories';
+import { isClientModule, keysForWorkspace } from '@/lib/documentCategories';
+import { contextForClient } from '@/lib/clients/clientScope';
+import { resolveClientDocumentScope } from '@/lib/clients/clientDocumentScope';
+import { homeScopeForModule } from '@/lib/records/registry';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -28,12 +32,16 @@ import {
   loadRecords,
   permittedCategories,
   inCompany,
+  inClient,
+  recordContextFor,
   RecordConflictError,
   resolveDuplicateForWrite,
 } from '@/lib/records/handler';
 import { keepBothAllowed } from '@/lib/records/duplicateMatch';
 import type { DuplicateMatch } from '@/lib/records/duplicateMatch';
-import { holderFrom } from '@/lib/recordRequest';
+import { holderFrom, holderIdsFrom } from '@/lib/recordRequest';
+import { subCategoryTitle } from '@/lib/records/autoTitle';
+import { heldByAny, loadHolderSets } from '@/lib/records/documentHolders';
 import {
   documentDisplay, documentFieldList, readDocMetadata, withDocMetadata,
 } from '@/lib/records/docMetadata';
@@ -41,12 +49,14 @@ import { vaultErrorResponse } from '@/lib/vault/vaultErrors';
 import { findDeletedTwin, visibleDocument } from '@/lib/records/documentVisibility';
 import { invalidateAnalysisCache } from '@/lib/records/documentPurge';
 import {
-  isAcceptedUpload, isWithinUploadSize, uploadSizeError, uploadTypeError,
+  isAcceptedUpload, isMachineFileName, isWithinUploadSize, uploadSizeError, uploadTypeError,
 } from '@/lib/records/uploadTypes';
 import { refreshUploadLimit } from '@/lib/records/uploadLimitLoader';
 import { loadCategoryFieldSpec } from '@/lib/records/categorySpec';
 import { buildTaxonomyRecord } from '@/lib/records/categoryFormBody';
+import { customSubcategoryError, readCustomSubcategory } from '@/lib/records/customSubcategory';
 import { serverError } from '@/lib/routeError';
+import { linkAiUsage } from '@/lib/aiUsageLink';
 
 /**
  * The client-facing shape of a record `createRecord` just wrote.
@@ -93,7 +103,23 @@ export async function GET(req: Request) {
     // permitted set spans both halves of the account, and leaving `biz_*`
     // categories in it here would make the module filter offer companies'
     // modules on the household's page.
-    const viewable = keysForWorkspace(await permittedCategories(user, 'view'), companyId);
+    //
+    // ── A CLIENT'S DOCUMENTS ──────────────────────────────────────────────
+    // `?clientId=` asks for one client's list (the client page's table). It is the
+    // ONLY way to see a client document here: the company's own list, below, never
+    // contains one. The client is proven against the database and the categories
+    // are that client type's — see clientDocumentScope.ts. Without the parameter
+    // this is exactly the company's own list, as it always was.
+    const clientIdParam = new URL(req.url).searchParams.get('clientId');
+    let clientScope: Awaited<ReturnType<typeof resolveClientDocumentScope>> | null = null;
+    if (clientIdParam) {
+      clientScope = await resolveClientDocumentScope(user, companyId, clientIdParam, 'view');
+      if ('error' in clientScope) return clientScope.error;
+    }
+
+    const viewable = clientScope
+      ? clientScope.keys
+      : keysForWorkspace(await permittedCategories(user, 'view'), companyId);
     if (viewable.length === 0) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
@@ -115,6 +141,7 @@ export async function GET(req: Request) {
     const { limit, offset, orderBy, searchFilter } = buildListQueryHelper(documents, params, [
       documents.title,
       documents.fileName,
+      documents.customSubcategory,
     ]);
 
     // `pending` rows are uploads whose Drive write never finished — the row
@@ -133,7 +160,23 @@ export async function GET(req: Request) {
       inCompany(companyId),
       visibleDocument(),
       await categoryIdIn(viewable),
+      // One client's documents, never another's — `undefined` (no filter) for the
+      // company's own list.
+      ...(clientScope ? [inClient(clientScope.clientId)] : []),
     ];
+
+    // The client page's Sub-category button: the derived document keys wanted, e.g.
+    // `identity-pan_card,uncategorized`. Only meaningful for a client's list (the
+    // company's own list filters by category id), and each key is shape-checked —
+    // it is compared as text against `category_document_key`, never built into SQL.
+    if (clientScope) {
+      const documentKeys = splitFilterValues(params.filters.documentKeys)
+        .filter((k) => /^[a-z0-9_-]{1,60}$/.test(k))
+        .slice(0, 150);
+      if (documentKeys.length > 0) {
+        baseConditions.push(inArray(documents.categoryDocumentKey, documentKeys));
+      }
+    }
 
     if (categoryIds.length > 0) {
       // Reject early: an unparseable UUID would make Postgres throw (a 500).
@@ -188,7 +231,9 @@ export async function GET(req: Request) {
       // holderId simply matches zero rows.
       const holderConditions = [
         wantsUnassigned ? isNull(documents.holderId) : null,
-        memberIds.length > 0 ? inArray(documents.holderId, memberIds) : null,
+        // The primary holder OR any member the document is shared with, so a
+        // marriage certificate shows under each spouse (drizzle/0066).
+        memberIds.length > 0 ? heldByAny(user.tenantId, memberIds) : null,
       ].filter(Boolean);
       const holderFilter = or(...holderConditions);
       if (holderFilter) baseConditions.push(holderFilter);
@@ -285,6 +330,9 @@ export async function GET(req: Request) {
     // `documents.metadata` column instead and never opened Drive at all — the
     // last reader of a projection that no longer exists.
     const { records, unreadable } = await loadRecords(user, docs);
+    const holderSets = await withTenant(user.tenantId, (tx) =>
+      loadHolderSets(tx as any, user.tenantId,
+        docs.map((d: any) => ({ id: d.id, holderId: d.holderId, holderName: d.holder?.name }))));
 
     // ── What the Number and Holder columns show ───────────────────────────
     // This page lists every sub-category at once, so neither column can be one
@@ -306,15 +354,27 @@ export async function GET(req: Request) {
     // `identifierSpecs`, shared with /api/documents/<id>, so the field this
     // column reads and the field the edit modal seeds from are the same one.
     const identifiersFor = (d: any) => identifierSpecs(specFor(d));
+    // Names for the pointer fields (0069), resolved in one pass over the page.
+    const refs = await loadRefLookups(user.tenantId, docs.flatMap((d: any) => {
+      const meta = readDocMetadata(records.get(d.id));
+      return pointerValues({ ...(meta.open ?? {}), ...(meta.masked ?? {}) }, specFor(d));
+    }));
 
     return NextResponse.json({
       success: true,
       // A list read: open tier plus display masks, never a sealed value.
       documents: docs.map((d) => {
         const meta = readDocMetadata(records.get(d.id));
+        const holders = holderSets.get(d.id) ?? [];
         return {
           ...withDocMetadata(d, meta),
-          display: documentDisplay(d, meta, identifiersFor(d)),
+          holders,
+          display: {
+            ...documentDisplay({ ...d, holders }, meta, identifiersFor(d)),
+            // A client document belongs to its CLIENT, not to a member or to the
+            // company the Holder column would otherwise name.
+            ...(clientScope ? { holderName: clientScope.clientName } : {}),
+          },
           /**
            * The row's own fields, labelled — what Share, Print and the exported
            * PDF describe the document with.
@@ -328,7 +388,7 @@ export async function GET(req: Request) {
            *
            * A list read, so sealed values are masks. Sharing does not decrypt.
            */
-          fields: documentFieldList(meta, specFor(d)),
+          fields: documentFieldList(meta, specFor(d), refs),
         };
       }),
       filterOptions: { holders },
@@ -360,9 +420,6 @@ export async function POST(req: Request) {
     }
     const gate = requireActivePlan(user);
     if (gate) return gate;
-
-    const driveRequired = requireDriveConnected(user.tenant);
-    if (driveRequired) return driveRequired;
 
     const formData = await req.formData();
     const replaceId = formData.get('replaceId') as string | null;
@@ -430,19 +487,94 @@ export async function POST(req: Request) {
     // `createRecord` rather than filed somewhere the member cannot see it.
     const writeScope = await resolveUtilityCompany(req, user);
     if ('error' in writeScope) return writeScope.error;
-    const writeCtx = await documentManagerContext(user, requiredPermission, writeScope.companyId);
+
+    // Whether THIS workspace has a drive to store into — Personal, a company on
+    // "same as Personal", or a company with its own. Asked once the workspace is
+    // proven, because the answer is a property of the workspace.
+    const driveRequired = await requireStorageConnected(user.tenant, writeScope.companyId);
+    if (driveRequired) return driveRequired;
+
+    let writeCtx = await documentManagerContext(user, requiredPermission, writeScope.companyId);
     if (writeCtx.keys.length === 0) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
     const title = formData.get('title') as string;
     const categoryId = formData.get('categoryId') as string | null;
+
+    /**
+     * ── A CLIENT'S DOCUMENT ───────────────────────────────────────────────
+     * The form names a client when the document belongs to one of the company's
+     * clients (src/lib/clientCategories.ts). The Document Manager's own context
+     * deliberately excludes the client categories — it is the company's own
+     * documents — so a client document is written through the client scope
+     * instead: the client is proven to belong to this company, and the keys are
+     * narrowed to what the company has ticked (and refused outright while nothing
+     * is). Nothing else about the save changes.
+     *
+     * A client category with no client, or a client with a company category, is
+     * refused: `documents_client_ck` would reject the row anyway, and a 400 here
+     * says why.
+     */
+    const clientIdField = formData.get('clientId');
+    const wantsClient = typeof clientIdField === 'string' && clientIdField !== '';
+    if (wantsClient || categoryId) {
+      const chosen = categoryId && isUuid(categoryId)
+        ? await withTenant(user.tenantId, (tx) => resolveCategory(tx, categoryId, null))
+        : null;
+      const isClientCategory = Boolean(chosen && isClientModule(chosen.moduleKey));
+      if (wantsClient !== isClientCategory && (wantsClient || isClientCategory)) {
+        return NextResponse.json(
+          { error: wantsClient
+            ? 'A client can only own client documents — pick a client document type.'
+            : 'Choose which client this document belongs to.' },
+          { status: 400 },
+        );
+      }
+      if (wantsClient && chosen) {
+        if (!writeScope.companyId) {
+          return NextResponse.json({ error: 'Client documents belong to a company workspace.' }, { status: 400 });
+        }
+        const scope = homeScopeForModule(chosen.moduleKey);
+        if (!scope) return NextResponse.json({ error: 'Unknown document type' }, { status: 404 });
+        try {
+          const base = await recordContextFor(user, scope, requiredPermission, writeScope.companyId);
+          if (base.keys.length === 0) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+          writeCtx = await contextForClient(user, base, clientIdField);
+        } catch (error: any) {
+          // `contextForClient` speaks in words the user can act on (configure
+          // first; that client is not available) — not a server fault.
+          return NextResponse.json({ error: error?.message || 'Could not use that client.' }, { status: 409 });
+        }
+      }
+    }
+    // The member's label under Others (0068). Absent stays `undefined` so a
+    // replace that did not send it keeps the stored one; createRecord drops it
+    // for any category that is not a catch-all.
+    const customSubcategory = formData.has('customSubcategory')
+      ? readCustomSubcategory(formData.get('customSubcategory'))
+      : undefined;
+    const labelError = customSubcategoryError(customSubcategory);
+    if (labelError) {
+      return NextResponse.json(
+        { error: labelError, fieldErrors: { customSubcategory: labelError } },
+        { status: 400 },
+      );
+    }
     const targetUserId = (formData.get('userId') as string) || user.id;
     // `holderFrom`, not `formData.get(...) || null`: a field that was never
     // sent must stay `undefined` so `resolveHolder` can fall back to the
     // module default, and `|| null` collapsed that into an explicit
     // "All members". Every other module route reads the holder this way.
     const holderId = holderFrom(formData);
+    // Every member the document belongs to, when the picker allowed several
+    // (drizzle/0066). Wins over `holderId`; `[]` is "All members".
+    let holderIds: string[] | undefined;
+    try {
+      holderIds = holderIdsFrom(formData);
+    } catch {
+      return NextResponse.json({ error: 'Invalid holder ID' }, { status: 400 });
+    }
 
     // `documents` is the document manager, so this route takes N files. `file`
     // is the long-standing singular field the quick-add form posts; `files` is
@@ -522,14 +654,19 @@ export async function POST(req: Request) {
     // with a 400 the upload form already renders, so the check stays here too.
     // The sentinels mean "no particular member" and name no user to look up.
     let holderName: string | null = null;
-    if (holderId && holderId !== 'all' && holderId !== 'none') {
-      const holderUser = await db.query.users.findFirst({
-        where: (table, { eq, and }) => and(eq(table.id, holderId), eq(table.tenantId, user.tenantId))
+    const namedHolders = holderIds
+      ?? (holderId && holderId !== 'all' && holderId !== 'none' ? [holderId] : []);
+    if (namedHolders.length > 0) {
+      const holderUsers = await db.query.users.findMany({
+        where: (table, { and, eq, inArray }) => and(
+          inArray(table.id, namedHolders), eq(table.tenantId, user.tenantId)),
+        columns: { id: true, name: true },
       });
-      if (!holderUser) {
+      if (holderUsers.length !== namedHolders.length) {
         return NextResponse.json({ error: 'Invalid holder ID' }, { status: 400 });
       }
-      holderName = holderUser.name ?? null;
+      const byId = new Map(holderUsers.map((u) => [u.id, u.name ?? '']));
+      holderName = namedHolders.map((id) => byId.get(id)).filter(Boolean).join(', ') || null;
     }
 
     const metadataStr = (formData.get('metadata') as string) || '{}';
@@ -664,8 +801,14 @@ export async function POST(req: Request) {
 
     for (const file of sourceFiles) {
       // With several files the filename is the only thing distinguishing them,
-      // so it becomes the title; a single upload keeps what was typed.
-      const fileTitle = sourceFiles.length === 1 ? title : (title || file.name);
+      // so it becomes the title; a single upload keeps what was typed. Not a
+      // name the phone or an app made up (`WhatsApp Image …`): that names the
+      // document after its sub-category and holder instead, as a scan would.
+      const fileTitle = sourceFiles.length === 1 ? title : (title || (
+        isMachineFileName(file.name)
+          ? subCategoryTitle(resolvedCategory.documentName, namedHolders.length === 1 ? holderName : '') || file.name
+          : file.name
+      ));
 
       // An explicit choice — the page's own modal, or the answer to a previous
       // 409 from here — outranks anything found by looking.
@@ -712,6 +855,8 @@ export async function POST(req: Request) {
             title: fileTitle,
             categoryId: resolvedCategory.id,
             fileName: file.name,
+            // A client's document revives only that CLIENT's deleted copy.
+            clientId: writeCtx.clientId ?? null,
           }),
         );
         if (twin) {
@@ -771,6 +916,15 @@ export async function POST(req: Request) {
     // bug: it told `createRecord` to resolve any match it found on its own and
     // write straight onto it, which is how a duplicate identifier was applied
     // silently. Nothing in this route can now overwrite without having asked.
+    // Words the AI read off the document at autofill, for the keyword index.
+    // A scan reads ONE file, so it is only honoured for a one-file upload — in
+    // a batch there is no saying which file the words came from. Hashed by the
+    // vault and never stored.
+    const scanText = formData.get('searchText');
+    const contentText = plan.length === 1 && typeof scanText === 'string'
+      ? scanText.slice(0, 20_000)
+      : null;
+
     const created: any[] = [];
     for (const { file, fileTitle, targetId, revivedTitle, keepBoth } of plan) {
       let record: any;
@@ -779,14 +933,17 @@ export async function POST(req: Request) {
           writeCtx,
           {
             title: fileTitle,
+            customSubcategory,
             categoryId: resolvedCategory.id,
             ownerId: targetUserId,
             holderId,
+            holderIds,
             file,
             splitPages,
             replaceId: targetId,
             record: metadata,
             taxonomyFields,
+            contentText,
           },
           // `overwrite` stays off for every file: one already resolved above is
           // either new, or names its target through `replaceId`. `keepBoth` is
@@ -814,6 +971,11 @@ export async function POST(req: Request) {
         throw error;
       }
       created.push(record);
+      // The Documents Manager autofill read ONE file; its classify + field read
+      // belong to the record that file became. Never spread across a batch.
+      if (plan.length === 1) {
+        await linkAiUsage(user.tenantId, formData.get('aiUsageIds'), { documentId: record.id });
+      }
 
       const overwrote = targetId || record.replacedExisting;
       // Who the document is FILED UNDER: the holder when one was named, else
@@ -854,7 +1016,7 @@ export async function POST(req: Request) {
 
       // The plaintext body, not the stored projection — the sealed values the
       // profile updater extracts from are no longer in Postgres to read back.
-      await autoUpdateProfile(targetUserId, 'document', { ...record, metadata });
+      await autoUpdateProfile(targetUserId, 'document', { ...record, companyId: writeScope.companyId, metadata });
     }
 
     // ── Nothing written, and something to ask about → the plain refusal ─────

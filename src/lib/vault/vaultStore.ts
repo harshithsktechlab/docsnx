@@ -3,14 +3,16 @@ import type { CategoryKey } from '../documentCategories';
 import type { TenantDriveRow } from '../googleDrive';
 import { encryptField } from '../fieldCrypto';
 import { loadEncryptionPolicy, splitRecordFields } from './fieldSplitter';
-import { storeDocumentFile, trashDocumentFile } from './vaultFiles';
-import { type VaultCtx, upsertRecord } from './vaultRecords';
+import { openDocumentFile, storeDocumentFile, trashDocumentFile } from './vaultFiles';
+import { type VaultCtx, readRecord, upsertRecord } from './vaultRecords';
 import type { VaultModule } from './vaultNaming';
 import { toTaxonomyRecord, toTaxonomyRecordFromFields } from '../records/normalize';
 import { loadCategoryFieldSpec } from '../records/categorySpec';
 import { identifierFields } from '../documentCategoryFields';
 import { vaultFilePath } from '../records/fileUrl';
 import { scopeForCategory } from '../records/registry';
+import { hashSearchTokens, textTokens } from '../search/tokens';
+import { hashSearchTiers } from '../search/tiers';
 
 /**
  * The one place any record becomes vault content.
@@ -121,6 +123,17 @@ export interface StoreRecordInVaultInput {
   mustSeal?: readonly string[];
   /** Replace flow — overwrite this Drive file rather than creating another. */
   existingFileId?: string | null;
+  /**
+   * The document's own words, for keyword search: the text read off the file
+   * and the keywords the AI pulled from it.
+   *
+   * Never stored. It is tokenised and HASHED into `contentTokens` here (see
+   * src/lib/search/tokens.ts) and the plaintext is dropped with this call.
+   * Omitted on an edit that brings no new file, which keeps the record's
+   * previous content tokens; a new file without it clears them, since they
+   * described the old one.
+   */
+  contentText?: string | null;
 }
 
 /**
@@ -269,6 +282,16 @@ export async function storeRecordInVault(
     } | null;
   } = { value: null };
 
+  // Keyword index, hashed and grouped by kind of field (name, location,
+  // pincode, ...) so search can rank where a word was found. Built from
+  // `metadata` BEFORE the split, so sealed fields (an address, a name on the
+  // document) are searchable by whole word without their plaintext being kept
+  // anywhere.
+  const searchTiers = hashSearchTiers(name, metadata ?? {});
+  const newContentTokens = input.contentText
+    ? hashSearchTokens(textTokens(input.contentText))
+    : null;
+
   // 4. Merge into the category's store.
   const ctx: VaultCtx = { tenant, tenantId, companyId, userId: actorUserId };
   const now = new Date().toISOString();
@@ -315,6 +338,12 @@ export async function storeRecordInVault(
       pages: keep ? keep.pages : storedPages,
       pageCount: keep ? keep.pages.length : storedPages.length,
       searchHashes: input.searchHashes ?? {},
+      searchTiers,
+      // The flat list this replaces. `...prev` would carry the old one forward
+      // next to the new tiers, doubling the index.
+      searchTokens: undefined,
+      contentTokens: newContentTokens
+        ?? (pageInputs.length === 0 && Array.isArray(prev.contentTokens) ? prev.contentTokens : []),
       masked: input.masked ?? {},
       reminders: input.reminders ?? [],
       driveFileId: keep ? keep.driveFileId : stored.driveFileId,
@@ -510,4 +539,103 @@ export async function discardVaultFile(
   } catch (error) {
     console.error(`[vault] could not discard orphaned Drive file ${driveFileId}:`, error);
   }
+}
+
+/**
+ * Rewrite the BYTES of every page a record already owns, in place.
+ *
+ * Used to make a viewer rotation permanent. Unlike a replace-upload this keeps
+ * every Drive object id, page number and per-page `fileId` (the AAD the page is
+ * sealed against), so `filePath`, the `?page=N` links and the page count are all
+ * untouched — only the ciphertext, the hashes and the sizes change.
+ *
+ * ── ALL-OR-NOTHING WHERE IT CAN BE ─────────────────────────────────────────
+ * Phase one opens and transforms EVERY page in memory; `transform` throwing
+ * (an unsupported type, a corrupt file) aborts before a single Drive write.
+ * Phase two overwrites the pages one at a time (Drive rate-limits; see
+ * `storeRecordInVault`). A Drive failure part-way leaves the earlier pages
+ * already rewritten — each is a valid file on its own — and the JSON store
+ * unchanged, so the caller must tell the member to reload rather than retry
+ * blindly.
+ *
+ * Returns the new totals for the Postgres row, or null when the record has no
+ * stored pages.
+ */
+export async function rewriteVaultPages(input: {
+  tenant: TenantDriveRow & { id: string };
+  tenantId: string;
+  actorUserId: string;
+  /** The record's OWN company (null = personal): bound into every page's AAD. */
+  companyId: string | null;
+  ownerId: string;
+  recordId: string;
+  categoryKey: CategoryKey;
+  transform: (bytes: Buffer, page: { page: number; mimeType: string }) => Promise<Buffer>;
+}): Promise<{ fileSize: number; contentHash: string; encryptedSize: number; driveFileId: string } | null> {
+  const { tenant, tenantId, companyId, categoryKey, recordId } = input;
+  const ctx: VaultCtx = { tenant, tenantId, companyId, userId: input.actorUserId };
+  const vaultModule = categoryKey.moduleKey as VaultModule;
+
+  const stored = await readRecord<any>(ctx, vaultModule, categoryKey, recordId);
+  const pages: any[] = Array.isArray(stored?.pages) ? stored.pages : [];
+  if (pages.length === 0) return null;
+
+  // Phase one — read and transform everything before writing anything.
+  const next: Array<{ page: any; bytes: Buffer }> = [];
+  for (const page of pages) {
+    const bytes = await openDocumentFile({
+      tenant,
+      documentId: recordId,
+      companyId,
+      categoryKey,
+      driveFileId: page.driveFileId,
+      fileId: page.fileId ?? null,
+    });
+    next.push({
+      page,
+      bytes: await input.transform(bytes, { page: page.page, mimeType: page.mimeType ?? stored?.mimeType ?? '' }),
+    });
+  }
+
+  // Phase two — overwrite in place, sequentially.
+  const written = new Map<number, { driveFileId: string; contentHash: string; size: number }>();
+  let encryptedSize = 0;
+  for (const { page, bytes } of next) {
+    const out = await storeDocumentFile({
+      companyId,
+      tenant,
+      documentId: recordId,
+      ownerId: input.ownerId,
+      categoryKey,
+      bytes,
+      fileId: page.fileId,
+      existingFileId: page.driveFileId,
+    });
+    encryptedSize += out.encryptedSize;
+    written.set(page.page, { driveFileId: out.driveFileId, contentHash: out.contentHash, size: bytes.length });
+  }
+
+  const fileSize = [...written.values()].reduce((sum, w) => sum + w.size, 0);
+  let primaryHash = '';
+  let primaryDriveId = '';
+  await upsertRecord<any>(ctx, vaultModule, categoryKey, recordId, (previous) => {
+    const prev = previous ?? {};
+    const updated = (Array.isArray(prev.pages) ? prev.pages : []).map((pg: any) => {
+      const w = written.get(pg.page);
+      return w ? { ...pg, driveFileId: w.driveFileId, contentHash: w.contentHash, size: w.size } : pg;
+    });
+    primaryHash = updated[0]?.contentHash ?? '';
+    primaryDriveId = updated[0]?.driveFileId ?? '';
+    return {
+      ...prev,
+      pages: updated,
+      fileSize,
+      driveFileId: primaryDriveId,
+      contentHash: primaryHash,
+      updatedAt: new Date().toISOString(),
+      updatedBy: input.actorUserId,
+    };
+  });
+
+  return { fileSize, contentHash: primaryHash, encryptedSize, driveFileId: primaryDriveId };
 }

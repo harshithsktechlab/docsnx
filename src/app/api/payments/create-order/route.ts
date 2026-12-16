@@ -5,7 +5,6 @@ import { getUserFromRequest } from '@/lib/auth';
 import { createOrder, getPublicKeyId } from '@/lib/razorpay';
 import { eq } from 'drizzle-orm';
 import { loadRedeemableDiscount, computeAmountSaved } from '@/lib/discountPricing';
-import { generateAndUploadInvoice } from '@/lib/invoiceGenerator';
 import { applyPlanToTenant, adjustTenantCredits } from '@/lib/planProvisioning';
 import { ACTIONS, auditSentence } from '@/lib/audit';
 import { CREDIT_REASONS } from '@/lib/creditLedger';
@@ -77,7 +76,6 @@ export async function POST(req: Request) {
     let finalPrice = 0;
     let itemName = '';
     let plan = null;
-    let planPrice = 0;
     let fetchedAddons = [];
 
     /**
@@ -109,7 +107,6 @@ export async function POST(req: Request) {
       plan = priced.primary.plan;
       planId = plan.id;
       planBillingCycle = priced.primary.billingCycle;
-      planPrice = priced.primary.price;
     }
 
     // Calculate Addons Cost
@@ -137,6 +134,18 @@ export async function POST(req: Request) {
             { error: `Choose between 1 and ${MAX_ADDON_QUANTITY} of ${addon.name}.` },
             { status: 400 },
           );
+        }
+
+        // Migration GB is consumed, so a monthly or yearly price would sell it
+        // for a rent; and a missing one-time price must not fall through to ₹0.
+        if (addon.migrationGb > 0) {
+          const oneTime = currency === 'USD' ? addon.priceOneTimeUsd : addon.priceOneTime;
+          if (item.duration !== 'ONE_TIME' || oneTime === null || oneTime === undefined) {
+            return NextResponse.json(
+              { error: `${addon.name} is sold as a one-time purchase only.` },
+              { status: 400 },
+            );
+          }
         }
 
         let addonPrice = Number(currency === 'USD' ? (addon.priceUsd || 0) : addon.price);
@@ -192,8 +201,7 @@ export async function POST(req: Request) {
 
       const priced = computeAmountSaved(discount, {
         subtotal: finalPrice,
-        planId,
-        planPrice: plan ? planPrice : 0,
+        plans: cart.map(line => ({ planId: line.planId, price: line.amount ?? 0 })),
         addons: fetchedAddons.map(a => ({ id: a.id, price: a.purchasedPrice })),
       });
 
@@ -212,6 +220,18 @@ export async function POST(req: Request) {
       const orderIdPrefix = isManualPayment ? 'manual' : 'trial';
       const pId = `${orderIdPrefix}_${Date.now()}`;
 
+      /**
+       * How this order was settled — never Razorpay on this path, which is why
+       * the column's 'RAZORPAY' default was wrong for every row it wrote:
+       *   MANUAL — a super admin checking out on a tenant's behalf;
+       *   COUPON — a discount code took the total to ₹0;
+       *   FREE   — the cart was ₹0 before any discount.
+       * RAZORPAY is written only by the paid branch below.
+       */
+      const paymentMethod = isManualPayment
+        ? 'MANUAL'
+        : appliedDiscountId && amountSaved > 0 ? 'COUPON' : 'FREE';
+
       // 1. Insert payment record first
       const paymentRet = await db.insert(payments).values({
         tenantId,
@@ -227,6 +247,7 @@ export async function POST(req: Request) {
         amount: String(finalPrice),
         currency: currency === 'USD' ? 'USD' : 'INR',
         status: 'captured',
+        paymentMethod,
         initiatedBy: user.role,
       }).returning({ id: payments.id });
 
@@ -328,12 +349,7 @@ export async function POST(req: Request) {
         }
       }
 
-      // 3. Generate Invoice
-      const invoiceUrl = await generateAndUploadInvoice(paymentId);
-      if (invoiceUrl) {
-        await db.update(payments).set({ invoiceUrl }).where(eq(payments.id, paymentId));
-      }
-
+      // Invoices are built on demand by /api/payments/[id]/invoice; nothing is stored.
       return NextResponse.json({ success: true, bypassPayment: true });
     }
 
@@ -368,6 +384,9 @@ export async function POST(req: Request) {
       amount: String(finalPrice),
       currency: currency === 'USD' ? 'USD' : 'INR',
       status: 'created',
+      // Explicit rather than the column default: this is the one branch where
+      // Razorpay really takes the money.
+      paymentMethod: 'RAZORPAY',
       initiatedBy: user.role,
     });
 

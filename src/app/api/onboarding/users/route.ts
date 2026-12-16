@@ -5,8 +5,7 @@ import { users, profiles, permissions, companies, companyAccess } from '@/db/sch
 import { hashPassword } from '@/lib/auth';
 import { getUserFromRequest } from '@/lib/auth';
 import { validateUserContacts } from '@/lib/userContactValidation';
-import { toDialString } from '@/lib/phone';
-import { getWhatsAppConfig } from '@/lib/whatsapp';
+import { toDialString, isBlankPhone } from '@/lib/phone';
 import {
   isDuplicatePhone, DUPLICATE_PHONE_MESSAGE,
   isDuplicateEmail, DUPLICATE_EMAIL_MESSAGE,
@@ -16,6 +15,12 @@ import { defaultPermissionsFor } from '@/lib/moduleRegistry';
 import { memberQuota } from '@/lib/billingAxis';
 import { seatPredicate, activeAddonSeats } from '@/lib/account/seatCounts';
 import { serverError } from '@/lib/routeError';
+import crypto from 'crypto';
+import { isWhatsAppEnabled } from '@/lib/whatsapp';
+import { canReceiveInvite, grantsAccess, sendMemberInvite } from '@/lib/memberInvite';
+import { labelForSeat } from '@/lib/account/seatWorkspaceLabel';
+import { decideAttach, reportAttachedInvite } from '@/lib/account/attachDecision';
+import { requireTrialNotEnded } from '@/lib/planGate';
 
 /**
  * Adds a member from the onboarding wizard.
@@ -52,6 +57,9 @@ export async function POST(req: Request) {
     if (!adminUser || adminUser.role !== 'TENANT_ADMIN') {
       return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 });
     }
+    // An ended free trial leaves billing only.
+    const trialGate = requireTrialNotEnded(adminUser);
+    if (trialGate) return trialGate;
 
     const {
       name, email, password, phoneNumber,
@@ -67,8 +75,9 @@ export async function POST(req: Request) {
       permissions: reqPermissions,
     } = await req.json();
 
-    if (!name || !password) {
-      return NextResponse.json({ success: false, error: 'Name and password are required' }, { status: 400 });
+    // The password is optional since 0071: a member is invited and sets their own.
+    if (!name) {
+      return NextResponse.json({ success: false, error: 'Name is required' }, { status: 400 });
     }
 
     // Mobile mandatory, email optional — the wizard creates STANDARD members
@@ -79,21 +88,32 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: false, error: errorMsg }, { status: 400 });
     }
 
-    // Same preflight as POST /api/users: WhatsApp is a member's only
-    // verification channel, so creating one the gateway cannot reach produces an
-    // account nobody can ever sign into.
-    const gateway = await getWhatsAppConfig();
-    if (!gateway) {
-      return NextResponse.json({
-        success: false,
-        error: 'WhatsApp gateway is not connected, and a new member is verified by a WhatsApp code. Connect it under Admin → WhatsApp, then add the member.',
-      }, { status: 503 });
-    }
+    // No delivery preflight: like POST /api/users, the member is created with
+    // sign-in OFF and nothing is sent until the admin gives them access.
 
     const cleanEmail = String(email || '').trim().toLowerCase() || null;
 
+    /**
+     * ── SOMEONE WHO ALREADY HAS AN ACCOUNT (0082) ───────────────────────────
+     *
+     * The number or address may belong to a person with an account of their own
+     * — typically the people a new workspace owner works with, who are often
+     * already on the platform. This route used to refuse them ("already
+     * registered"); now they are given a PENDING seat here, exactly as
+     * POST /api/users does, and accept it from their own sign-in. The decision
+     * is shared (src/lib/account/attachDecision.ts) so the two paths cannot
+     * drift apart again.
+     */
+    const typedDial = toDialString(phoneNumber);
+    const decision = await decideAttach({ email: cleanEmail, phoneDial: typedDial }, adminUser.tenantId);
+    if (decision.kind === 'refuse') {
+      return NextResponse.json({ success: false, error: decision.error }, { status: 400 });
+    }
+    const attachTo = decision.kind === 'attach' ? { id: decision.identityId } : null;
+
     // Only when one was given — a member legitimately may have no address.
-    if (cleanEmail) {
+    // An existing person is matched above; this is for a genuinely new member.
+    if (cleanEmail && !attachTo) {
       const existingUser = await db.query.users.findFirst({
         where: (users, { eq, and, isNull }) => and(isNull(users.deletedAt), eq(users.email, cleanEmail)),
       });
@@ -158,7 +178,7 @@ export async function POST(req: Request) {
     if (accountScope === 'business' && grantCompanies.length === 0) {
       return NextResponse.json({
         success: false,
-        error: 'Choose which company this member works on. Add the company first if it does not exist yet.',
+        error: 'Choose which company this user works on. Add the company first if it does not exist yet.',
       }, { status: 400 });
     }
 
@@ -212,8 +232,8 @@ export async function POST(req: Request) {
           return NextResponse.json({
             success: false,
             error: totalAllowed === 0
-              ? 'Your plan does not include a business account. Upgrade to add employees.'
-              : `${company.name} is full. Your plan allows ${totalAllowed} member(s) per company. `
+              ? 'Your plan does not include a business account. Upgrade to add users.'
+              : `${company.name} is full. Your plan allows ${totalAllowed} user(s) per company. `
                 + 'Upgrade or buy an add-on to add more.',
           }, { status: 403 });
         }
@@ -221,31 +241,67 @@ export async function POST(req: Request) {
     } else if (await seatsIn(null) >= totalAllowed) {
       return NextResponse.json({
         success: false,
-        error: `Member limit reached. Your plan allows ${totalAllowed} member(s). `
+        error: `User limit reached. Your plan allows ${totalAllowed} user(s). `
           + 'Please purchase an add-on to add more.',
       }, { status: 403 });
     }
 
-    const passwordHash = await hashPassword(password);
+    const permissionDefaults = defaultPermissionsFor(accountScope);
+    const permissionOverrides = new Map(
+      (Array.isArray(reqPermissions) ? reqPermissions : [])
+        .filter((p: any) => p && typeof p.module === 'string')
+        .map((p: any) => [p.module, p]),
+    );
+    const finalPermissions = permissionDefaults.map((d) => {
+      const o = permissionOverrides.get(d.module);
+      return o
+        ? { module: d.module, documentKey: null, canView: !!o.canView, canAdd: !!o.canAdd, canEdit: !!o.canEdit, canDelete: !!o.canDelete, canShare: !!o.canShare }
+        : d;
+    });
+
+    // Sign-in follows access (0071) — the same rule as POST /api/users.
+    const reachable = canReceiveInvite(
+      { email: cleanEmail, phoneNumber: isBlankPhone(phoneNumber) ? null : phoneNumber },
+      await isWhatsAppEnabled(),
+    );
+    const wantsAccess = grantsAccess(finalPermissions);
+    // An attached seat never waits on the admin's sign-in switch: it is gated by
+    // `membership_status = 'pending'` until the person accepts.
+    const signInOn = !!attachTo || (wantsAccess && reachable);
+
+    // No password from the admin: an unusable one until the member sets theirs.
+    const passwordHash = await hashPassword(password || crypto.randomBytes(32).toString('hex'));
 
     // Create User, Profile, and AuditLog inside a transaction
-    await db.transaction(async (tx) => {
+    const created = await db.transaction(async (tx) => {
       const [user] = await tx.insert(users).values({
         tenantId: adminUser.tenantId,
+        // For an attached seat the 0082 trigger overwrites email, mobile and
+        // password with the person's own, whatever is written here.
+        identityId: attachTo?.id,
+        membershipStatus: attachTo ? 'pending' : 'active',
         email: cleanEmail,
         passwordHash,
         name,
-        phoneNumber,
+        // Optional for a member; an untouched PhoneInput ('+91') is stored as NULL.
+        phoneNumber: isBlankPhone(phoneNumber) ? null : phoneNumber,
         // In the same statement as phoneNumber, always — see src/db/schema.ts.
         // This is the column sign-in matches on, and its absence is why members
         // added through this wizard could not log in at all.
-        phoneDial: toDialString(phoneNumber),
+        phoneDial: typedDial,
         role: 'STANDARD',
         // Which half of the account they belong to. Written here rather than
         // left to the column default, which is what filed every wizard-created
         // business member under a household they had no permissions for.
         accountScope,
-        requiresPasswordChange: true, // Force password change on first login
+        // Force password change on first login — but never on a person who
+        // already has their own sign-in: the flag is shared across their seats.
+        requiresPasswordChange: !attachTo,
+        // On when they were given access and an invite can reach them; see
+        // POST /api/users for the rule.
+        signInDisabledAt: signInOn ? null : new Date(),
+        // An attached seat is activated when the person ACCEPTS it, not here.
+        activatedAt: !attachTo && password ? new Date() : null,
       }).returning();
 
       // Create default empty profile
@@ -274,18 +330,6 @@ export async function POST(req: Request) {
       // row, whatever the client sent) and means a client payload can only
       // override a module this scope already grants by default, never name
       // one of its own.
-      const permissionDefaults = defaultPermissionsFor(accountScope);
-      const permissionOverrides = new Map(
-        (Array.isArray(reqPermissions) ? reqPermissions : [])
-          .filter((p: any) => p && typeof p.module === 'string')
-          .map((p: any) => [p.module, p]),
-      );
-      const finalPermissions = permissionDefaults.map((d) => {
-        const o = permissionOverrides.get(d.module);
-        return o
-          ? { module: d.module, documentKey: null, canView: !!o.canView, canAdd: !!o.canAdd, canEdit: !!o.canEdit, canDelete: !!o.canDelete, canShare: !!o.canShare }
-          : d;
-      });
       await tx.insert(permissions).values(
         finalPermissions.map((p) => ({ ...p, userId: user.id })),
       );
@@ -308,27 +352,57 @@ export async function POST(req: Request) {
       await writeAudit({
         tenantId: adminUser.tenantId,
         userId: adminUser.id,
-        action: ACTIONS.user.onboarding_create,
+        action: attachTo ? ACTIONS.auth.membership_invited : ACTIONS.user.onboarding_create,
         // The number is the member's identity now, so it is what the note
         // names — the address may be null. WHERE they were filed is named too:
         // `account_scope` cannot be edited afterwards, so the log is the only
         // record of a choice that has to be undone by deleting the member.
-        details: auditSentence('onboarding_create', {
-          kind: 'member',
+        // For an existing person the note names the invitation instead, and no
+        // number: what the person holds is not the admin's to read back.
+        details: auditSentence(attachTo ? 'membership_invited' : 'onboarding_create', {
+          kind: 'user',
           name: user.name,
-          note: [
-            'during onboarding',
-            grantCompanies.length ? `onto ${grantCompanies.map((c) => c.name).join(', ')}` : 'onto the household',
-            user.phoneNumber ? `on ${user.phoneNumber}` : null,
-          ].filter(Boolean).join(', '),
+          note: attachTo
+            ? [
+              'during onboarding; they accept when they sign in',
+              grantCompanies.length ? `onto ${grantCompanies.map((c) => c.name).join(', ')}` : 'onto the personal account',
+            ].join(', ')
+            : [
+              'during onboarding',
+              grantCompanies.length ? `onto ${grantCompanies.map((c) => c.name).join(', ')}` : 'onto the personal account',
+              user.phoneNumber ? `on ${user.phoneNumber}` : null,
+            ].filter(Boolean).join(', '),
         }),
         req,
         entityType: 'users',
         entityId: user?.id,
       }, tx);
+      return user;
     });
 
-    return NextResponse.json({ success: true });
+    // An existing person is invited under the SAME condition as a new member
+    // (access granted, and the typed contacts reachable). If they were always
+    // notified, `invite` in the reply would tell the admin the number is
+    // already registered. The pending seat waits for them either way.
+    const notify = attachTo ? wantsAccess && reachable : signInOn && !password;
+    const invite = notify
+      ? await sendMemberInvite({
+        tenantId: adminUser.tenantId,
+        actor: adminUser,
+        // `created` is the row AS INSERTED, so for an attached seat these are
+        // the person's own contacts — the invitation goes where they live.
+        member: { id: created.id, name: created.name, email: created.email, phoneNumber: created.phoneNumber },
+        req,
+        kind: attachTo ? 'accept' : 'activate',
+        workspaceName: await labelForSeat(tenant, created),
+      })
+      : null;
+
+    const reportedInvite = attachTo && invite
+      ? reportAttachedInvite(invite, { phoneDial: typedDial, email: cleanEmail })
+      : invite;
+
+    return NextResponse.json({ success: true, invite: reportedInvite, inviteBlocked: !reachable });
 
   } catch (error: any) {
     // Both are plausible things to hit by hand — one handset shared by two
@@ -340,6 +414,6 @@ export async function POST(req: Request) {
     if (isDuplicateEmail(error)) {
       return NextResponse.json({ success: false, error: DUPLICATE_EMAIL_MESSAGE }, { status: 400 });
     }
-    return serverError(error, 'adding this member');
+    return serverError(error, 'adding this user');
   }
 }

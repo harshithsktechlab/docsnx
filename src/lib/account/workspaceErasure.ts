@@ -59,10 +59,14 @@
  * `tenant_encryption_keys` — the tenant keeps existing, and so does the other
  * half of its data, which is sealed under that key.
  */
+import { releaseCompanyMailboxes } from '@/lib/emailSync/shares';
 import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { db, withTenant } from '@/lib/db';
 import {
   aiAnalysisCache,
+  clients,
+  clientSubcategorySettings,
+  clientTypeSettings,
   companies,
   companyAccess,
   deletedAccounts,
@@ -83,9 +87,13 @@ import {
   deleteDriveFile,
   escapeDriveQueryValue,
   getTenantDriveClient,
+  findFolderPath,
+  findVaultRoot,
 } from '@/lib/googleDrive';
 import { FOLDER_BUSINESS, FOLDER_PERSONAL } from '@/lib/vault/vaultNaming';
+import { purgeExtraDrives } from '@/lib/storageDrives/erasure';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
+import { isUnpaidTrial } from '@/lib/trial';
 
 /** The tenant columns an erasure needs. Never assembled from a request body. */
 export interface ErasableWorkspaceTenant {
@@ -93,6 +101,8 @@ export interface ErasableWorkspaceTenant {
   name: string;
   googleDriveTokens: unknown;
   googleDriveFolderId?: string | null;
+  trialStartedAt?: Date | null;
+  trialConvertedAt?: Date | null;
 }
 
 /** The acting admin. Always from the session — see AGENTS.md §6. */
@@ -122,9 +132,10 @@ function emptyOutcome(): WorkspaceErasureOutcome {
  * `documents` is not special-cased despite holding every record module: the
  * module lives in `category_module_key`, not in a table of its own.
  *
- * Order matters only in that nothing here references anything else here — no FK
- * points at `documents` — so this is really an "any order" list written down in
- * one place so an eighth table cannot be added to the schema and forgotten here.
+ * Order matters in ONE place: `documents.client_id` is ON DELETE RESTRICT onto
+ * `clients`, so `clients` must come after `documents`. Everything else is an
+ * "any order" list written down in one place so another table cannot be added
+ * to the schema and forgotten here.
  */
 export const WORKSPACE_TABLES = [
   { name: 'documents', table: documents, column: documents.companyId, tenant: documents.tenantId },
@@ -164,73 +175,37 @@ export const WORKSPACE_TABLES = [
     column: notifications.companyId,
     tenant: notifications.tenantId,
   },
+  /**
+   * The business's CLIENTS and the subcategories it ticked for them
+   * (src/lib/clientCategories.ts). AFTER `documents`, which holds an
+   * ON DELETE RESTRICT `client_id` onto `clients`: the company's own documents
+   * and its clients' go in the same pass, and the clients only once nothing
+   * points at them. The settings cascade from `companies` anyway, but they are
+   * tenant data keyed by company and are listed so the erasure counts them.
+   */
+  {
+    name: 'client_subcategory_settings',
+    table: clientSubcategorySettings,
+    column: clientSubcategorySettings.companyId,
+    tenant: clientSubcategorySettings.tenantId,
+  },
+  {
+    name: 'client_type_settings',
+    table: clientTypeSettings,
+    column: clientTypeSettings.companyId,
+    tenant: clientTypeSettings.tenantId,
+  },
+  {
+    name: 'clients',
+    table: clients,
+    column: clients.companyId,
+    tenant: clients.tenantId,
+  },
 ] as const;
 
 /* ══════════════════════════════════════════════════════════════════════════
    DRIVE
    ══════════════════════════════════════════════════════════════════════════ */
-
-/**
- * Walks a folder path WITHOUT creating anything, returning null if any segment
- * is missing.
- *
- * `ensureFolderPath` is the usual way to resolve one of these and is exactly
- * wrong here, for the same reason `accountErasure.ts` refuses `ensureDriveFolder`:
- * its last resort is `files.create`, so during an erasure it would create a fresh
- * empty folder in the Drive of someone who just asked us to delete one — and then
- * delete that, reporting success while the real subtree stayed put.
- */
-async function findFolderPath(
-  drive: any,
-  rootId: string,
-  segments: readonly string[],
-): Promise<string | null> {
-  let parentId = rootId;
-  for (const segment of segments) {
-    try {
-      const { data } = await drive.files.list({
-        q: `mimeType='${FOLDER_MIME_TYPE}' and name='${escapeDriveQueryValue(segment)}' `
-          + `and '${parentId}' in parents and trashed=false`,
-        fields: 'files(id)',
-        spaces: 'drive',
-        pageSize: 1,
-      });
-      const found = data?.files?.[0]?.id;
-      if (!found) return null;
-      parentId = found;
-    } catch {
-      return null;
-    }
-  }
-  return parentId;
-}
-
-/** The tenant's /DocsNX_Data folder, found not created. Mirrors accountErasure. */
-async function findVaultRoot(
-  drive: any,
-  cachedFolderId: string | null | undefined,
-): Promise<string | null> {
-  if (cachedFolderId) {
-    try {
-      const { data } = await drive.files.get({ fileId: cachedFolderId, fields: 'id, trashed' });
-      if (data?.id) return data.id;
-    } catch {
-      // Gone, trashed for good, or a dead grant — fall through to the search.
-    }
-  }
-  try {
-    const { data } = await drive.files.list({
-      q: `mimeType='${FOLDER_MIME_TYPE}' and name='${escapeDriveQueryValue(DRIVE_FOLDER_NAME)}' `
-        + 'and trashed=false',
-      fields: 'files(id)',
-      spaces: 'drive',
-      pageSize: 1,
-    });
-    return data?.files?.[0]?.id ?? null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Permanently deletes ONE workspace's subtree from the tenant's Drive.
@@ -251,6 +226,13 @@ export async function purgeWorkspaceDrive(
 ): Promise<{ folderDeleted: boolean; failures: string[] }> {
   const result = { folderDeleted: false, failures: [] as string[] };
   const label = companyId ? `company ${companyId}` : 'the personal workspace';
+
+  // Drives held in storage_connections (OneDrive, a company's own drive). The
+  // workspace's files may be on any of them, so this runs whatever the Google
+  // grant below does.
+  const extra = await purgeExtraDrives(tenant.id, { companyId });
+  result.folderDeleted = extra.folderDeleted;
+  result.failures.push(...extra.failures);
 
   try {
     const client = getTenantDriveClient(tenant.id, tenant.googleDriveTokens);
@@ -401,7 +383,14 @@ async function removeMembers(
 async function loadTenant(tenantId: string): Promise<ErasableWorkspaceTenant | null> {
   const row = await db.query.tenants.findFirst({
     where: eq(tenants.id, tenantId),
-    columns: { id: true, name: true, googleDriveTokens: true, googleDriveFolderId: true },
+    columns: {
+      id: true,
+      name: true,
+      googleDriveTokens: true,
+      googleDriveFolderId: true,
+      trialStartedAt: true,
+      trialConvertedAt: true,
+    },
   });
   return row ?? null;
 }
@@ -444,7 +433,7 @@ export async function erasePersonalWorkspace(
     details: auditSentence('erase_personal', {
       kind: 'account',
       name: 'Personal',
-      note: 'every household record, and every member added to the personal account',
+      note: 'every personal record, and every user added to the personal account',
     }),
     req,
     entityType: 'tenants',
@@ -495,6 +484,9 @@ export async function erasePersonalWorkspace(
       accountType: 'business',
       subscriptionPlanId: null,
       subscriptionExpiry: null,
+      // On an unpaid trial the cleared half must stay closed: a null expiry
+      // reads as lifetime, which would hand it out free (see src/lib/trial.ts).
+      ...(isUnpaidTrial(tenant) ? { subscriptionExpiry: new Date() } : {}),
       extraMembers: 0,
       updatedAt: new Date(),
     })
@@ -607,6 +599,8 @@ export async function eraseCompanyWorkspace(
   outcome.rows = await eraseWorkspaceRows(tenantId, companyId);
 
   // ── 5. The company itself, and its cascades ──────────────────────────────
+  // Mailboxes first: their company_id is SET NULL, which would mean Personal.
+  await releaseCompanyMailboxes(tenantId, companyId);
   await withTenant(tenantId, (tx) => tx
     .delete(companies)
     .where(and(eq(companies.id, companyId), eq(companies.tenantId, tenantId))));
@@ -682,11 +676,15 @@ export async function eraseBusinessWorkspace(
     }
   }
 
+  const trialTenant = await loadTenant(tenantId);
+
   await db.update(tenants)
     .set({
       accountType: 'personal',
       businessPlanId: null,
       businessPlanExpiry: null,
+      // As in the personal erasure above.
+      ...(isUnpaidTrial(trialTenant) ? { businessPlanExpiry: new Date() } : {}),
       extraMembersPerCompany: 0,
       extraCompanies: 0,
       updatedAt: new Date(),

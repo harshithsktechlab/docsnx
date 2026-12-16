@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { db, withTenant } from '@/lib/db';
-import { tenants, users } from '@/db/schema';
+import { db } from '@/lib/db';
+import { users } from '@/db/schema';
 import { getUserFromRequest } from '@/lib/auth';
 import { getAppBaseUrl } from '@/lib/appUrl';
 import {
@@ -8,11 +8,14 @@ import {
   getGoogleOAuthClient,
   hasDriveFileScope,
   sanitizeReturnTo,
-  serializeDriveTokens,
   verifyOAuthState,
 } from '@/lib/googleDrive';
 import { eq } from 'drizzle-orm';
-import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
+import { companyOfTenant } from '@/lib/storageDrives/connections';
+import { saveGoogleDriveGrant } from '@/lib/storageDrives/grant';
+import { finishCombinedConnect } from '@/lib/connect/finish';
+import { verifyCombinedState } from '@/lib/connect/state';
+import { verifyStorageOAuthState } from '@/lib/storageDrives/oauthState';
 
 export const dynamic = 'force-dynamic';
 
@@ -45,7 +48,15 @@ function backTo(req: Request, returnTo: string, status: string, origin?: string)
  * re-checked against the database because it may have changed since issuance.
  */
 export async function GET(req: Request) {
-  const state = verifyOAuthState(new URL(req.url).searchParams.get('state'));
+  const rawState = new URL(req.url).searchParams.get('state');
+  // Drive and Gmail approved in one step.
+  const combined = verifyCombinedState(rawState);
+  if (combined?.vendor === 'google') return finishCombinedConnect(req, combined);
+  const originalState = verifyOAuthState(rawState);
+  // A company's own drive, or a reconnect that must not move new files, arrives
+  // with the extended state. Same fields plus the workspace and `activate`.
+  const extendedState = originalState ? null : verifyStorageOAuthState(rawState);
+  const state = originalState ?? (extendedState?.provider === 'google_drive' ? extendedState : null);
   const returnTo = state?.returnTo ?? '/dashboard';
   /** Every exit from here, success or failure, goes back to the starting host. */
   const back = (status: string) => backTo(req, returnTo, status, state?.origin);
@@ -107,39 +118,21 @@ export async function GET(req: Request) {
     // wrong one. Best-effort: a failure here must not void a working grant.
     const accountEmail = await fetchGoogleAccountEmail(oauth2Client);
 
-    await withTenant(initiator.tenantId, async (tx) => {
-      await tx
-        .update(tenants)
-        .set({
-          googleDriveTokens: serializeDriveTokens(tokens), // encrypted at rest
-          googleDriveEnabled: true,
-          googleAccountEmail: accountEmail,
-          // A reconnect may land on a different Google account, where the old
-          // folder and file ids mean nothing. Clear them so the next sync
-          // rediscovers or recreates the folder instead of writing into a 404.
-          googleDriveFolderId: null,
-          googleDriveFileIds: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(tenants.id, initiator.tenantId));
+    if (extendedState?.companyId && !(await companyOfTenant(initiator.tenantId, extendedState.companyId))) {
+      return back('forbidden');
+    }
 
-      await writeAudit({
-        tenantId: initiator.tenantId,
-        userId: initiator.id,
-        action: ACTIONS.google_drive.connect,
-        // Never log the tokens themselves — only that a grant was stored.
-        details: auditSentence('connect', {
-          kind: 'Google Drive',
-          name: accountEmail || 'an unnamed Google account',
-          note: tokens?.refresh_token ? null : 'without a refresh token, so it will need reconnecting',
-        }),
-        req,
-        entityType: 'tenants',
-        entityId: initiator.tenantId,
-      }, tx);
+    const outcome = await saveGoogleDriveGrant({
+      req,
+      initiator,
+      companyId: extendedState?.companyId ?? null,
+      tokens,
+      accountEmail,
+      activate: extendedState ? extendedState.activate : true,
+      replace: extendedState?.replace ?? false,
     });
 
-    return back('connected');
+    return back(outcome);
   } catch (error) {
     console.error('Google OAuth callback error:', error);
     return back('error');

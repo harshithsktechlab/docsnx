@@ -231,17 +231,16 @@ export const AI_PROFILES: Record<string, AIProfile> = {
     name: 'Sales & Marketing',
     extractionFields: [
       'Document Type',
-      'Customer Name',
-      'Agreement Date',
-      'Contract Value',
-      'Service Level',
+      'Company / Product Name',
+      'Target Audience',
+      'Version / Date',
       'Validity Period',
     ],
     analyticalCapabilities: [
-      'Customer contract renewal schedule',
-      'Service-level commitment summary',
+      'Collateral inventory by type and version',
+      'Outdated or expiring price list and collateral flags',
     ],
-    mandatoryDisclaimer: 'Informational sales record summary only. Consult Legal Counsel on contract terms.'
+    mandatoryDisclaimer: 'Informational sales and marketing collateral summary only.'
   },
   biz_operations: {
     category: 'biz_operations',
@@ -259,6 +258,82 @@ export const AI_PROFILES: Record<string, AIProfile> = {
       'Premises cost trend',
     ],
     mandatoryDisclaimer: 'Informational asset and premises summary only.'
+  },
+  biz_travel: {
+    category: 'biz_travel',
+    name: 'Travel & Expenses',
+    extractionFields: [
+      'Ticket or Booking Type',
+      'PNR / Booking Reference',
+      'Operator (airline, railway, hotel)',
+      'From and To',
+      'Travel or Check-in Date',
+      'Amount Paid',
+    ],
+    analyticalCapabilities: [
+      'Upcoming business trips and stays',
+      'Travel spend by month and by traveller',
+      'Expense claims awaiting reimbursement',
+    ],
+    mandatoryDisclaimer: 'Informational travel and expense summary only.'
+  },
+  // Client Documents (src/lib/clientCategories.ts). The documents are the
+  // CLIENT's, kept by the business, so the profile reads like a household /
+  // company document and carries the "not advice" disclaimer for both.
+  biz_client_individual: {
+    category: 'biz_client_individual',
+    name: 'Individual Client Documents',
+    extractionFields: [
+      'Client Name',
+      'Document Type',
+      'Document Number',
+      'Issue Date',
+      'Expiry or Due Date',
+      'Issuing Authority',
+    ],
+    analyticalCapabilities: [
+      'Documents on file per client',
+      'Upcoming expiry and renewal dates',
+      'Missing documents against what the adviser tracks',
+    ],
+    mandatoryDisclaimer: 'Informational client document summary only. Not financial, legal or tax advice.'
+  },
+  biz_client_company: {
+    category: 'biz_client_company',
+    name: 'Company Client Documents',
+    extractionFields: [
+      'Client Company Name',
+      'Document Type',
+      'Registration or Reference Number',
+      'Issue Date',
+      'Expiry or Due Date',
+      'Issuing Authority',
+    ],
+    analyticalCapabilities: [
+      'Documents on file per client company',
+      'Upcoming expiry, renewal and filing dates',
+      'Missing documents against what the adviser tracks',
+    ],
+    mandatoryDisclaimer: 'Informational client document summary only. Not financial, legal or tax advice.'
+  },
+  // 0067: the company's catch-all. What it holds is unknown by definition, so
+  // the profile asks only what any document answers.
+  biz_other: {
+    category: 'biz_other',
+    name: 'Other Company Documents',
+    extractionFields: [
+      'Document Type',
+      'Issuing Party',
+      'Reference Number',
+      'Issue Date',
+      'Expiry or Due Date',
+      'Amount',
+    ],
+    analyticalCapabilities: [
+      'Unfiled documents awaiting a category',
+      'Upcoming expiry and due dates',
+    ],
+    mandatoryDisclaimer: 'Informational document summary only.'
   },
 
   documents: {
@@ -445,6 +520,23 @@ export const AI_PROFILES: Record<string, AIProfile> = {
       'Missing form/challan alerts'
     ],
     mandatoryDisclaimer: 'Informational tax summary only. Consult a Chartered Accountant.'
+  },
+  travel: {
+    category: 'travel',
+    name: '14. Travel & Tickets',
+    extractionFields: [
+      'Ticket or Booking Type',
+      'PNR / Booking Reference',
+      'Operator (airline, railway, hotel)',
+      'From and To',
+      'Travel or Check-in Date',
+      'Amount Paid',
+    ],
+    analyticalCapabilities: [
+      'Upcoming journeys, stays and events',
+      'Travel spend summary',
+    ],
+    mandatoryDisclaimer: 'Informational travel summary only. Check the operator for the latest schedule.'
   },
   wills_estate: {
     category: 'wills_estate',

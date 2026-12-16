@@ -71,6 +71,7 @@ export const ACTIONS = {
   rentals: crud('rentals'),
   utility_bills: crud('utility_bills'),
   employment_payroll: crud('employment_payroll'),
+  travel: crud('travel'),
 
   // The business scopes. `recordAction` builds these strings dynamically from
   // the URL, so the generic handler needs no entry — but the two must agree, and
@@ -89,6 +90,10 @@ export const ACTIONS = {
   biz_procurement: crud('biz_procurement'),
   biz_sales: crud('biz_sales'),
   biz_operations: crud('biz_operations'),
+  biz_travel: crud('biz_travel'),
+  biz_other: crud('biz_other'),
+  biz_client_individual: crud('biz_client_individual'),
+  biz_client_company: crud('biz_client_company'),
 
   // Not record modules — their own tables, their own actions.
   company: crud('company'),
@@ -105,6 +110,10 @@ export const ACTIONS = {
     // member stays in the workspace either way (users.sign_in_disabled_at).
     sign_in_disable: 'user.sign_in_disable',
     sign_in_enable: 'user.sign_in_enable',
+    // 0071: the invite link went to a member, and the member finished setting
+    // up their own password from it.
+    invite_sent: 'user.invite_sent',
+    activated: 'user.activated',
   },
   profile: { update: 'profile.update' },
   tenant: {
@@ -136,6 +145,8 @@ export const ACTIONS = {
   auth: {
     password_reset_requested: 'auth.password_reset_requested',
     password_reset_completed: 'auth.password_reset_completed',
+    /** A signed-in person changed their own password (POST /api/account/password). */
+    password_changed: 'auth.password_changed',
     verify_email_otp: 'auth.verify_email_otp',
     /**
      * A correct password met an unverified account and a code went out on both
@@ -143,6 +154,18 @@ export const ACTIONS = {
      * created by an admin was actually challenged before their first session.
      */
     first_login_otp_sent: 'auth.first_login_otp_sent',
+    /**
+     * One person, several tenants (0082). An admin added someone who already has
+     * an account elsewhere: a PENDING seat, written in the ADDING tenant.
+     */
+    membership_invited: 'auth.membership_invited',
+    /** The person accepted that invitation while signed in. */
+    membership_accepted: 'auth.membership_accepted',
+    membership_declined: 'auth.membership_declined',
+    /** A signed-in person moved their session to another of their tenants. */
+    tenant_switched: 'auth.tenant_switched',
+    /** A person with only member seats opened a Personal account of their own. */
+    personal_account_created: 'auth.personal_account_created',
   },
 
   // ─── Integrations ──────────────────────────────────────────────────────────
@@ -167,6 +190,26 @@ export const ACTIONS = {
      */
     operator_inspect: 'google_drive.operator_inspect',
   },
+  /** A OneDrive was linked, unlinked or revoked as a storage drive. */
+  onedrive: {
+    connect: 'onedrive.connect',
+    disconnect: 'onedrive.disconnect',
+    revoke: 'onedrive.revoke',
+  },
+  /** Which drive a workspace stores into changed. Names no provider's grant. */
+  storage: {
+    provider_switched: 'storage.provider_switched',
+    company_source_changed: 'storage.company_source_changed',
+    migration_started: 'storage.migration_started',
+    migration_completed: 'storage.migration_completed',
+    old_data_deleted: 'storage.old_data_deleted',
+  },
+  /** A person linked or unlinked a mailbox for attachment sync. */
+  email_sync: {
+    connect: 'email_sync.connect',
+    disconnect: 'email_sync.disconnect',
+    import: 'email_sync.import',
+  },
   backup: { restore: 'backup.restore' },
   whatsapp: {
     config_updated: 'whatsapp.config_updated',
@@ -187,6 +230,9 @@ export const ACTIONS = {
   },
   system_config: {
     upload_limit_updated: 'system_config.upload_limit_updated',
+    profile_options_updated: 'system_config.profile_options_updated',
+    app_logo_updated: 'system_config.app_logo_updated',
+    app_logo_removed: 'system_config.app_logo_removed',
   },
 
   // ─── AI ────────────────────────────────────────────────────────────────────
@@ -194,6 +240,9 @@ export const ACTIONS = {
     generate_followups: 'ai.generate_followups',
     update_context: 'ai.update_context',
     optimize_context: 'ai.optimize_context',
+    // No longer written: the "Recalculate past usage" button was removed. Kept so the
+    // entries it left in the audit trail still read as a sentence.
+    recalculate_usage: 'ai.recalculate_usage',
   },
 
   // ─── Billing ───────────────────────────────────────────────────────────────
@@ -221,6 +270,7 @@ export const ACTIONS = {
     admin_adjust: 'credits.admin_adjust',
     addon_granted_webhook: 'credits.addon_granted_webhook',
     trial_granted: 'credits.trial_granted',
+    borrow_consent: 'credits.borrow_consent',
   },
   discount_code: crud('discount_code'),
 } as const;
@@ -354,6 +404,8 @@ const VERB_LABELS: Record<string, string> = {
   bulk_export: 'Downloaded',
   restore: 'Restored',
   connect: 'Connected',
+  switch: 'Switched',
+  migrate: 'Moved',
   disconnect: 'Disconnected',
   revoke: 'Disconnected',
   integration_enabled: 'Enabled',
@@ -368,6 +420,8 @@ const VERB_LABELS: Record<string, string> = {
   onboarding_create: 'Added',
   sign_in_disable: 'Turned off sign-in for',
   sign_in_enable: 'Turned on sign-in for',
+  invite_sent: 'Sent an invite to',
+  activated: 'Activated',
   onboarding_complete: 'Completed',
   edit_manual: 'Updated',
   delete_manual: 'Deleted',
@@ -391,11 +445,21 @@ const VERB_LABELS: Record<string, string> = {
   erase_company: 'Erased',
   update_context: 'Refreshed',
   optimize_context: 'Optimised',
+  recalculate_usage: 'Recalculated',
+  borrow_consent: 'Authorised',
   password_reset_requested: 'Requested',
   password_reset_completed: 'Completed',
+  password_changed: 'Changed',
   verify_email_otp: 'Verified',
   first_login_otp_sent: 'Sent',
+  membership_invited: 'Invited',
+  membership_accepted: 'Accepted',
+  membership_declined: 'Declined',
+  tenant_switched: 'Switched',
+  personal_account_created: 'Created',
   operator_inspect: 'Inspected',
+  provider_switched: 'Changed',
+  company_source_changed: 'Changed',
 };
 
 /**
@@ -431,6 +495,7 @@ const ENTITY_LABELS: Record<string, string> = {
   utility_bills: 'Utility Bills',
   utility_bill: 'Utility Bills',
   employment_payroll: 'Employment & Payroll',
+  travel: 'Travel & Tickets',
 
   // The business taxonomy. Without these, `titleCase` renders the module key
   // and the audit trail reads "Biz Hr".
@@ -448,14 +513,21 @@ const ENTITY_LABELS: Record<string, string> = {
   biz_procurement: 'Vendor & Procurement',
   biz_sales: 'Sales & Marketing',
   biz_operations: 'Operations & Assets',
+  biz_travel: 'Travel & Expenses',
+  biz_other: 'Others',
+  biz_client_individual: 'Client Documents — Individual',
+  biz_client_company: 'Client Documents — Company',
   password: 'Passwords',
   emergency_contact: 'Important Contact',
   todo: 'To-Do',
-  user: 'Member',
+  user: 'User',
   profile: 'Profile',
   tenant: 'Account',
   auth: 'Sign-in',
   google_drive: 'Google Drive',
+  onedrive: 'OneDrive',
+  storage: 'Storage',
+  email_sync: 'Email sync',
   backup: 'Backup',
   whatsapp: 'WhatsApp',
   smtp: 'Email (SMTP)',

@@ -87,7 +87,29 @@ const DATA_TYPES = [
   { id: 'email', value: 'email', label: 'Email address' },
   { id: 'phone', value: 'phone', label: 'Phone number' },
   { id: 'url', value: 'url', label: 'Web address' },
+  // 0069. A workspace member, or a typed name for someone outside the app.
+  { id: 'member', value: 'member', label: 'User (or a name)' },
+  // Offered ONLY on a field that ships as a link: what it links to is declared
+  // by the dictionary (`linkTarget`) and cannot be set here, so the server
+  // refuses it anywhere else. See `typesFor`.
+  { id: 'record_link', value: 'record_link', label: 'Linked record', linkOnly: true },
 ];
+
+/**
+ * The type menu for one row. A shipped link may stay a link (or be turned into
+ * something else); nothing else may become one.
+ */
+function typesFor(row) {
+  const canLink = row?.default?.dataType === 'record_link';
+  return DATA_TYPES.filter((t) => !t.linkOnly || canLink);
+}
+
+/** "Linked record → Bank lockers", for a shipped link's row. */
+function linkTargetNote(row) {
+  const target = row?.default?.linkTarget;
+  if (!target) return null;
+  return `Links to ${target.moduleKey.replace(/_/g, ' ')} › ${target.documentKey.replace(/_/g, ' ')}`;
+}
 
 /** The menu entry a stored (dataType, display) pair corresponds to. */
 function typeId(dataType, display) {
@@ -228,7 +250,7 @@ function changeSummary(row) {
 }
 
 /** Grid template shared by the header and every row, so columns line up. */
-const GRID = 'grid grid-cols-[1fr_repeat(4,3.25rem)_2rem] sm:grid-cols-[1fr_7rem_repeat(4,4.5rem)_2.25rem] lg:grid-cols-[1fr_7rem_repeat(4,5.5rem)_2.25rem] items-center gap-x-2';
+const GRID = 'grid grid-cols-[minmax(6rem,1fr)_repeat(4,3.25rem)_2rem] sm:grid-cols-[minmax(9rem,1fr)_7rem_repeat(4,4.5rem)_2.25rem] lg:grid-cols-[minmax(9rem,1fr)_7rem_repeat(4,5.5rem)_2.25rem] items-center gap-x-2';
 
 /**
  * @param {object}   props
@@ -341,8 +363,16 @@ export default function FieldsTab({ jumpTo = null, reloadKey = 0, taxonomy = 'pe
       : r)));
   };
 
+  // A custom row IS the field: its label and type have no shipped default to
+  // fall back to, so Reset clears its settings and keeps what defines it.
   const resetRow = (fieldKey) => setRows((prev) => prev.map((r) => (r.fieldKey === fieldKey
-    ? { ...r, override: Object.fromEntries(OVERRIDE_KEYS.map((k) => [k, null])) }
+    ? {
+      ...r,
+      override: {
+        ...Object.fromEntries(OVERRIDE_KEYS.map((k) => [k, null])),
+        ...(r.isCustom ? { fieldLabel: r.default.fieldLabel, dataType: r.default.dataType } : {}),
+      },
+    }
     : r)));
 
   const move = (fieldKey, delta) => {
@@ -600,7 +630,7 @@ export default function FieldsTab({ jumpTo = null, reloadKey = 0, taxonomy = 'pe
           </div>
 
           {/* ── Header + rows ──────────────────────────────────────────── */}
-          <div className="overflow-hidden rounded-lg border bg-card">
+          <div className="overflow-x-auto rounded-lg border bg-card">
             <div className={cn(GRID, 'border-b bg-muted/40 px-3 py-2')}>
               <span className="text-2xs font-bold uppercase tracking-wide text-faint">
                 Field
@@ -779,7 +809,7 @@ function FieldRow({
         >
           <ChevronRight className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')} />
           {changed && <span className="size-1.5 shrink-0 rounded-full bg-primary" title="Configured" />}
-          <span className={cn('truncate text-sm', hidden && 'text-muted-foreground line-through')}>
+          <span className={cn('min-w-[4rem] truncate text-sm', hidden && 'text-muted-foreground line-through')}>
             {effective(row, 'fieldLabel')}
           </span>
           {/* "Added here" and "configured here" are different facts and the dot
@@ -791,7 +821,9 @@ function FieldRow({
               title="Added on this screen — not part of the shipped document type"
               className="inline-flex shrink-0 items-center gap-0.5 rounded bg-primary/10 px-1 py-px text-2xs font-bold uppercase tracking-wider text-primary"
             >
-              <Sparkles className="size-2.5" /> Added
+              {/* Icon only until the Field column is wide enough to carry the
+                  word — the badge must never squeeze out the name itself. */}
+              <Sparkles className="size-2.5" /> <span className="hidden xl:inline">Added</span>
             </span>
           )}
           {hidden && <EyeOff className="size-3 shrink-0 text-muted-foreground" />}
@@ -844,7 +876,8 @@ function FieldRow({
           {changed && (
             <Button
               variant="ghost" size="sm" onClick={onReset}
-              title="Reset to default" aria-label="Reset to default"
+              title={row.isCustom ? 'Reset settings' : 'Reset to default'}
+              aria-label={row.isCustom ? 'Reset settings' : 'Reset to default'}
               className="size-7 px-0 text-muted-foreground"
             >
               <RotateCcw className="size-3.5" />
@@ -929,14 +962,19 @@ function FieldRow({
               >
                 <SelectTrigger className="h-8 text-sm"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  {DATA_TYPES.map((t) => (
+                  {typesFor(row).map((t) => (
                     <SelectItem key={t.id} value={t.id}>{t.label}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
+              {dataType === 'record_link' && linkTargetNote(row) && (
+                <p className="mt-1 text-xs text-muted-foreground">{linkTargetNote(row)}</p>
+              )}
               {row.override?.dataType && (
                 <p className="mt-1 text-xs text-amber-600">
                   Values already saved are not converted.
+                  {(row.default?.dataType === 'member' || row.default?.dataType === 'record_link')
+                    && ' Existing user / linked-record values will show as raw ids.'}
                 </p>
               )}
             </div>
@@ -1090,7 +1128,7 @@ function FieldRow({
                   />
                   <span className="text-xs text-muted-foreground">
                     Shipped default: {row.default.alertDaysBefore ?? 15} days.
-                    A member can ask for more notice on a single record.
+                    A user can ask for more notice on a single record.
                   </span>
                 </div>
               </div>
@@ -1387,7 +1425,7 @@ function AddFieldDialog({ open, category, saving, error, onCancel, onCreate }) {
             <Select value={typeKey} onValueChange={setTypeKey}>
               <SelectTrigger className="h-8 text-sm"><SelectValue /></SelectTrigger>
               <SelectContent>
-                {DATA_TYPES.map((t) => (
+                {DATA_TYPES.filter((t) => !t.linkOnly).map((t) => (
                   <SelectItem key={t.id} value={t.id}>{t.label}</SelectItem>
                 ))}
               </SelectContent>

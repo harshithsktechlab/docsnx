@@ -43,6 +43,24 @@ export interface ConnectResult {
 }
 
 export const CONNECT_RESULTS: Record<string, ConnectResult> = {
+  busy: {
+    ok: false,
+    message: 'Your files are still being moved or deleted, so the account was not switched.',
+    detail: 'A move or a delete of old data is still running, so nothing was changed. Press Switch account again when it has finished.',
+    tone: 'info',
+  },
+  switched: {
+    ok: true,
+    message: 'Google Drive account switched. Your files are being moved to the new account.',
+    detail: 'Google Drive now uses the new account. Your files are being copied to it from the previous account; nothing is deleted from the previous account.',
+    tone: 'info',
+  },
+  same_account: {
+    ok: false,
+    message: 'That is the account already connected, so nothing was switched.',
+    detail: 'You signed in with the Google account that is already connected, so there is nothing to move. To switch, press Switch account again and choose a different Google account.',
+    tone: 'info',
+  },
   connected: {
     ok: true,
     message: 'Google Drive connected.',
@@ -127,4 +145,97 @@ export const CONNECT_RESULTS: Record<string, ConnectResult> = {
 export function connectResult(status: string | null | undefined): ConnectResult | null {
   if (!status || !Object.hasOwn(CONNECT_RESULTS, status)) return null;
   return CONNECT_RESULTS[status];
+}
+
+/**
+ * What `?onedrive=<status>` means. The Microsoft routes exit with the same set
+ * of statuses as Google's, worded for OneDrive: there is no tick box on
+ * Microsoft's screen, so a missing permission means the file access line was
+ * declined or the app is not allowed for that account.
+ */
+export const ONEDRIVE_RESULTS: Record<string, ConnectResult> = {
+  busy: {
+    ok: false,
+    message: 'Your files are still being moved or deleted, so the account was not switched.',
+    detail: 'A move or a delete of old data is still running, so nothing was changed. Press Switch account again when it has finished.',
+    tone: 'info',
+  },
+  switched: {
+    ok: true,
+    message: 'OneDrive account switched. Your files are being moved to the new account.',
+    detail: 'OneDrive now uses the new account. Your files are being copied to it from the previous account; nothing is deleted from the previous account.',
+    tone: 'info',
+  },
+  same_account: {
+    ok: false,
+    message: 'That is the account already connected, so nothing was switched.',
+    detail: 'You signed in with the Microsoft account that is already connected, so there is nothing to move. To switch, press Switch account again and choose a different Microsoft account.',
+    tone: 'info',
+  },
+  connected: {
+    ok: true,
+    message: 'OneDrive connected.',
+    detail: 'OneDrive is connected and your workspace can store records.',
+    tone: 'info',
+  },
+  cancelled: {
+    ok: false,
+    message: 'OneDrive connection was cancelled.',
+    detail:
+      'You closed Microsoft’s consent screen before finishing, so nothing was connected. If it said ' +
+      '“Need admin approval”, send your IT admin the approval link shown under OneDrive on this page.',
+    tone: 'info',
+  },
+  invalid_state: {
+    ok: false,
+    message: 'That connection link expired. Please try again.',
+    detail: 'The connection link expired before Microsoft sent you back. Nothing was changed. Start again.',
+    tone: 'error',
+  },
+  admin_approval: {
+    ok: false,
+    message: 'Your organization needs to approve DocsNX before you can connect OneDrive.',
+    detail:
+      'Your Microsoft 365 organization only lets an admin approve new apps, so OneDrive was not ' +
+      'connected. Send your IT admin the approval link shown under OneDrive on this page. Once they ' +
+      'approve DocsNX, connect again. Or connect with a personal Microsoft account instead.',
+    tone: 'error',
+  },
+  missing_code: {
+    ok: false,
+    message: 'Microsoft did not return an authorization code.',
+    detail: 'Microsoft sent you back without an authorization code, so nothing was connected. Please try again.',
+    tone: 'error',
+  },
+  forbidden: {
+    ok: false,
+    message: 'Only a tenant admin can connect OneDrive.',
+    detail: 'Only the account administrator can connect a OneDrive for this workspace.',
+    tone: 'error',
+  },
+  missing_drive_scope: {
+    ok: false,
+    message: 'OneDrive was not connected — file access was not granted.',
+    detail:
+      'Microsoft did not grant DocsNX access to your files, so nothing can be saved. Try again ' +
+      'and accept the file access line, or ask your Microsoft 365 admin to allow the app.',
+    tone: 'error',
+  },
+  not_configured: {
+    ok: false,
+    message: 'OneDrive is not configured on this server.',
+    detail: 'OneDrive is not set up on this server, so the connection cannot be started. Contact support.',
+    tone: 'error',
+  },
+  error: {
+    ok: false,
+    message: 'Could not connect OneDrive. Please try again.',
+    detail: 'Something went wrong while connecting OneDrive and nothing was changed. Please try again.',
+    tone: 'error',
+  },
+};
+
+export function onedriveResult(status: string | null | undefined): ConnectResult | null {
+  if (!status || !Object.hasOwn(ONEDRIVE_RESULTS, status)) return null;
+  return ONEDRIVE_RESULTS[status];
 }

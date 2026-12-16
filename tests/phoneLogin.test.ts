@@ -43,21 +43,26 @@ vi.mock('@/lib/db', () => ({
   db: {
     query: {
       users: {
-        findFirst: async ({ where }: any) => {
+        // Since 0082 the lookup reads ALL of a person's live seats and picks one
+        // (src/lib/account/membershipPick.ts), so it asks for `findMany`.
+        findMany: async ({ where }: any) => {
           lastWhere = null;
           // Mirrors the shape Drizzle passes: (table, operators).
-          const columns = { email: 'email', phoneDial: 'phone_dial', deletedAt: 'deleted_at' };
+          const columns = {
+            email: 'email', phoneDial: 'phone_dial', deletedAt: 'deleted_at',
+            membershipStatus: 'membership_status',
+          };
           where(columns, {
             eq: (column: string, value: unknown) => {
-              // The deletedAt guard is not what these tests are about; the
-              // identifier predicate is the one worth capturing.
-              if (column !== 'deleted_at') lastWhere = { column, value };
+              // The deletedAt / status guards are not what these tests are
+              // about; the identifier predicate is the one worth capturing.
+              if (column !== 'deleted_at' && column !== 'membership_status') lastWhere = { column, value };
               return null;
             },
             and: () => null,
             isNull: () => null,
           });
-          return foundUser;
+          return foundUser ? [foundUser] : [];
         },
       },
     },
@@ -149,9 +154,9 @@ describe('POST /api/auth/login — the identifier survives validation', () => {
     const res = await login(loginRequest({ identifier: '+919876543210', password: 'hunter2' }));
     const body = await res.json();
 
-    // 401 (no such account) is the RIGHT answer here. 400 "Invalid input" is
+    // 404 (no such account) is the RIGHT answer here. 400 "Invalid input" is
     // the bug: it means the number never reached the lookup.
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(404);
     expect(body.error).not.toBe('Invalid input');
     expect(lastWhere).toEqual({ column: 'phone_dial', value: '919876543210' });
   });
@@ -167,12 +172,12 @@ describe('POST /api/auth/login — the identifier survives validation', () => {
       password: 'hunter2',
     }));
 
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(404);
     expect((await res.json()).error).not.toBe('Invalid input');
   });
 
   it('signs in the account the number resolves to', async () => {
-    foundUser = { ...ASHA, tenantId: 'tenant-1', role: 'STANDARD', emailVerified: true, phoneVerified: true, passwordHash: 'x', tenant: { isActive: true } };
+    foundUser = { ...ASHA, tenantId: 'tenant-1', role: 'STANDARD', emailVerified: true, phoneVerified: true, passwordHash: 'x', activatedAt: new Date('2026-01-01'), tenant: { isActive: true } };
     const res = await login(loginRequest({ identifier: '9876543210', password: 'hunter2' }));
     const body = await res.json();
 
@@ -203,6 +208,7 @@ describe('POST /api/auth/login — the identifier survives validation', () => {
       emailVerified: true,
       phoneVerified: true,
       passwordHash: 'x',
+      activatedAt: new Date('2026-01-01'),
       tenant: { isActive: true },
     };
     const res = await login(loginRequest({ identifier: '9876543210', password: 'hunter2' }));
@@ -217,7 +223,7 @@ describe('POST /api/auth/login — the identifier survives validation', () => {
   });
 
   it('never sends a password hash back to the client', async () => {
-    foundUser = { ...ASHA, tenantId: 'tenant-1', role: 'STANDARD', emailVerified: true, phoneVerified: true, passwordHash: 'bcrypt$secret', tenant: { isActive: true } };
+    foundUser = { ...ASHA, tenantId: 'tenant-1', role: 'STANDARD', emailVerified: true, phoneVerified: true, passwordHash: 'bcrypt$secret', activatedAt: new Date('2026-01-01'), tenant: { isActive: true } };
     const res = await login(loginRequest({ identifier: '9876543210', password: 'hunter2' }));
 
     expect(JSON.stringify(await res.json())).not.toContain('bcrypt$secret');

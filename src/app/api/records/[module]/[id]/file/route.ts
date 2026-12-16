@@ -10,6 +10,8 @@ import { isRecordScope, recordScopeConfig } from '@/lib/records/registry';
 import { visibleDocument } from '@/lib/records/documentVisibility';
 import { previewFailureMessage, renderForPreview } from '@/lib/records/previewRender';
 import { serverError } from '@/lib/routeError';
+import { findAttachment } from '@/lib/records/recordAttachments';
+import { isInlineSafeMime } from '@/lib/records/uploadTypes';
 
 export const dynamic = 'force-dynamic';
 
@@ -213,6 +215,66 @@ export async function GET(
       }
     }
 
+    /**
+     * ── `?attachment=<id>` — one of the record's photos (0069) ─────────────
+     *
+     * Ahead of the no-file check below on purpose: a jewel can have photos and
+     * no invoice, and that is not "this record has no stored file".
+     *
+     * Every gate above still applies — view, company access, and `share` for a
+     * download. The id is looked up in the record's OWN attachment list, so it
+     * cannot name another record's object, and the AAD binds each photo to its
+     * own id and to this document, so a swapped Drive object would fail to
+     * decrypt rather than show the wrong picture.
+     */
+    const attachmentId = new URL(req.url).searchParams.get('attachment');
+    if (attachmentId) {
+      if (!record.categoryModuleKey || !record.categoryDocumentKey) {
+        return NextResponse.json({ error: 'Not found' }, { status: 404 });
+      }
+      const attachmentKey = { moduleKey: record.categoryModuleKey, documentKey: record.categoryDocumentKey };
+      const owner = await readRecord<any>(
+        {
+          tenant: { ...(user as any).tenant, id: user.tenantId },
+          tenantId: user.tenantId,
+          userId: user.id,
+          companyId: record.companyId,
+        } as any,
+        record.categoryModuleKey as any,
+        attachmentKey,
+        record.id,
+      );
+      const attachment = findAttachment(owner, attachmentId);
+      if (!attachment) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+
+      const thumb = new URL(req.url).searchParams.get('thumb') === '1' ? attachment.thumb ?? null : null;
+      const wantsThumb = Boolean(thumb);
+      const photo = await openDocumentFile({
+        tenant: { ...(user as any).tenant, id: user.tenantId },
+        documentId: record.id,
+        companyId: record.companyId,
+        categoryKey: attachmentKey,
+        driveFileId: thumb ? thumb.driveFileId : attachment.driveFileId,
+        fileId: thumb ? thumb.fileId : attachment.id,
+      });
+      const photoType = wantsThumb ? 'image/jpeg' : attachment.mimeType || 'application/octet-stream';
+      const photoHeaders: Record<string, string> = {
+        'Content-Type': photoType,
+        'Content-Length': String(photo.length),
+        'X-Preview-Page-Count': '1',
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy':
+          "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox",
+      };
+      if (!isInlineSafeMime(photoType)) photoHeaders['Content-Type'] = 'application/octet-stream';
+      if (wantsDownload || !isInlineSafeMime(photoType)) {
+        const safeName = String(attachment.name || 'photo').replace(/["\\\r\n]/g, '_');
+        photoHeaders['Content-Disposition'] = `attachment; filename="${safeName}"`;
+      }
+      return new NextResponse(new Uint8Array(photo), { headers: photoHeaders });
+    }
+
     if (!record.fileDriveId || !record.categoryModuleKey || !record.categoryDocumentKey) {
       // Pre-vault row — the authenticated static handler still owns those.
       if (record.filePath && String(record.filePath).startsWith('/uploads/')) {
@@ -371,7 +433,12 @@ export async function GET(
     // the RENDERED type when `render=1` ran, and the renderer flattens an SVG
     // into a PNG precisely so it can be looked at safely, so that path is never
     // still `image/svg+xml` here.
-    const forceDownload = contentType === 'image/svg+xml' || wantsDownload;
+    // Any stored type is now allowed, so anything outside the short inline-safe
+    // set (HTML, SVG, scripts, archives, unknown) goes out as an opaque
+    // attachment: it downloads, it never renders on this origin.
+    const inlineSafe = isInlineSafeMime(contentType);
+    if (!inlineSafe) headers['Content-Type'] = 'application/octet-stream';
+    const forceDownload = !inlineSafe || wantsDownload;
     if (forceDownload) {
       const safeName = String(record.fileName || 'file').replace(/["\\\r\n]/g, '_');
       headers['Content-Disposition'] = `attachment; filename="${safeName}"`;

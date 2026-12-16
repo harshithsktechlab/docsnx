@@ -14,15 +14,17 @@
  *     list simply omitted became searchable.
  *
  * ── WHAT IS SEARCHED ───────────────────────────────────────────────────────
- * The OPEN tier and the masked values — never the sealed tier, which the server
- * cannot read without decrypting every record. An exact-match lookup of a
- * sealed identifier goes through its blind index instead, so searching a full
- * account number still finds the account.
+ * The OPEN tier and the masked values in plaintext — never the sealed tier, which
+ * the server cannot read without decrypting every record. Sealed fields and the
+ * document's own text are reached through hashed keyword tokens instead (see
+ * src/lib/search/tokens.ts), and an exact-match lookup of a sealed identifier
+ * through its blind index, so searching a full account number still finds the
+ * account.
  */
 import { NextResponse } from 'next/server';
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull } from 'drizzle-orm';
 import { withTenant } from '@/lib/db';
-import { documents, documentCategories, passwords } from '@/db/schema';
+import { clients, documents, documentCategories, documentHolders, passwords, users } from '@/db/schema';
 import { getUserFromRequest, hasCompanyAccess, hasPermission, hasPersonalAccess } from '@/lib/auth';
 import { requireActivePlan } from '@/lib/planGate';
 import { requireOnboarded } from '@/lib/onboardingGate';
@@ -30,13 +32,126 @@ import { blindIndex } from '@/lib/fieldCrypto';
 import { readJsonStore } from '@/lib/vault/vaultRecords';
 import { pathForCategory } from '@/lib/records/registry';
 import { utilityNavPath } from '@/lib/moduleRegistry';
-import { type CategoryKey, categoryLabel } from '@/lib/documentCategories';
+import { type CategoryKey, categoryLabel, isClientModule } from '@/lib/documentCategories';
 import { activeCategoryKeys, moduleNames } from '@/lib/taxonomyRegistry';
 import { visibleDocument } from '@/lib/records/documentVisibility';
+import { dateTokens, hashSearchToken, parseQuery, textTokens } from '@/lib/search/tokens';
+import {
+  type PreparedQuery, type Tier, type TierText, addText, classifiedText, readTierHashes, scoreByTier,
+} from '@/lib/search/tiers';
 
 import { serverError } from '@/lib/routeError';
 
-const MAX_RESULTS_PER_MODULE = 10;
+const MAX_RESULTS_PER_MODULE = 20;
+const MAX_RESULTS = 60;
+
+/**
+ * ── HOW A QUERY MATCHES ────────────────────────────────────────────────────
+ * The query is split into terms (see `parseQuery`): "April month bank
+ * statement" is the date term `m:4` and the words `bank` and `statement`. Each
+ * term is matched on its own, so the words need not appear together or in
+ * order. A word term matches when it is
+ *   · a substring of the record's plaintext — title, file name, category,
+ *     sub-category, members, issuer, open and masked values; or
+ *   · one of the record's hashed tier tokens — its sealed fields (address and
+ *     the like), written by `storeRecordInVault`; or
+ *   · (last resort) one of the hashed tokens of the document's own text.
+ * A date term matches a date in the record's fields or text; the upload date
+ * counts too, at half weight, so a record with no dated field is still found
+ * by the month it was filed in.
+ *
+ * ── PRIORITY ───────────────────────────────────────────────────────────────
+ * Where a term matched decides the rank (see src/lib/search/tiers.ts): name,
+ * then city / address, pincode, document name, issuer, identifiers, contact,
+ * dates, other fields. The document's own TEXT is searched only when the fields
+ * cannot satisfy every term on their own: pass 1 excludes it, and pass 2 (run
+ * when pass 1 found no record matching every term) includes it.
+ *
+ * Records matching EVERY term are returned when there are any. Otherwise the
+ * best partial matches (at least half the terms) are, so a query with one word
+ * too many still finds something.
+ */
+function prepareQuery(query: string): PreparedQuery {
+  const { terms, dateTerms } = parseQuery(query);
+  const withHash = (t: string) => ({ term: t, hash: hashSearchToken(t) });
+  return {
+    terms: terms.map(withHash),
+    dateTerms: dateTerms.map(withHash),
+    size: terms.length + dateTerms.length,
+  };
+}
+
+/** A record with everything the scorer needs, built once and scored per pass. */
+interface Candidate {
+  mod: string;
+  hit: {
+    id: string; documentId?: string; title: string; subtitle: string; link: string; module: string;
+  };
+  plain: TierText;
+  dates: Set<string>;
+  uploadDates: Set<string>;
+  hashes: ReturnType<typeof readTierHashes>;
+  exact: boolean;
+}
+
+interface Scored {
+  mod: string;
+  hit: Candidate['hit'];
+  exact: boolean;
+  complete: boolean;
+  score: number;
+  coverage: number;
+  matchedIn: Tier | null;
+}
+
+/** Score every candidate; `includeContent` is the second pass. */
+function scoreAll(q: PreparedQuery, candidates: Candidate[], includeContent: boolean): Scored[] {
+  const out: Scored[] = [];
+  for (const c of candidates) {
+    const r = scoreByTier(q, c.plain, c.dates, c.uploadDates, c.hashes, includeContent);
+    if (!c.exact && r.score === 0) continue;
+    out.push({
+      mod: c.mod, hit: c.hit, exact: c.exact,
+      complete: r.complete, score: r.score, coverage: r.coverage, matchedIn: r.tier,
+    });
+  }
+  return out;
+}
+
+const rank = (a: Scored, b: Scored) =>
+  Number(b.exact) - Number(a.exact)
+  || Number(b.complete) - Number(a.complete)
+  || b.score - a.score;
+
+/**
+ * Everything that matched every term if anything did; otherwise the best
+ * partial matches. Each module keeps its own cap so one large module cannot
+ * crowd the rest out.
+ */
+function select(q: PreparedQuery, scored: Scored[]): Scored[] {
+  const anyComplete = scored.some((r) => r.complete);
+  const minCoverage = q.size / 2;
+  const byModule = new Map<string, Scored[]>();
+  for (const r of scored) {
+    if (!(r.exact || (anyComplete ? r.complete : r.coverage >= minCoverage))) continue;
+    const bucket = byModule.get(r.mod) ?? [];
+    bucket.push(r);
+    byModule.set(r.mod, bucket);
+  }
+  return [...byModule.values()]
+    .flatMap((bucket) => bucket.sort(rank).slice(0, MAX_RESULTS_PER_MODULE))
+    .sort(rank)
+    .slice(0, MAX_RESULTS);
+}
+
+/** Every string value inside an object, for the plaintext haystack. */
+function valuesText(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (Array.isArray(value)) return value.map(valuesText).join(' ');
+  if (typeof value === 'object') return Object.values(value as object).map(valuesText).join(' ');
+  return '';
+}
 
 /**
  * The page a hit links to — the one that owns that CATEGORY, not a slugified
@@ -56,9 +171,13 @@ const MAX_RESULTS_PER_MODULE = 10;
  * `/modules/...` would open a route that 400s — a business module addressed
  * with no company.
  */
-const linkFor = (key: CategoryKey, companyId?: string | null) => (
+const linkFor = (key: CategoryKey, companyId?: string | null, clientId?: string | null) => (
   companyId
-    ? `/business/${companyId}/modules/${key.moduleKey}/${key.documentKey}`
+    // A client document opens on its CLIENT's page: a client category addressed
+    // through `/modules/...` has no client in the URL and would 400.
+    ? (clientId && isClientModule(key.moduleKey)
+      ? `/business/${companyId}/clients/${clientId}/${key.documentKey}`
+      : `/business/${companyId}/modules/${key.moduleKey}/${key.documentKey}`)
     : pathForCategory(key) ?? '/documents'
 );
 
@@ -90,7 +209,7 @@ export async function GET(req: Request) {
     const query = (new URL(req.url).searchParams.get('q') || '').trim();
     if (query.length < 2) return NextResponse.json({ success: true, results: [] });
 
-    const needle = query.toLowerCase();
+    const prepared = prepareQuery(query);
     // Exact-match handle for sealed identifiers. Searching a full account number
     // finds the account without the server ever reading the stored value.
     const queryHash = blindIndex(query);
@@ -114,10 +233,18 @@ export async function GET(req: Request) {
         module: documents.categoryModuleKey,
         documentKey: documents.categoryDocumentKey,
         categoryName: documentCategories.documentName,
+        moduleName: documentCategories.moduleName,
+        customSubcategory: documents.customSubcategory,
         fileName: documents.fileName,
+        // Who the record belongs to — a member's name is a search term.
+        holderId: documents.holderId,
+        isGlobal: documents.isGlobal,
+        createdAt: documents.createdAt,
         // Which vault holds this record's contents, and which workspace its
         // link has to open.
         companyId: documents.companyId,
+        // A client document's owner: routes its link, and names the hit below.
+        clientId: documents.clientId,
       })
         .from(documents)
         .leftJoin(documentCategories, eq(documentCategories.id, documents.categoryId))
@@ -176,6 +303,23 @@ export async function GET(req: Request) {
       if (await mayReach(r.companyId ?? null)) visible.push(r);
     }
 
+    // The owners' names, for the client documents among the hits. A separate query
+    // rather than a second join, and one that does not run at all for the common
+    // case of a search that matches no client document.
+    const clientIds = [...new Set(visible.map((r) => r.clientId).filter((id): id is string => Boolean(id)))];
+    const clientNames = new Map<string, string>();
+    if (clientIds.length > 0) {
+      const named = await withTenant(user.tenantId, (tx) => tx
+        .select({ id: clients.id, displayName: clients.displayName })
+        .from(clients)
+        .where(and(
+          eq(clients.tenantId, user.tenantId),
+          inArray(clients.id, clientIds),
+          isNull(clients.deletedAt),
+        )));
+      for (const c of named) clientNames.set(c.id, c.displayName);
+    }
+
     // One store read per (COMPANY, module, category) actually present. The
     // company is part of the key because two companies filing into the same
     // category hold two separate encrypted stores — keying on the category
@@ -196,7 +340,30 @@ export async function GET(req: Request) {
       });
     }
 
-    const perModule = new Map<string, any[]>();
+    /**
+     * Member names, so "Priya passport" finds Priya's passport. One read of the
+     * tenant's members and one of the multi-holder table, both tenant-scoped,
+     * rather than a join per row.
+     */
+    const { memberRows, holderRows } = await withTenant(user.tenantId, async (tx) => ({
+      memberRows: await tx.select({ id: users.id, name: users.name })
+        .from(users)
+        .where(eq(users.tenantId, user.tenantId)),
+      holderRows: await tx.select({ documentId: documentHolders.documentId, userId: documentHolders.userId })
+        .from(documentHolders)
+        .where(eq(documentHolders.tenantId, user.tenantId)),
+    }));
+    const memberName = new Map(memberRows.map((m) => [m.id, m.name]));
+    const holdersOf = new Map<string, string[]>();
+    for (const h of holderRows) {
+      const name = memberName.get(h.userId);
+      if (!name) continue;
+      const list = holdersOf.get(h.documentId) ?? [];
+      list.push(name);
+      holdersOf.set(h.documentId, list);
+    }
+
+    const candidates: Candidate[] = [];
 
     for (const { module: mod, key, companyId, rows: storeRows } of stores.values()) {
       const ctx = {
@@ -212,37 +379,60 @@ export async function GET(req: Request) {
 
       for (const row of storeRows) {
         const record = records[row.id];
-        const haystack = [
-          row.title, row.fileName, row.categoryName,
-          record?.issuer,
-          JSON.stringify(record?.open ?? {}),
-          JSON.stringify(record?.masked ?? {}),
-        ].join(' ').toLowerCase();
 
-        const hashes: Record<string, string> = record?.searchHashes ?? {};
-        const exactHit = Boolean(queryHash) && Object.values(hashes).includes(queryHash as string);
+        // Plaintext, grouped by tier. The record's open and masked values are
+        // classified by field key; the rest is named for what it is.
+        const plain: TierText = {};
+        addText(plain, 'name', row.holderId ? memberName.get(row.holderId) : null);
+        for (const n of holdersOf.get(row.id) ?? []) addText(plain, 'name', n);
+        if (row.isGlobal) addText(plain, 'name', 'all users all members');
+        for (const v of [
+          row.title, record?.name, row.fileName, row.categoryName, row.customSubcategory,
+          row.moduleName, LABELS.get(mod),
+        ]) addText(plain, 'docname', v);
+        addText(plain, 'org', record?.issuer);
+        classifiedText(record?.open, plain);
+        classifiedText(record?.masked, plain);
 
-        if (!exactHit && !haystack.includes(needle)) continue;
+        // Plaintext tokens too, so a stemmed term ("bill") meets its plural and
+        // a written date in an open field ("01/04/2025") meets "april".
+        const openText = valuesText(record?.open);
+        const dates = textTokens(`${row.title ?? ''} ${openText}`);
+        const uploadDates = row.createdAt ? dateTokens(new Date(row.createdAt).toISOString()) : new Set<string>();
 
-        const bucket = perModule.get(mod) ?? [];
-        if (bucket.length >= MAX_RESULTS_PER_MODULE) continue;
-        bucket.push({
-          id: `${mod}-${row.id}`,
-          title: record?.name ?? row.title,
-          subtitle: [row.categoryName, record?.issuer].filter(Boolean).join(' — ')
-            || LABELS.get(mod) || mod,
-          // Into the workspace the record actually lives in. A business hit
-          // linked at `/modules/...` would open a route that 400s.
-          link: `${linkFor(key, companyId)}?search=${encodeURIComponent(query)}`,
-          module: LABELS.get(mod) || mod,
-          // An exact identifier match is what the user was most likely after.
-          exact: exactHit,
+        const idHashes: Record<string, string> = record?.searchHashes ?? {};
+        const exact = Boolean(queryHash) && Object.values(idHashes).includes(queryHash as string);
+
+        candidates.push({
+          mod,
+          exact,
+          plain,
+          dates,
+          uploadDates,
+          // Hashed tiers for the sealed fields, and the document's own text —
+          // written by `storeRecordInVault`; absent on records saved before it.
+          hashes: readTierHashes(record),
+          hit: {
+            id: `${mod}-${row.id}`,
+            documentId: row.id,
+            title: record?.name ?? row.title,
+            subtitle: [row.clientId ? clientNames.get(row.clientId) : null, row.categoryName, record?.issuer].filter(Boolean).join(' — ')
+              || LABELS.get(mod) || mod,
+            // Into the workspace the record actually lives in. A business hit
+            // linked at `/modules/...` would open a route that 400s.
+            //
+            // Filtered by the record's own TITLE, not the query: the list page's
+            // filter is one substring match, so a multi-word query such as
+            // "april bank statement" would land on an empty list.
+            link: `${linkFor(key, companyId, row.clientId)}?search=${encodeURIComponent(record?.name ?? row.title ?? query)}`,
+            module: LABELS.get(mod) || mod,
+          },
         });
-        perModule.set(mod, bucket);
       }
     }
 
     // Passwords keep their own table and their own permission.
+    const passwordHits: Scored[] = [];
     if (await hasPermission(user, 'passwords', 'view')) {
       const pwRows = await withTenant(user.tenantId, async (tx) =>
         tx.select({
@@ -273,30 +463,48 @@ export async function GET(req: Request) {
        * company B's. `mayReach` is the same cached `hasCompanyAccess` the
        * document arm uses, and it returns true for the personal account.
        */
-      const reachable: any[] = [];
+      const none = new Set<string>();
       for (const p of pwRows) {
-        if (await mayReach(p.companyId ?? null)) reachable.push(p);
-      }
-
-      const hits = reachable
-        .filter((p: any) => `${p.title} ${p.username} ${p.category}`.toLowerCase().includes(needle))
-        .slice(0, MAX_RESULTS_PER_MODULE)
-        .map((p: any) => ({
-          id: `password-${p.id}`,
-          title: p.title,
-          subtitle: `Username: ${p.username} (${String(p.category || '').toUpperCase()})`,
-          // The company's own page when it is a company's credential, so the
-          // link lands in the workspace that holds it. Same builder the sidebar
-          // uses, so the two cannot drift.
-          link: `${utilityNavPath('/passwords', p.companyId ?? null)}?search=${encodeURIComponent(query)}`,
-          module: 'Passwords',
+        if (!(await mayReach(p.companyId ?? null))) continue;
+        const plain: TierText = {};
+        addText(plain, 'docname', `${p.title} ${p.username} ${p.category}`);
+        const r = scoreByTier(prepared, plain, none, none, null, false);
+        if (r.score === 0) continue;
+        passwordHits.push({
+          mod: 'passwords',
           exact: false,
-        }));
-      if (hits.length) perModule.set('passwords', hits);
+          complete: r.complete,
+          score: r.score,
+          coverage: r.coverage,
+          matchedIn: r.tier,
+          hit: {
+            id: `password-${p.id}`,
+            title: p.title,
+            subtitle: `Username: ${p.username} (${String(p.category || '').toUpperCase()})`,
+            // The company's own page when it is a company's credential, so the
+            // link lands in the workspace that holds it. Same builder the sidebar
+            // uses, so the two cannot drift.
+            link: `${utilityNavPath('/passwords', p.companyId ?? null)}?search=${encodeURIComponent(p.title || query)}`,
+            module: 'Passwords',
+          },
+        });
+      }
     }
 
-    const results = [...perModule.values()].flat()
-      .sort((a, b) => Number(b.exact) - Number(a.exact));
+    // Pass 1: fields only. Pass 2, only when no record matched every term there:
+    // the documents' own text joins in. The same in-memory records, so the second
+    // pass costs no store reads.
+    let kept = select(prepared, [...scoreAll(prepared, candidates, false), ...passwordHits]);
+    if (!kept.some((r) => r.complete)) {
+      kept = select(prepared, [...scoreAll(prepared, candidates, true), ...passwordHits]);
+    }
+    const results = kept.map((r) => ({
+      ...r.hit,
+      // An exact identifier match is what the user was most likely after.
+      exact: r.exact,
+      // Which kind of field the best term hit — "name", "location", "content".
+      matchedIn: r.matchedIn,
+    }));
 
     return NextResponse.json({ success: true, results });
   } catch (error) {

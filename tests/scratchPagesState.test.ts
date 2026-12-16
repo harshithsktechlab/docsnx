@@ -49,14 +49,15 @@ describe('scratchPagesState', () => {
     expect(scratchPagesState(pagesIn(dir, 3))).toBe('readable');
   });
 
-  it('is readable when only SOME pages survive', () => {
-    // `toPages` seals what it can and records a page count that tells the truth
-    // about what was stored, so one surviving page is still a save worth doing.
+  it('is NOT readable when only SOME pages survive', () => {
+    // This used to say "one surviving page is enough", which saved a five-page
+    // document as three pages. A document is saved complete or not at all: a
+    // partly-missing set asks for a re-scan instead of filing part of it.
     const pages = pagesIn(dir, 3);
     unlinkSync(pages[0].filePath);
     unlinkSync(pages[2].filePath);
 
-    expect(scratchPagesState(pages)).toBe('readable');
+    expect(scratchPagesState(pages)).toBe('expired');
   });
 
   it('is consumed once a completed save has unlinked every page', () => {

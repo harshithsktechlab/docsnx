@@ -1,4 +1,5 @@
 export const dynamic = 'force-dynamic';
+import { trialState } from '@/lib/trial';
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { eq } from 'drizzle-orm';
@@ -12,9 +13,17 @@ import {
   tenantFullyLapsed,
 } from '@/lib/planGate';
 import { checkStorageLimit } from '@/lib/storage';
+import { notifyStoragePressure } from '@/lib/storageNotifications';
 import { getDefaultPlan } from '@/lib/planProvisioning';
 import { hasDriveFileScope, refreshDriveQuotaIfStale } from '@/lib/googleDrive';
+import { hasOneDriveFileScope, parseOneDriveTokens } from '@/lib/oneDrive';
+import { findConnection } from '@/lib/storageDrives/connections';
+import { refreshConnectionQuotaIfStale } from '@/lib/storageDrives/quota';
 import { serverError } from '@/lib/routeError';
+import { avatarUrl } from '@/lib/avatarImage';
+import { loadAppLogoVersion } from '@/lib/appLogo';
+import { listSeats } from '@/lib/account/memberships';
+import { isWhatsAppEnabled } from '@/lib/whatsapp';
 
 export async function GET(req: Request) {
   try {
@@ -110,7 +119,18 @@ export async function GET(req: Request) {
       // per navigation. It is awaited rather than fired and forgotten: the
       // previous version discarded the result entirely, which is why the meter
       // has always shown plan bytes for a Drive tenant.
-      if (safeUser.tenant.googleDriveEnabled && safeUser.tenant.googleDriveTokens) {
+      if (safeUser.tenant.personalStorageProvider === 'onedrive') {
+        // Personal writes to OneDrive: that is the drive measured, and the one
+        // that can need reconnecting. The Google grant, if still held for older
+        // files, is not what new bytes go to.
+        const oneDrive = await findConnection(safeUser.tenant.id, null, 'onedrive');
+        if (oneDrive?.tokens && oneDrive.enabled) {
+          driveNeedsReconnect = oneDrive.status === 'needs_reauth'
+            || !hasOneDriveFileScope(parseOneDriveTokens(oneDrive.tokens));
+          await refreshConnectionQuotaIfStale(safeUser.tenant.id, oneDrive);
+          storageData = await checkStorageLimit(safeUser.tenant.id, 0);
+        }
+      } else if (safeUser.tenant.googleDriveEnabled && safeUser.tenant.googleDriveTokens) {
         driveNeedsReconnect = !hasDriveFileScope(safeUser.tenant.googleDriveTokens);
         await refreshDriveQuotaIfStale(safeUser.tenant);
         storageData = await checkStorageLimit(safeUser.tenant.id, 0);
@@ -120,6 +140,29 @@ export async function GET(req: Request) {
       if (storageData && !Number.isFinite(storageData.limitBytes)) {
         storageData = { ...storageData, limitBytes: null as any, unlimited: true };
       }
+
+      // "Almost full" / "full" goes to the bell instead of a popup on every load.
+      // Idempotent and non-throwing — see storageNotifications.ts.
+      await notifyStoragePressure(
+        { id: safeUser.id, tenantId: safeUser.tenant.id, role: safeUser.role },
+        storageData as any,
+      );
+    }
+
+    // What each credit pool is topped up with by the plan behind it: the personal
+    // plan's Personal credits and the business plan's Business credits. A combined
+    // plan is both of them at once, and its row supplies both halves.
+    const creditAllowance = {
+      personal: planDetails?.aiCreditsPersonal ?? 0,
+      business: planDetails?.aiCreditsBusiness ?? 0,
+    };
+    const businessPlanId = safeUser.tenant?.businessPlanId;
+    if (businessPlanId && businessPlanId !== planDetails?.id) {
+      const businessPlan = await db.query.subscriptionPlans.findFirst({
+        where: eq(subscriptionPlans.id, businessPlanId),
+        columns: { aiCreditsBusiness: true },
+      });
+      creditAllowance.business = businessPlan?.aiCreditsBusiness ?? 0;
     }
 
     // Who to chase for a renewal. A member cannot pay — the lock screen has to
@@ -163,9 +206,19 @@ export async function GET(req: Request) {
      * by default instead of on.
      */
     const config = await db.query.systemConfigs.findFirst({
-      columns: { maxUploadBytes: true },
+      columns: { maxUploadBytes: true, maxScanFiles: true, maxScanPages: true, maxScanBytes: true },
     });
-    const platformConfig = config ? { maxUploadBytes: config.maxUploadBytes } : null;
+    const platformConfig = config
+      ? {
+          maxUploadBytes: config.maxUploadBytes,
+          maxScanFiles: config.maxScanFiles,
+          maxScanPages: config.maxScanPages,
+          maxScanBytes: config.maxScanBytes,
+        }
+      : null;
+    // Only the version of the app logo (0 = built-in), never the image: the shell
+    // appends it as `?v=` so a new upload shows on the next navigation.
+    const appLogoVersion = await loadAppLogoVersion();
 
     // Never expose secrets to the client: reset token / OTP hashes and the
     // tenant's Google Drive OAuth tokens.
@@ -206,9 +259,32 @@ export async function GET(req: Request) {
       ? []
       : await accessibleCompanies({ ...safeUser, isExpired: plan.isExpired } as any);
 
+    // The photo itself is never in this payload — only the URL to fetch it from,
+    // versioned by `updated_at` so a new upload is a new URL. Null = initials.
+    const avatarRow = await db.query.userAvatars.findFirst({
+      where: (a, { eq }) => eq(a.userId, safeUser.id),
+      columns: { updatedAt: true },
+    });
+
+    // Every tenant this person belongs to (0082), for the account switcher, and
+    // the invitations still waiting for an answer. Ids and names only.
+    const seats = await listSeats(
+      safeUser.identityId,
+      safeUser.id,
+      { whatsappEnabled: await isWhatsAppEnabled() },
+    );
+
     return NextResponse.json({
       success: true,
-      user: { ...safeUserClean, isExpired: plan.isExpired },
+      // Differs for every login, so the browser can tell a new one from a reload.
+      sessionIssuedAt: user.sessionIssuedAt ?? null,
+      memberships: seats.filter((s) => s.status === 'active'),
+      pendingInvites: seats.filter((s) => s.status === 'pending'),
+      user: {
+        ...safeUserClean,
+        isExpired: plan.isExpired,
+        avatarUrl: avatarRow ? avatarUrl(safeUser.id, avatarRow.updatedAt) : null,
+      },
       companies: companyList,
       isAmcLocked,
       planStatus: {
@@ -243,11 +319,20 @@ export async function GET(req: Request) {
         })),
         /** Every axis this tenant has is dead — the whole-account answer. */
         fullyLapsed: tenantFullyLapsed(safeUser.tenant),
+        /**
+         * The free trial (src/lib/trial.ts). `ended` narrows the lock to
+         * billing alone; `active` makes the expiry bar say "free trial".
+         */
+        trial: trialState(safeUser.tenant),
       },
-      planDetails,
+      // The meters describe ONE plan row, but a tenant's credits are two pools
+      // that may come from two plans (Personal + a separate Business). The
+      // allowance of each pool rides along so the meter can show both.
+      planDetails: planDetails ? { ...planDetails, creditAllowance } : planDetails,
       storageData,
       driveNeedsReconnect,
-      platformConfig
+      platformConfig,
+      appLogoVersion
     });
   } catch (error) {
     // See the note in auth/verify-otp: `details` was the raw throw message.

@@ -38,14 +38,14 @@ const nextConfig = {
   // "Expected to use Webpack bindings ... referencing the Turbopack bindings"
   // on every request. Keeping dev output separate makes that impossible.
   // NOTE: /opt/docsnx IS the live deployment — prod serves straight out of .next.
-  distDir: process.env.NODE_ENV === "development" ? ".next-dev" : ".next",
+  distDir: process.env.NODE_ENV === 'development' ? '.next-dev' : '.next',
   eslint: {
     ignoreDuringBuilds: true,
   },
   typescript: {
     ignoreBuildErrors: true,
   },
-  serverExternalPackages: ["openai", "@google/genai", "pdfkit", "fontkit"],
+  serverExternalPackages: ['openai', '@google/genai', 'pdfkit', 'fontkit'],
   // Uploaded files are referenced in the DB as `/uploads/<name>` but must only be
   // served through the authenticated, tenant-scoped handler. This lives in the
   // config rather than in middleware on purpose: a middleware
@@ -58,7 +58,7 @@ const nextConfig = {
   async rewrites() {
     return {
       beforeFiles: [
-        { source: "/uploads/:filename", destination: "/api/uploads/:filename" },
+        { source: '/uploads/:filename', destination: '/api/uploads/:filename' },
       ],
       afterFiles: [],
       fallback: [],
@@ -79,45 +79,31 @@ const nextConfig = {
    */
   async redirects() {
     return [
+      { source: '/emergency-contacts', destination: '/important-contacts', permanent: true },
       {
-        source: "/emergency-contacts",
-        destination: "/important-contacts",
+        source: '/business/:companyId/emergency-contacts',
+        destination: '/business/:companyId/important-contacts',
         permanent: true,
       },
       {
-        source: "/business/:companyId/emergency-contacts",
-        destination: "/business/:companyId/important-contacts",
+        source: '/api/emergency-contacts/:path*',
+        destination: '/api/important-contacts/:path*',
         permanent: true,
       },
-      {
-        source: "/api/emergency-contacts/:path*",
-        destination: "/api/important-contacts/:path*",
-        permanent: true,
-      },
-      {
-        source: "/api/emergency-contacts",
-        destination: "/api/important-contacts",
-        permanent: true,
-      },
+      { source: '/api/emergency-contacts', destination: '/api/important-contacts', permanent: true },
     ];
   },
   async headers() {
     return [
       {
-        source: "/(.*)",
+        source: '/(.*)',
         headers: [
-          { key: "X-Content-Type-Options", value: "nosniff" },
-          { key: "X-Frame-Options", value: "DENY" },
-          { key: "X-XSS-Protection", value: "1; mode=block" },
-          {
-            key: "Strict-Transport-Security",
-            value: "max-age=31536000; includeSubDomains",
-          },
-          { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
-          {
-            key: "Permissions-Policy",
-            value: "camera=(), microphone=(), geolocation=()",
-          },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'X-XSS-Protection', value: '1; mode=block' },
+          { key: 'Strict-Transport-Security', value: 'max-age=31536000; includeSubDomains' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' }
         ],
       },
       {
@@ -129,12 +115,9 @@ const nextConfig = {
         // between two builds — install, prompt, reload, get the old bytes back,
         // prompt again — which is exactly the update banner that never leaves.
         // `no-store` is the one directive Cloudflare will not cache through.
-        source: "/sw.js",
+        source: '/sw.js',
         headers: [
-          {
-            key: "Cache-Control",
-            value: "no-cache, no-store, must-revalidate",
-          },
+          { key: 'Cache-Control', value: 'no-cache, no-store, must-revalidate' },
         ],
       },
     ];
@@ -153,7 +136,6 @@ const withSerwist = withSerwistInit({
   // node-glob, which silently ignores `!`-prefixed patterns. Positive only.
   globPublicPatterns: [
     "favicon.ico",
-    "manifest.json",
     "apple-touch-icon.png",
     "icon-*.png",
     "brand/*",
@@ -170,7 +152,7 @@ export default (phase) => {
     if (missing.length > 0) {
       throw new Error(
         `Missing build-time env: ${missing.join(", ")}. NEXT_PUBLIC_* vars are ` +
-          `inlined at build; a build without them ships a broken client bundle.`,
+        `inlined at build; a build without them ships a broken client bundle.`
       );
     }
   }

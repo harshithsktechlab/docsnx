@@ -20,7 +20,8 @@ import {
   Save,
   FileDown,
   Sparkles,
-  UploadCloud
+  UploadCloud,
+  Camera
 } from 'lucide-react';
 import { shareRecord, printRecord, downloadRecord, shareRecords, printRecords, getFileUrl, warmShare } from '@/lib/sharePrintHelper';
 import { reportShareResult } from '@/lib/shareToast';
@@ -32,6 +33,9 @@ import { Card, CardHeader } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import OthersLabelInput from '@/app/components/OthersLabelInput';
+import ClientDocPanel from '@/app/components/clients/ClientDocPanel';
+import { docCategoryName, docColors, docTaxonomyLabel } from '@/lib/records/documentRowFormat';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
@@ -39,39 +43,50 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from '@
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
 import { useSearchParams, useRouter } from 'next/navigation';
-import { DataTable, parseFilterValues } from '@/components/ui/data-table';
+import { DataTable, parseFilterValues, isInteractiveTarget } from '@/components/ui/data-table';
+import DocumentDetailPanel from '@/components/records/DocumentDetailPanel';
+import { formatBytes } from '@/components/records/FilePreviewPane';
 import RowActionsMenu from '@/components/ui/row-actions-menu';
-import { MODULE_COLORS, DEFAULT_MODULE_COLOR } from '@/lib/documentCategories';
 import HolderSelect, {
-  ALL_MEMBERS, holderValue, unmatchedHolderError, HOLDER_REQUIRED_MESSAGE,
+  holderValues, unmatchedHolderError, HOLDER_REQUIRED_MESSAGE,
 } from '@/app/components/HolderSelect';
-import { holderRequired, holderForWrite } from '@/lib/records/holderScope';
+import { holderRequired, holdersForWrite } from '@/lib/records/holderScope';
 import { describeFieldErrors } from '@/lib/records/fieldValidation';
 import { docField, docCustomFields } from '@/lib/records/docFieldsClient';
-import { resolveAutofillOutcome } from '@/lib/records/autofillOutcome';
-import { autoReadFor } from '@/lib/records/autoReadOnPick';
+import {
+  mismatchAcceptedMessage, mismatchDeclinedMessage,
+  needsPdfPassword, PDF_PASSWORD_INCORRECT, PDF_PASSWORD_SKIPPED_MESSAGE, resolveAutofillOutcome,
+} from '@/lib/records/autofillOutcome';
+import { autoReadFor, autoReadKey } from '@/lib/records/autoReadOnPick';
 import { decidePendingAutofill } from '@/lib/records/pendingAutofillDecision';
 import CategorySelect from '@/app/components/CategorySelect';
 import CategoryFieldInputs, {
   CustomFieldRows, LinkedCardRows, TITLE_KEY,
 } from '@/app/components/CategoryFieldInputs';
+import { subCategoryTitle, withoutReadTitle } from '@/lib/records/autoTitle';
 import { LINKED_CARDS_KEY } from '@/lib/records/linkedCards';
 import useCategoryFields from '@/app/components/useCategoryFields';
 import { usePermittedCategories } from '@/lib/usePermittedCategories';
 import DuplicateResolveDialog from '@/components/records/DuplicateResolveDialog';
+import CategoryMismatchDialog from '@/components/records/CategoryMismatchDialog';
 import FilePreviewPane from '@/components/records/FilePreviewPane';
 import {
   UPLOAD_ACCEPT_ATTRIBUTE,
   UPLOAD_ACCEPT_LABEL,
   isGenericFileName,
+  isMachineFileName,
 } from '@/lib/records/uploadTypes';
 import { prepareUploadFile } from '@/lib/records/fileSnapshot';
 import { postUpload, uploadErrorMessage } from '@/lib/records/uploadRequest';
+import SavingProgress, { useInlineProgressFor } from '@/components/SavingProgress';
+import { startSaveJob, useSaveJob } from '@/lib/saveProgress';
 import PageContainer from '@/app/components/PageContainer';
-import MobileActionFab from '@/app/components/MobileActionFab';
+import MultiPageCapture from '@/app/components/MultiPageCapture';
+import { stashPendingFiles, takePendingFiles, takePendingHint, pendingFileCount, onPendingFiles } from '@/lib/pendingUpload';
 import { apiDownload } from '@/lib/net/apiRequest';
+import { applyRotation, fromWorkspaceApi } from '@/lib/records/applyRotation';
 import { useWorkspaceApi, withCompany } from '@/lib/net/useWorkspaceApi';
-import { belongsToWorkspace } from '@/lib/documentCategories';
+import { acceptsCustomLabel, belongsToWorkspace, isCatchAll } from '@/lib/documentCategories';
 import { utilityNavPath } from '@/lib/moduleRegistry';
 import { toastApiError } from '@/lib/net/toastApiError';
 
@@ -89,7 +104,18 @@ import { toastApiError } from '@/lib/net/toastApiError';
  * scrolling box is laid out in its overflow area and scrolls off the top with
  * it, so there the overlay is `fixed` and stays put over the dialog.
  */
-function ProcessingOverlay({ title, message, position = 'absolute inset-0 z-20 rounded-xl' }) {
+function ProcessingOverlay({ title, message, job = null, position = 'absolute inset-0 z-20 rounded-xl' }) {
+  // A tracked save shows the real bar and the rotating reassurance; the plain
+  // spinner-and-sentence remains for anything without a job.
+  if (job) {
+    return (
+      <div className={`${position} bg-background/80 backdrop-blur-sm flex flex-col items-center justify-center p-6`}>
+        <div className="sticky top-24 flex w-full justify-center">
+          <SavingProgress job={job} variant="overlay" title={title} />
+        </div>
+      </div>
+    );
+  }
   return (
     <div className={`${position} bg-background/80 backdrop-blur-sm flex flex-col items-center justify-center p-6`}>
       {/* Sticky, because the add form is taller than a phone screen and Save
@@ -118,6 +144,12 @@ export default function DocumentsPage() {
   const [initialLoad, setInitialLoad] = useState(true);
   const [error, setError] = useState('');
   const [previewDoc, setPreviewDoc] = useState(null);
+  /**
+   * The row whose detail panel is open (a click on a row's name). Held as the
+   * row object rather than an id so the panel can open before — and survive —
+   * a list refetch; the effect below swaps in the fresh row after each one.
+   */
+  const [detailDoc, setDetailDoc] = useState(null);
   /**
    * The signed-in member, for `clientCan`.
    *
@@ -177,6 +209,10 @@ export default function DocumentsPage() {
   // button away. Several documents are /documents/bulk-scan's job; this form is
   // the single-document path and keeps everything that only works for one.
   const [file, setFile] = useState(null);
+  // Pages in `file` when it is a camera scan combined into one PDF — shown on
+  // the file row, since the generic `scan.pdf` name says nothing.
+  const [capturedPages, setCapturedPages] = useState(0);
+  const captureRef = useRef(null);
   /** A refused file type, shown against the dropzone. */
   const [fileError, setFileError] = useState('');
   /** A file is being dragged over the dropzone, so it lights up. */
@@ -190,7 +226,9 @@ export default function DocumentsPage() {
   // away in the dropdown. The EDIT form is unchanged: there a stored null
   // genuinely means all members, and demanding a re-choice would reassign
   // records on save.
-  const [holderId, setHolderId] = useState('');
+  // Several members may share a document (a marriage certificate, a family
+  // policy): `null` is untouched, `[]` All members, else the chosen ids.
+  const [holderIds, setHolderIds] = useState(null);
   /** Red under the picker: nothing chosen, or a scanned name that matched nobody. */
   const [holderError, setHolderError] = useState('');
   /**
@@ -199,6 +237,53 @@ export default function DocumentsPage() {
    * member exists.
    */
   const [holderNameFromScan, setHolderNameFromScan] = useState('');
+  /** Company workspace: the scanned name is nobody here and "Belongs to" is unanswered. */
+  const [holderNeedsChoice, setHolderNeedsChoice] = useState(false);
+  /**
+   * The last title a scan gave this document — "PAN Card - Ravi Kumar" — so a
+   * later scan, or a change of sub-category, may replace it. A title seeded
+   * from the file's name counts as one too: it is a placeholder until the scan
+   * names the document. Only a TYPED title is left alone.
+   */
+  const autoTitleRef = useRef('');
+  /**
+   * Client Documents. Set only when the read of the CURRENT file says it belongs to
+   * one of the company's clients (or is a personal document with no client chosen):
+   * `{ json, file }`. Then the lower half of the form is the client panel. Null for
+   * every other document — the form is exactly what it always was.
+   */
+  const [clientDoc, setClientDoc] = useState(null);
+  /** The reviewer chose "Own company": read the file again with no client matching. */
+  const skipOwnerRef = useRef(false);
+  // A different file (or none) makes the panel's read stale: it described the last one.
+  useEffect(() => {
+    setClientDoc((current) => (current && current.file !== file ? null : current));
+  }, [file]);
+  /** The holder the last scan read, so a new sub-category can re-name it. */
+  const scanHolderRef = useRef('');
+  /** The scan's distinguishing detail ("HDFC Bank Oct 2025"), kept for the same reason. */
+  const scanDetailRef = useRef('');
+  /**
+   * Words the last scan read off a file, for the keyword index — posted back
+   * as `searchText` with the save. Keyed by the File it was read from, so a
+   * different attachment never carries another document's words.
+   */
+  const scanSearchTextRef = useRef({ file: null, text: '' });
+  /**
+   * tenant_ai_usages ids the AI reads of a file wrote, posted with the save so
+   * the AI cost is attributed to the record created. Keyed by File like the
+   * search text, but ACCUMULATED: every read of the same file was billed.
+   */
+  const scanUsageRef = useRef({ file: null, ids: [] });
+  const rememberScanText = (scannedFile, json) => {
+    scanSearchTextRef.current = {
+      file: scannedFile,
+      text: typeof json?.searchText === 'string' ? json.searchText : '',
+    };
+    const fresh = Array.isArray(json?.usageIds) ? json.usageIds : [];
+    const kept = scanUsageRef.current.file === scannedFile ? scanUsageRef.current.ids : [];
+    scanUsageRef.current = { file: scannedFile, ids: [...new Set([...kept, ...fresh])] };
+  };
 
   // Master category list — the 82 seeded rows plus Uncategorized, identical for
   // every tenant. There are no custom categories; adding one means editing
@@ -235,9 +320,54 @@ export default function DocumentsPage() {
    * missing, instead of leaving a second button for them to find.
    */
   const [scanNeedsCategory, setScanNeedsCategory] = useState(false);
+  /**
+   * The AI read the document and says it is NOT what the user filed it as — the
+   * `mismatch` object from the autofill route, or null. The dialog it opens is
+   * answered with Yes (use the AI's category) or No (that module's Other).
+   */
+  const [categoryMismatch, setCategoryMismatch] = useState(null);
+  /**
+   * The (file, category) pair the classifier has ALREADY weighed in on, so the
+   * read that follows does not ask it again. Set before the re-read that the
+   * user's answer — or their pick after an unplaced classify — starts.
+   */
+  const categoryCheckedRef = useRef('');
+  /**
+   * The password prompt for a locked PDF — bank statements usually are.
+   * `retry` re-runs the read that was refused; `incorrect` says the last
+   * password was wrong. null while closed.
+   */
+  const [pdfPrompt, setPdfPrompt] = useState(null);
+  const [pdfPasswordInput, setPdfPasswordInput] = useState('');
+  /**
+   * The password that opened a PDF, held against the File it opened so a
+   * different file never inherits it. Kept for the session of this upload only
+   * — the category-pick re-read needs it too — and never stored or sent with
+   * the save.
+   */
+  const pdfPasswordRef = useRef({ file: null, password: '' });
+  /** `{ id, file }` while the form holds an attachment sent by Email Sync. */
+  const emailUploadRef = useRef(null);
+  /** That attachment, until its automatic scan has been started. */
+  const [emailScanFile, setEmailScanFile] = useState(null);
   /** The OCR picked the holder, so the field says so rather than looking chosen. */
   const [holderFromScan, setHolderFromScan] = useState(false);
   const [uploading, setUploading] = useState(false);
+  /**
+   * The save's progress lives in a module-level store (src/lib/saveProgress.ts),
+   * not in this page's state: leaving the page does not stop the upload, so the
+   * progress has to outlive it. `mountedRef` says whether the person is still
+   * here to be told by the form itself.
+   */
+  const [saveJobId, setSaveJobId] = useState(null);
+  const saveJob = useSaveJob(saveJobId);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  // This page draws its own bar while uploading; the floating card sits out.
+  useInlineProgressFor('single', saveJob?.state === 'running');
   /**
    * How much of the file has gone out, or -1 before the first progress event.
    *
@@ -261,6 +391,10 @@ export default function DocumentsPage() {
   // Edit state
   const [editingDoc, setEditingDoc] = useState(null);
   const [editCategoryId, setEditCategoryId] = useState('');
+  // The member's label under Others (0068), for both forms. Sent only while
+  // the chosen category is a catch-all; the server drops it anywhere else.
+  const [uploadLabel, setUploadLabel] = useState('');
+  const [editLabel, setEditLabel] = useState('');
   const [editFile, setEditFile] = useState(null);
   const [editSaving, setEditSaving] = useState(false);
   // The modal opens immediately and fills in once the reveal GET lands, so
@@ -268,7 +402,7 @@ export default function DocumentsPage() {
   // "not loaded yet" would be saved as an empty value.
   const [editLoading, setEditLoading] = useState(false);
   const [editError, setEditError] = useState('');
-  const [editHolderId, setEditHolderId] = useState(ALL_MEMBERS);
+  const [editHolderIds, setEditHolderIds] = useState([]);
 
   const fetchDocuments = async () => {
     setLoading(true);
@@ -403,6 +537,11 @@ export default function DocumentsPage() {
     () => categoryOptions.find((c) => c.id === categoryId) ?? null,
     [categoryOptions, categoryId],
   );
+  /** The edit modal's chosen category is an "Other" — show and send its label. */
+  const editTakesLabel = useMemo(
+    () => acceptsCustomLabel(categoryOptions.find((c) => c.id === editCategoryId)),
+    [categoryOptions, editCategoryId],
+  );
   /**
    * ╔══════════════════════════════════════════════════════════════════════╗
    * ║  THE FIELDS THIS PAGE ASKS FOR ARE NOT WRITTEN HERE                  ║
@@ -452,16 +591,39 @@ export default function DocumentsPage() {
    * point of naming it is that the user can add that member, or pick the right
    * one, while they are still looking at the document.
    */
+  /**
+   * Name the document after its sub-category and holder — never the heading
+   * printed at the top of the page, which is what the read used to copy. Only
+   * over a blank title or one this function wrote itself.
+   */
+  const applyAutoTitle = (title) => {
+    const next = String(title ?? '').trim();
+    if (!next) return;
+    const current = String(uploadFields.values[TITLE_KEY] ?? '').trim();
+    if (current && current !== autoTitleRef.current) return;
+    autoTitleRef.current = next;
+    if (current !== next) uploadFields.setValue(TITLE_KEY, next);
+  };
+
+  // A different sub-category re-names a document the scan named — "PAN Card -
+  // Ravi Kumar" picked as an Aadhaar becomes "Aadhaar Card - Ravi Kumar" — even
+  // before the re-read the pick triggers comes back. A typed title is kept.
+  useEffect(() => {
+    if (editingDoc || !autoTitleRef.current || !uploadCategory?.documentName) return;
+    applyAutoTitle(subCategoryTitle(uploadCategory.documentName, scanHolderRef.current, scanDetailRef.current));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [uploadCategory?.id]);
+
   const applyScannedHolder = (json) => {
     if (json.holderId) {
-      setHolderId(holderValue(json.holderId));
+      setHolderIds([json.holderId]);
       setHolderFromScan(true);
       setHolderError('');
       setHolderNameFromScan('');
       return;
     }
     // Never over a choice the user has already made.
-    if (holderId) return;
+    if (holderIds != null) return;
     // In a company an unmatched name is not an error — the record belongs to
     // the company unless a member is picked. The picker says what the document
     // read and offers "Use as company name" / "Add as member" instead.
@@ -490,12 +652,70 @@ export default function DocumentsPage() {
    * nowhere — and what makes the super admin's Field Configuration mean
    * something here.
    */
+  const pdfPasswordFor = (f) => (
+    f && pdfPasswordRef.current.file === f ? pdfPasswordRef.current.password : ''
+  );
+
+  /** Open the password prompt when the route says the PDF is locked. */
+  const askForPdfPassword = (json, retry) => {
+    if (!needsPdfPassword(json)) return false;
+    setPdfPasswordInput('');
+    setPdfPrompt({ incorrect: json.errorCode === PDF_PASSWORD_INCORRECT, retry });
+    setAiError('');
+    setAiMessage('');
+    return true;
+  };
+
+  const submitPdfPassword = (e) => {
+    e?.preventDefault?.();
+    if (!pdfPrompt || !pdfPasswordInput) return;
+    const selectedFile = editingDoc ? editFile : file;
+    pdfPasswordRef.current = { file: selectedFile, password: pdfPasswordInput };
+    const { retry } = pdfPrompt;
+    setPdfPrompt(null);
+    setPdfPasswordInput('');
+    retry();
+  };
+
+  /**
+   * A read that ended without a category still files the document: Others,
+   * when nothing is chosen yet and the picker offers it. Changeable like any
+   * other pick. Never on the edit modal — that record already has a category.
+   */
+  const selectOthersIfBlank = () => {
+    if (editingDoc || categoryId) return;
+    const others = categoryOptions.find((c) => isCatchAll(c));
+    if (others) setCategoryId(others.id);
+  };
+
+  /** Closed without a password: filed under Others, every field editable. */
+  const skipPdfPassword = () => {
+    setPdfPrompt(null);
+    setPdfPasswordInput('');
+    setAiMessage('');
+    setAiError(PDF_PASSWORD_SKIPPED_MESSAGE);
+    selectOthersIfBlank();
+  };
+
   const runCategoryAutofill = async (selectedFile, categoryRef, fieldsApi) => {
     if (!categoryRef?.moduleKey || !categoryRef?.documentKey) return;
     setAiMessage('Reading this document against the category\u2019s fields...');
     try {
       const body = new FormData();
       body.append('file', selectedFile);
+      // Editing: the record exists, so the server links the read to it now.
+      if (editingDoc?.id) body.append('recordId', editingDoc.id);
+      const pdfPassword = pdfPasswordFor(selectedFile);
+      if (pdfPassword) body.append('pdfPassword', pdfPassword);
+      // Ask the server to check the document really is this category before it
+      // spends a field read on it. Never on an edit — that record's category is
+      // not re-filed behind the user's back — and not twice for the same pick.
+      if (!editingDoc) {
+        body.append('checkCategory', '1');
+        if (categoryRef.id && categoryCheckedRef.current === autoReadKey(selectedFile, categoryRef)) {
+          body.append('skipCategoryCheck', '1');
+        }
+      }
       // `postUpload`: this posts a file, so a 413 from nginx is on the table
       // and the AI wait can outrun any short client timeout.
       //
@@ -513,6 +733,11 @@ export default function DocumentsPage() {
       }
       const res = { ok: upload.ok, status: upload.status };
       const json = upload.json;
+      if (askForPdfPassword(json, () => {
+        setAiScanning(true);
+        return runCategoryAutofill(selectedFile, categoryRef, fieldsApi)
+          .finally(() => setAiScanning(false));
+      })) return;
       if (!res.ok || !json.success) {
         // Advisory, never blocking — the fields stay editable and the document
         // is still savable by hand. A member with `edit` but not `add` is
@@ -523,11 +748,33 @@ export default function DocumentsPage() {
         return;
       }
 
+      // ── "This is not what you filed it as" ───────────────────────────────
+      // No fields came back — the server did not spend the read. The holder is
+      // true whatever the category turns out to be; the title names the AI's
+      // category, so it waits for the answer (a Yes re-reads and names it).
+      if (json.mismatch) {
+        rememberScanText(selectedFile, json);
+        scanHolderRef.current = json.holderName || '';
+        applyScannedHolder(json);
+        setAiMessage('');
+        setCategoryMismatch(json.mismatch);
+        return;
+      }
+
       // Blanks and earlier AI answers only. On the EDIT modal that means the
       // record's own stored values are never overwritten by a re-read — they
       // are reviewed values, which deserve more protection than typing, not
       // less.
-      const applied = fieldsApi.applyAutofill(json.fields);
+      // `document_title` dropped even if a route still sends it: the read
+      // copies the page heading into it. The add form takes `json.title`
+      // (sub-category + holder) instead; the edit modal keeps its stored title.
+      const applied = fieldsApi.applyAutofill(withoutReadTitle(json.fields));
+      rememberScanText(selectedFile, json);
+      if (!editingDoc) {
+        scanHolderRef.current = json.holderName || '';
+        scanDetailRef.current = json.titleDetail || '';
+        applyAutoTitle(json.title || subCategoryTitle(categoryRef.documentName, json.holderName, json.titleDetail));
+      }
 
       // The route answers with the member it read off the document, exactly as
       // the classify route does — and this was the one caller that threw it
@@ -634,6 +881,9 @@ export default function DocumentsPage() {
     setScanNeedsCategory(false);
     setAiScanning(true);
     setAiError('');
+    // The classify pass (or the user's answer to the mismatch dialog) already
+    // chose this category: do not ask the classifier a second time.
+    categoryCheckedRef.current = key;
     runCategoryAutofill(file, uploadCategory, uploadFields)
       .finally(() => setAiScanning(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -670,6 +920,8 @@ export default function DocumentsPage() {
       pendingCategoryId: pendingAutofill?.categoryId ?? '',
       specSettled,
     });
+    // TEMP [autofill-debug]
+    if (pendingAutofill) console.log('[autofill-debug] pending effect decision', decision, { specSettled, fieldCount: uploadFields.fields.length, job: pendingAutofill });
     if (decision === 'wait') return;
 
     const job = pendingAutofill;
@@ -705,7 +957,7 @@ export default function DocumentsPage() {
       return;
     }
 
-    const applied = uploadFields.applyAutofill(job.fields);
+    const applied = uploadFields.applyAutofill(withoutReadTitle(job.fields));
     const truncated = job.pagesTotal > job.pagesRead
       ? ` Read the first ${job.pagesRead} of ${job.pagesTotal} pages.`
       : '';
@@ -736,6 +988,36 @@ export default function DocumentsPage() {
     }, 15000);
     return () => clearTimeout(timer);
   }, [pendingAutofill]);
+
+  /**
+   * YES — the AI's category. Selecting it is the whole job: `scanNeedsCategory`
+   * re-arms the pick-triggered read above, which reads the file against the new
+   * category once its spec has arrived (and skips the classify, see
+   * `categoryCheckedRef`).
+   */
+  const acceptCategoryMismatch = () => {
+    const found = categoryMismatch?.detected;
+    setCategoryMismatch(null);
+    if (!found?.id) return;
+    setAiError('');
+    setAiMessage(mismatchAcceptedMessage(found));
+    setScanNeedsCategory(true);
+    setCategoryId(found.id);
+  };
+
+  /**
+   * NO — the user's module, filed under its Other. Nothing is read: Other has
+   * no fields worth guessing at, and the label input is how the user says what
+   * it is.
+   */
+  const declineCategoryMismatch = () => {
+    const other = categoryMismatch?.otherCategory;
+    setCategoryMismatch(null);
+    if (!other?.id) return;
+    setAiError('');
+    setAiMessage(mismatchDeclinedMessage(other));
+    setCategoryId(other.id);
+  };
 
   const handleAiScan = async () => {
     const selectedFile = editingDoc ? editFile : file;
@@ -773,6 +1055,10 @@ export default function DocumentsPage() {
     try {
       const formData = new FormData();
       formData.append('file', selectedFile);
+      if (editingDoc?.id) formData.append('recordId', editingDoc.id);
+      const pdfPassword = pdfPasswordFor(selectedFile);
+      if (pdfPassword) formData.append('pdfPassword', pdfPassword);
+      if (skipOwnerRef.current) { formData.append('skipOwner', '1'); skipOwnerRef.current = false; }
 
       // ONE request: it classifies AND reads the fields, off one upload and one
       // rasterisation. This used to be `/api/ai/scan` followed by a second
@@ -785,9 +1071,27 @@ export default function DocumentsPage() {
       if (!upload.ok && (upload.kind !== 'http' || !upload.json)) {
         setAiError(uploadErrorMessage(upload, 'document'));
         setAiMessage('');
+        selectOthersIfBlank();
         return;
       }
       const json = upload.json;
+
+      // A locked PDF: ask for its password, then run this same read again.
+      if (askForPdfPassword(json, () => handleAiScan())) return;
+      rememberScanText(selectedFile, json);
+
+      // A CLIENT's document: the company ticked client document types, and the read
+      // matched the owner to one of its clients (or to none, for a personal
+      // document). The panel takes over from here. Never for the company's own
+      // documents — those fall through to the ordinary outcome below, untouched.
+      if (json?.success && json.category && json.clientOwner?.proposal
+        && json.clientOwner.proposal.owner !== 'own') {
+        setClientDoc({ json, file: selectedFile });
+        setAiError('');
+        setAiMessage('');
+        setHasScanned(true);
+        return;
+      }
 
       /**
        * ╔══════════════════════════════════════════════════════════════════╗
@@ -816,9 +1120,14 @@ export default function DocumentsPage() {
       // to: a document the user has to file by hand still names itself and
       // still names a person. The title is a spec field like any other, so it
       // goes in through the same door — and only if nothing is typed there.
-      if (outcome.title && !String(uploadFields.values[TITLE_KEY] ?? '').trim()) {
-        uploadFields.setValue(TITLE_KEY, outcome.title);
-      }
+      // Named after the sub-category it was filed under and the person it
+      // belongs to (the route builds it); only the classifier's own name when
+      // it could not place the document.
+      // TEMP [autofill-debug]
+      console.log('[autofill-debug] /api/documents/autofill answered', { kind: outcome.kind, fields: outcome.fields, holder: outcome.holderName, json });
+      scanHolderRef.current = outcome.holderName || '';
+      scanDetailRef.current = json.titleDetail || '';
+      applyAutoTitle(outcome.title);
       if (outcome.kind !== 'failed') applyScannedHolder(outcome);
 
       if (outcome.kind === 'apply') {
@@ -853,6 +1162,10 @@ export default function DocumentsPage() {
       // now picks, the effect above reads the file against it. Armed for every
       // non-apply outcome, `failed` included — a model call that fell over is
       // worth retrying against a category the user has since named.
+      // An unclassified document starts in Others when the picker offers it —
+      // saveable as it is, and still re-read against whatever the user picks
+      // instead (autoReadFor never reads against the catch-all itself).
+      if (outcome.fallbackCategoryId) setCategoryId(outcome.fallbackCategoryId);
       setScanNeedsCategory(true);
       setAiError(outcome.message);
       setAiMessage('');
@@ -888,23 +1201,40 @@ export default function DocumentsPage() {
    * while the grant is fresh, or fails HERE with a message that names the file
    * and what to do about it.
    */
-  const handleFileChange = async (e) => {
+  const handleFileChange = (e) => {
     const picked = Array.from(e.target.files || []);
     // Reset the input so re-picking the SAME file after removing it still fires
     // a change event — otherwise the control looks dead on the second try.
     // Synchronous, before any await: clearing `value` discards `files`.
     e.target.value = '';
+    attachPickedFiles(picked);
+  };
+
+  /**
+   * The form's own picker, its dropzone, and the one Upload button (header or
+   * the bottom nav's `+`, via `takePendingFiles`) all land here.
+   */
+  const attachPickedFiles = async (picked) => {
     if (picked.length === 0) return;
+
+    // Several files is Power Scan's job — hand them ALL over rather than keep
+    // the first and make the user pick the rest again over there.
+    if (picked.length > 1) {
+      router.push(utilityNavPath('/documents/bulk-scan', companyId));
+      stashPendingFiles(picked);
+      return;
+    }
 
     const result = await prepareUploadFile(picked[0]);
     if (!result.ok) {
       setFileError(result.error);
-      return;
+      return false;
     }
     const chosen = result.file;
 
     setFileError('');
     setFile(chosen);
+    setCapturedPages(0);
     // A new file invalidates whatever the last one's scan filled in — including
     // the complaint that its name matched nobody, and any pending auto-read
     // armed for the file being replaced.
@@ -921,25 +1251,80 @@ export default function DocumentsPage() {
     //
     // Not from a name the phone made up: every iOS Photos pick is `image.jpeg`,
     // and seeding "image" as the title made the SECOND photo a title clash with
-    // the first. Left blank, the user or the scan names it.
-    if (!String(uploadFields.values[TITLE_KEY] ?? '').trim() && !isGenericFileName(chosen.name)) {
-      uploadFields.setValue(
-        TITLE_KEY,
-        chosen.name.substring(0, chosen.name.lastIndexOf('.')) || chosen.name,
-      );
+    // the first. Nor from `WhatsApp Image 2026-10-12 at 10.15.32` or a bank
+    // portal's `AccountStatement_151020261914`, which say nothing either. Left
+    // blank, the user or the scan names it.
+    //
+    // A real filename is seeded as an AUTO title, so the scan's name replaces
+    // it; it used to count as typed and block the scan's name for good.
+    if (!String(uploadFields.values[TITLE_KEY] ?? '').trim() && !isMachineFileName(chosen.name)) {
+      const seeded = chosen.name.substring(0, chosen.name.lastIndexOf('.')) || chosen.name;
+      autoTitleRef.current = seeded.trim();
+      uploadFields.setValue(TITLE_KEY, seeded);
     }
+    return chosen;
+  };
 
-    // Several files is Power Scan's job, and it is one click away — so keep the
-    // first and say where the rest belong, rather than silently discarding them.
-    if (picked.length > 1) {
-      toast('One document at a time here — kept the first.', {
-        description: `${picked.length - 1} more not attached. Power Scan reads them all at once.`,
-        action: {
-          label: 'Power Scan',
-          onClick: () => router.push(utilityNavPath('/documents/bulk-scan', companyId)),
-        },
-      });
+  // Files picked with the one Upload button on another page (or on this one,
+  // already mounted) arrive here. Only a single file is ours to take — several
+  // were routed to Power Scan and are left for it.
+  // Rebuilt every render so it calls this render's helpers, not the first's.
+  const addFormRef = useRef(null);
+  const receivePendingRef = useRef(null);
+  receivePendingRef.current = async () => {
+    if (pendingFileCount() !== 1) return;
+    const picked = takePendingFiles();
+    // Sent from a category page whose user has already answered "this does not
+    // look like a <that>": the category is chosen for them.
+    const hint = takePendingHint();
+    // No reset: the same as re-picking in the form's own dropzone.
+    setShowAddForm(true);
+    const attached = attachPickedFiles(picked);
+    if (hint?.emailCandidateId) {
+      const chosen = await attached;
+      if (!chosen) return;
+      emailUploadRef.current = { id: hint.emailCandidateId, file: chosen };
+      setEmailScanFile(chosen);
     }
+    if (hint?.categoryId) {
+      // After the attach, which disarms any read waiting on the PREVIOUS file.
+      // A file the form refused (wrong type, too big) has nothing to file.
+      if ((await attached) === false) return;
+      setCategoryId(hint.categoryId);
+      // The same re-arm the in-page Yes uses: the effect that owns the read
+      // starts it once the file, the category and its spec are all in hand.
+      if (hint.read) setScanNeedsCategory(true);
+    }
+    requestAnimationFrame(() =>
+      addFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+    );
+  };
+  useEffect(() => {
+    receivePendingRef.current();
+    return onPendingFiles(() => receivePendingRef.current());
+  }, []);
+
+  // A locked attachment sent over by Email Sync: start the scan once, so the
+  // password prompt opens without a second click. Waits for the categories —
+  // the scan's answer is matched against them.
+  useEffect(() => {
+    if (!emailScanFile || file !== emailScanFile || !categoriesLoaded || aiScanning) return;
+    setEmailScanFile(null);
+    handleAiScan();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [emailScanFile, file, categoriesLoaded, aiScanning]);
+
+  /** The saved file came from the mailbox: take it off the Email Sync list. */
+  const settleEmailUpload = (saved) => {
+    const from = emailUploadRef.current;
+    if (!from || from.file !== saved) return;
+    emailUploadRef.current = null;
+    fetch('/api/email-sync/imported', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: [from.id] }),
+    }).then(() => window.dispatchEvent(new Event('docsnx:email-sync-changed'))).catch(() => {});
   };
 
   /**
@@ -1001,8 +1386,15 @@ export default function DocumentsPage() {
     // `onChange`, so `holderId` stays '' however long the user looks at it —
     // and this refused every business upload with a message pointing at a
     // control that had already answered it.
-    if (holderRequired(companyId) && !holderId) {
+    if (holderRequired(companyId) && holderIds == null) {
       setHolderError(HOLDER_REQUIRED_MESSAGE);
+      setFormError('Please choose who this document belongs to.');
+      return;
+    }
+    // A company workspace defaults to the company — except when the scan read a
+    // name that is neither the company's nor a member's. Then the picker has no
+    // default (see HolderSelect `needsChoice`) and the answer is owed.
+    if (companyId && holderNeedsChoice && holderIds == null) {
       setFormError('Please choose who this document belongs to.');
       return;
     }
@@ -1082,21 +1474,41 @@ export default function DocumentsPage() {
 
     setUploading(true);
     setFormError('');
+    const job = startSaveJob({ kind: 'single', title: name || 'Your document' });
+    setSaveJobId(job.id);
+    // Still here: the form shows the outcome itself (toast / inline error), so
+    // the job is dropped. Gone: the job IS the outcome, left for the floating
+    // card to report.
+    let jobSettled = false;
+    const settleJob = (ok, message) => {
+      jobSettled = true;
+      if (mountedRef.current) job.discard();
+      else if (ok) job.succeed({ summary: message || '' });
+      else job.fail(message || 'Upload failed');
+    };
 
     const formData = new FormData();
     // `files` is the plural field the route reads — it stays the shared write
     // path for every module, so the field name is its contract, not a count.
     // One uploaded file becomes one record, and its pages become that record's.
     if (file) formData.append('files', file);
+    if (file && scanSearchTextRef.current.file === file && scanSearchTextRef.current.text) {
+      formData.append('searchText', scanSearchTextRef.current.text);
+    }
+    if (file && scanUsageRef.current.file === file && scanUsageRef.current.ids.length > 0) {
+      formData.append('aiUsageIds', JSON.stringify(scanUsageRef.current.ids));
+    }
     formData.append('title', name);
     formData.append('categoryId', categoryId);
+    if (acceptsCustomLabel(uploadCategory)) formData.append('customSubcategory', uploadLabel);
     // Appended only where a member can own the record. `holderForWrite` answers
     // undefined in a company workspace, and OMITTING the key is not the same as
     // sending '': `holderFrom` keeps the two apart so `resolveHolder` can fall
     // back to the module default rather than reading an empty string as an
     // explicit "All members" and setting is_global on every business row.
-    const uploadHolder = holderForWrite(companyId, holderId);
-    if (uploadHolder !== undefined) formData.append('holderId', uploadHolder);
+    const uploadHolder = holdersForWrite(companyId, holderIds);
+    if (uploadHolder.holderId !== undefined) formData.append('holderId', uploadHolder.holderId);
+    if (uploadHolder.holderIds) formData.append('holderIds', JSON.stringify(uploadHolder.holderIds));
 
     // Taxonomy-keyed, because the inputs above were rendered from this
     // category's spec. The flag is what tells the route to treat that spec as
@@ -1130,13 +1542,16 @@ export default function DocumentsPage() {
        * survives to the branches that need it.
        */
       const outcome = await postUpload(scoped('/api/documents'), formData, {
-        onUploadProgress: (percent) => setUploadPercent(percent),
+        onUploadProgress: (percent) => { setUploadPercent(percent); job.setPercent(percent); },
+        onUploadComplete: () => job.setWaiting(),
       });
 
       // The transport itself failed — no response at all, or one that was not
       // JSON. `uploadErrorMessage` names which of the four it was.
       if (!outcome.ok && (outcome.kind !== 'http' || !outcome.json)) {
-        setFormError(uploadErrorMessage(outcome, 'document'));
+        const message = uploadErrorMessage(outcome, 'document');
+        setFormError(message);
+        settleJob(false, message);
         return;
       }
 
@@ -1156,6 +1571,9 @@ export default function DocumentsPage() {
         setDuplicateDoc({ ...json, existingTitle: json.existingTitle || name });
         setShowDuplicateModal(true);
         awaitingAnswer = true;
+        // A question for the person, not an outcome: nothing to report.
+        job.discard();
+        jobSettled = true;
         return;
       }
 
@@ -1174,6 +1592,8 @@ export default function DocumentsPage() {
           });
           setShowDuplicateModal(true);
           awaitingAnswer = true;
+          job.discard();
+          jobSettled = true;
           return;
         }
 
@@ -1184,6 +1604,8 @@ export default function DocumentsPage() {
             ? `Saved as “${json.document?.title || name}”`
             : answer === 'replace' ? 'Document replaced' : 'Document uploaded',
         );
+        settleJob(true, 'Your document is in the vault.');
+        settleEmailUpload(file);
         closeAddForm();
         fetchDocuments();
       } else if (!toastStorageError(res, json)) {
@@ -1191,6 +1613,7 @@ export default function DocumentsPage() {
         // rendered its messages from the same spec these inputs came from.
         if (json.fieldErrors) uploadFields.showErrors(json.fieldErrors);
         setFormError(json.error || 'Upload failed');
+        settleJob(false, json.error || 'Upload failed');
       }
     } catch (err) {
       // Anything left is a bug in this handler rather than a transport failure
@@ -1198,7 +1621,11 @@ export default function DocumentsPage() {
       // discarded `err` here used to be.
       console.error('[documents] upload handler threw', err);
       setFormError('Something went wrong saving this document. Please try again.');
+      settleJob(false, 'Something went wrong saving this document.');
     } finally {
+      // Any path above that did not settle (e.g. a storage-error toast) ends
+      // the job here, so a bar can never be left running.
+      if (!jobSettled) settleJob(false, 'The save did not finish.');
       setUploading(false);
       setUploadPercent(-1);
       if (!awaitingAnswer) {
@@ -1212,8 +1639,15 @@ export default function DocumentsPage() {
   const busy = uploading || aiScanning;
 
   const resetAddForm = () => {
+    setClientDoc(null);
+    skipOwnerRef.current = false;
     setCategoryId('');
+    setUploadLabel('');
     setFile(null);
+    setCapturedPages(0);
+    pdfPasswordRef.current = { file: null, password: '' };
+    emailUploadRef.current = null;
+    setEmailScanFile(null);
     setFileError('');
     setAiError('');
     setAiMessage('');
@@ -1230,16 +1664,27 @@ export default function DocumentsPage() {
     // Values, errors, touched and the AI badges together — the title is one of
     // them now, so there is nothing left to clear by hand.
     uploadFields.reset();
-    setHolderId('');
+    autoTitleRef.current = '';
+    scanHolderRef.current = '';
+    scanDetailRef.current = '';
+    setHolderIds(null);
     setDuplicateDoc(null);
   };
 
-  // One definition of "closed", shared by the header toggle, the mobile FAB and
-  // the Cancel button, so none of them can leave a half-filled upload — a
+  // One definition of "closed", shared by the header toggle and the Cancel
+  // button, so none of them can leave a half-filled upload — a
   // picked file, a scanned category, a parked autofill — behind in state.
   const closeAddForm = () => {
     resetAddForm();
     setShowAddForm(false);
+  };
+
+  /** Opens the form on its dropzone, where a file can be dropped or picked. */
+  const openAddForm = () => {
+    setShowAddForm(true);
+    requestAnimationFrame(() =>
+      addFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+    );
   };
 
   /** "Keep the new one" / "Keep both" — the same submit, a different answer. */
@@ -1260,7 +1705,8 @@ export default function DocumentsPage() {
   const openEditModal = async (doc) => {
     setEditingDoc(doc);
     setEditCategoryId(doc.categoryId || '');
-    setEditHolderId(holderValue(doc.holderId));
+    setEditLabel(doc.customSubcategory || '');
+    setEditHolderIds(holderValues(doc));
     setEditFile(null);
     setEditError('');
     // The scan notices are shared with the add form; a stale one must not open
@@ -1352,40 +1798,58 @@ export default function DocumentsPage() {
         // 'title', not 'name' — POST /api/documents rejects a missing title.
         uploadFormData.append('title', title);
         uploadFormData.append('categoryId', editCategoryId);
+        if (editTakesLabel) uploadFormData.append('customSubcategory', editLabel);
         uploadFormData.append('file', editFile);
         uploadFormData.append('replaceId', editingDoc.id);
         // Omitted in a company workspace, as on the add form above — see
         // `holderForWrite`. An edit that omits it leaves the stored holder and
         // is_global exactly as they were, which is the right answer for a
         // record whose owner was never in question.
-        const editHolder = holderForWrite(companyId, editHolderId);
-        if (editHolder !== undefined) uploadFormData.append('holderId', editHolder);
+        const editHolder = holdersForWrite(companyId, editHolderIds);
+        if (editHolder.holderId !== undefined) uploadFormData.append('holderId', editHolder.holderId);
+        if (editHolder.holderIds) uploadFormData.append('holderIds', JSON.stringify(editHolder.holderIds));
         uploadFormData.append('metadata', JSON.stringify(record));
         uploadFormData.append('taxonomyFields', 'true');
         // `postUpload`, not `apiCall`: this is a multipart write. It carries the
         // 330s ceiling an upload needs — a phone photo on mobile data outruns the
         // 45s a JSON request gets — and the uploading/waiting boundary that
         // separates "nothing was sent, retry" from "this may already have saved".
-        const upload = await postUpload(scoped('/api/documents'), uploadFormData);
+        const editJob = startSaveJob({ kind: 'single', title: title || 'Your document' });
+        setSaveJobId(editJob.id);
+        // Same rule as the add form: still here → the dialog reports it, so the
+        // job is dropped; gone → the job is the report.
+        const endEditJob = (ok, message) => {
+          if (mountedRef.current) editJob.discard();
+          else if (ok) editJob.succeed({ summary: message });
+          else editJob.fail(message);
+        };
+        const upload = await postUpload(scoped('/api/documents'), uploadFormData, {
+          onUploadProgress: (percent) => editJob.setPercent(percent),
+          onUploadComplete: () => editJob.setWaiting(),
+        });
         if (!upload.ok && (upload.kind !== 'http' || !upload.json)) {
-          setEditError(uploadErrorMessage(upload, 'document'));
+          const message = uploadErrorMessage(upload, 'document');
+          setEditError(message);
+          endEditJob(false, message);
           return;
         }
         const res = { ok: upload.ok, status: upload.status };
         const uploadJson = upload.json;
         if (uploadJson.success) {
           toast.success('Document updated');
+          endEditJob(true, 'The new file is in the vault.');
           setEditingDoc(null);
           fetchDocuments();
           return;
         }
+        endEditJob(false, uploadJson.error || 'File upload failed');
         showServerErrors({ ...uploadJson, error: uploadJson.error || 'File upload failed' });
         setEditSaving(false);
         return;
       }
 
       // Update metadata only
-      const metadataHolder = holderForWrite(companyId, editHolderId);
+      const metadataHolder = holdersForWrite(companyId, editHolderIds);
       const { json } = await api(`/api/documents/${editingDoc.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -1394,11 +1858,15 @@ export default function DocumentsPage() {
         // rename sent as `name` is silently discarded.
         title,
         categoryId: editCategoryId,
+        // Moving out of Others clears it server-side whatever is sent here.
+        customSubcategory: editTakesLabel ? editLabel : null,
         // `undefined` in a company workspace, and `JSON.stringify` drops the key
         // — the omission `holderFrom` reads as "not sent". The personal branch
         // keeps its `|| null`: '' means "All members", which the route spells
         // as a null holder.
-        holderId: metadataHolder === undefined ? undefined : (metadataHolder || null),
+        holderId: metadataHolder.holderId === undefined ? undefined : (metadataHolder.holderId || null),
+        // Every member, in the household (drizzle/0066); `[]` is All members.
+        holderIds: metadataHolder.holderIds,
         metadata: record,
         taxonomyFields: true,
         }),
@@ -1423,14 +1891,16 @@ export default function DocumentsPage() {
   };
 
   const handleDelete = async (id) => {
-    if (!confirm('Are you sure you want to delete this document?')) return;
+    if (!confirm('Are you sure you want to delete this document?')) return false;
     try {
       const { json } = await api(`/api/documents/${id}`, { method: 'DELETE' });
       if (json.success) {
         toast.success('Document deleted');
         setDocuments(prev => prev.filter(d => d.id !== id));
+        return true;
       } else {
         toast.error(json.error || 'Failed to delete document');
+        return false;
       }
     } catch (err) {
       // Transport failures are values now, not throws — `apiCall` and
@@ -1439,6 +1909,7 @@ export default function DocumentsPage() {
       // a connection that was working.
       console.error('[documents] handler threw', err);
       toast.error('Something went wrong deleting document. Please try again.');
+      return false;
     }
   };
 
@@ -1784,33 +2255,9 @@ export default function DocumentsPage() {
   // Search, category filtering and sorting are owned by <DataTable> (it keeps its
   // own state and drives the list through URL params) — see src/components/ui/data-table.jsx.
 
-  /**
-   * Display name / module for a document. `categoryRef` is hydrated by
-   * /api/documents; the fallbacks cover a row written by an older client.
-   */
-  const docCategoryName = (doc) => doc.categoryRef?.documentName || doc.category || 'Uncategorized';
-  const docColors = (doc) => MODULE_COLORS[doc.categoryRef?.moduleKey] || DEFAULT_MODULE_COLOR;
-
-  /**
-   * The row's FULL taxonomy pair — 'Category - Sub-category', in the words the
-   * rest of the app uses for the two tiers (see CategorySelect's label pair).
-   *
-   * The list used to show one tier or the other and never both: the table named
-   * the module under the title, the mobile card named the sub-category under a
-   * heading that said "Category". Neither told you where a document actually
-   * sits, and the two views disagreed about what "Category" meant.
-   *
-   * A pre-vault row carries only the sub-category half (legacyShape builds a
-   * `categoryRef` with `documentName` alone), and an uncategorised row reads
-   * 'Uncategorized' on both halves — neither should render a hyphen with the
-   * same word on either side of it.
-   */
-  const docTaxonomyLabel = (doc) => {
-    const moduleName = doc.categoryRef?.moduleName || null;
-    const subName = doc.categoryRef?.documentName || doc.category || null;
-    if (moduleName && subName && moduleName !== subName) return `${moduleName} - ${subName}`;
-    return moduleName || subName || 'Uncategorized';
-  };
+  // `docCategoryName`, `docColors` and `docTaxonomyLabel` — how a row is named and
+  // coloured — live in src/lib/records/documentRowFormat.js, shared with the client
+  // page's table so the two read the same.
 
   /**
    * ╔════════════════════════════════════════════════════════════════════════╗
@@ -1855,6 +2302,23 @@ export default function DocumentsPage() {
    * which is the point at which "this row" is unambiguous again.
    */
   const bulkSelectionActive = selectedIds.length > 1;
+
+  /**
+   * A click on the row itself opens its detail panel. Clicks that began on a
+   * control inside the row (Share, View, ⋮, the checkbox) keep their own job,
+   * and so does a text selection — dragging across a cell to copy a number
+   * must not open anything.
+   */
+  const handleRowClick = (doc, event) => {
+    if (isInteractiveTarget(event)) return;
+    if (typeof window !== 'undefined' && String(window.getSelection?.() ?? '').length > 0) return;
+    setDetailDoc(doc);
+  };
+
+  // After a refetch the panel shows the fresh row, not the one it opened with.
+  useEffect(() => {
+    setDetailDoc((prev) => (prev ? documents.find((d) => d.id === prev.id) ?? prev : prev));
+  }, [documents]);
   const rowActionTitle = (label) =>
     (bulkSelectionActive ? 'Use the bulk actions above' : label);
 
@@ -1866,8 +2330,12 @@ export default function DocumentsPage() {
    * modal was missing it.
    */
   const openPreview = (doc) => setPreviewDoc({
+    id: doc.id,
+    // The turn saved on the record (0085), so the scan opens upright.
+    rotation: doc.rotation || 0,
     title: doc.title,
     fileName: doc.fileName,
+    fileSize: doc.fileSize,
     filePath: doc.filePath,
     mimeType: doc.mimeType,
     // A scanned agreement is stored a page per Drive object; without this
@@ -1877,6 +2345,27 @@ export default function DocumentsPage() {
     // question this row did.
     categoryRef: doc.categoryRef,
   });
+
+  /**
+   * Remember the turn a member gave the scan in the preview. Throws on failure
+   * so the pane can put the picture back and say so.
+   *
+   * The list row is updated too: closing and reopening the same row would
+   * otherwise rebuild `previewDoc` from the stale `rotation` it was fetched
+   * with and turn the scan back.
+   */
+  const saveRotation = async (docId, degrees) => {
+    // Rewrites the stored file (rotation → 0, new size) — or, for a type that
+    // cannot be rewritten, keeps only the display preference.
+    const outcome = await applyRotation(fromWorkspaceApi(api), docId, degrees);
+    const patch = outcome.mode === 'file'
+      ? { rotation: 0, ...(outcome.fileSize ? { fileSize: outcome.fileSize } : {}) }
+      : { rotation: outcome.rotation };
+    setDocuments((prev) => prev.map((d) => (d.id === docId ? { ...d, ...patch } : d)));
+    setPreviewDoc((prev) => (prev && prev.id === docId ? { ...prev, ...patch } : prev));
+    setDetailDoc((prev) => (prev && prev.id === docId ? { ...prev, ...patch } : prev));
+    return outcome;
+  };
 
   /**
    * The ⋮ menu, written once for the table row and the mobile card — they offer
@@ -1974,7 +2463,7 @@ export default function DocumentsPage() {
   // Members, plus the unassigned bucket. `holderId` is nullable, so
   // "Global (All Members)" needs its own sentinel — the API maps it to IS NULL.
   const holderFilterOptions = [
-    { value: 'none', label: 'Global (All Members)' },
+    { value: 'none', label: 'Global (All Users)' },
     ...holderOptions.map((h) => ({ value: h.id, label: h.name })),
   ];
 
@@ -2004,31 +2493,22 @@ export default function DocumentsPage() {
           <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-foreground">Documents Manager</h1>
           <p className="text-muted-foreground text-sm">One secure place for every document your workspace owns</p>
         </div>
-        {/* Both routes into this page are ways of ADDING a document, so both
-            disappear together for a member who may add nowhere.
+        {/* ONE way in: "Upload Document" and "Power Scan" used to sit side
+            by side and the user had to choose before picking anything. Now
+            the picked files decide — one stays in the form below, several go
+            to Power Scan (see attachPickedFiles).
 
-            Hidden below `sm` and replaced by the FAB column at the bottom of
-            this file: the two labels carry `whitespace-nowrap` (see Button), so
-            side by side they are ~288px of rigid width that a 375px phone
-            cannot spare — the heading was crushed and the second button clipped
-            off the right edge by `body { overflow-x: hidden }`. */}
+            The button opens the form's dropzone rather than the OS dialog
+            directly: a file dialog cannot be dropped on, so going straight to
+            it took drag & drop away on desktop.
+
+            Hidden below `sm`: a phone has the bottom nav's centre `+`, which
+            does open the picker directly — there is nothing to drag from on a
+            phone. Hidden for a member who may add nowhere. */}
         {canAddAnywhere && (
         <div className="hidden sm:flex items-center gap-2">
-          {/*
-            Power scan is part of the document manager, not a dashboard feature.
-            It was reachable only from the sidebar, the command palette, /more
-            and /dashboard — never from the module that owns uploading.
-          */}
           <Button
-            variant="secondary"
-            onClick={() => router.push(utilityNavPath('/documents/bulk-scan', companyId))}
-            className="flex items-center gap-2 h-10 px-4"
-          >
-            <Sparkles size={16} />
-            <span>Power Scan</span>
-          </Button>
-          <Button
-            onClick={() => (showAddForm ? closeAddForm() : setShowAddForm(true))}
+            onClick={() => (showAddForm ? closeAddForm() : openAddForm())}
             className="flex items-center gap-2 h-10 px-4"
           >
             {showAddForm ? <X size={16} /> : <Plus size={16} />}
@@ -2040,10 +2520,11 @@ export default function DocumentsPage() {
 
       {/* Add Document Section */}
       {showAddForm && (
-        <Card className="relative border-border/50 bg-card backdrop-blur shadow-glass p-6 md:p-8 animate-scale-in">
+        <Card ref={addFormRef} className="relative scroll-mt-20 border-border/50 bg-card backdrop-blur shadow-glass p-6 md:p-8 animate-scale-in">
           {uploading && (
             <ProcessingOverlay
-              title="Processing your document"
+              title="Saving your document"
+              job={saveJob}
               message={
                 uploadPercent >= 0 && uploadPercent < 100
                   ? `Uploading — ${uploadPercent}%`
@@ -2122,6 +2603,7 @@ export default function DocumentsPage() {
                   type="file"
                   ref={uploadInputRef}
                   accept={UPLOAD_ACCEPT_ATTRIBUTE}
+                  multiple
                   onChange={handleFileChange}
                   className="hidden"
                   disabled={uploading || aiScanning}
@@ -2129,21 +2611,45 @@ export default function DocumentsPage() {
                 <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-primary/10 text-primary transition-transform duration-300 group-hover:scale-110">
                   <UploadCloud size={28} />
                 </div>
-                <h3 className="mb-1 text-lg font-bold text-foreground">Drag &amp; drop your document here</h3>
+                <h3 className="mb-1 text-lg font-bold text-foreground">Drag &amp; drop your documents here</h3>
                 <p className="mb-4 max-w-sm text-xs text-muted-foreground">
-                  Supports PDFs, Images, Word Docs, Text, Excel, and more
+                  Supports PDFs, Images, Word Docs, Text, Excel, and more.
+                  {' '}Pick several and Power Scan reads them all at once.
                 </p>
-                {/* Singular, both of them: this form takes exactly ONE file —
-                    `handleFileChange` keeps the first of a multi-file drop and
-                    points at Power Scan for the rest. Power Scan's own dropzone
-                    stays plural, because it really does take many. */}
-                <Button type="button" variant="secondary" size="sm" tabIndex={-1}>
-                  Select File
-                </Button>
+                {/* Singular: this form holds exactly ONE file — several, picked
+                    or dropped, are handed to Power Scan by `attachPickedFiles`. */}
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button type="button" variant="secondary" size="sm" tabIndex={-1}>
+                    Select File
+                  </Button>
+                  {/* The phone's own chooser shoots ONE photo and closes; this
+                      keeps the camera coming back for a multi-page document. */}
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={busy}
+                    onClick={(e) => { e.stopPropagation(); captureRef.current?.start(); }}
+                  >
+                    <Camera size={15} className="mr-1.5" /> Scan with camera
+                  </Button>
+                </div>
               </div>
+              <MultiPageCapture
+                ref={captureRef}
+                onOneDocument={async (scanned, pageCount) => {
+                  if (await attachPickedFiles([scanned]) !== false) {
+                    setCapturedPages(pageCount > 1 ? pageCount : 0);
+                  }
+                }}
+                onSeparate={(photos) => {
+                  // Several different documents: Power Scan sorts them into
+                  // records — the same hand-off as picking several files.
+                  router.push(utilityNavPath('/documents/bulk-scan', companyId));
+                  stashPendingFiles(photos);
+                }}
+              />
 
-              {/* One row, not a list: several files is Power Scan's job, and
-                  `handleFileChange` keeps the first with a link to it. */}
+              {/* One row, not a list: several files go to Power Scan. */}
               {file && (
                 <div className="mt-3 flex items-center justify-between rounded-xl border border-border bg-card p-3">
                   <div className="flex min-w-0 items-center gap-3">
@@ -2153,6 +2659,7 @@ export default function DocumentsPage() {
                     <div className="flex min-w-0 flex-col">
                       <span className="truncate text-sm font-semibold text-foreground">{file.name}</span>
                       <span className="mt-0.5 text-xs text-muted-foreground">
+                        {capturedPages > 0 && `${capturedPages} pages · `}
                         {(file.size / 1024 / 1024).toFixed(2)} MB
                       </span>
                     </div>
@@ -2162,7 +2669,7 @@ export default function DocumentsPage() {
                     variant="ghost"
                     size="icon"
                     disabled={uploading || aiScanning}
-                    onClick={(e) => { e.stopPropagation(); setFile(null); setFileError(''); }}
+                    onClick={(e) => { e.stopPropagation(); setFile(null); setCapturedPages(0); setFileError(''); }}
                     className="h-8 w-8 text-danger-action hover:bg-destructive/10"
                     aria-label="Remove file"
                   >
@@ -2175,7 +2682,7 @@ export default function DocumentsPage() {
                 <p className="text-xs font-medium text-danger-text">{fileError}</p>
               )}
               <p className="text-xs text-faint">
-                One document at a time. Accepted: {UPLOAD_ACCEPT_LABEL}.
+                One document at a time — use Scan with camera to photograph a multi-page document. {UPLOAD_ACCEPT_LABEL}.
               </p>
 
               <div className="flex flex-col gap-2 mt-2">
@@ -2200,16 +2707,26 @@ export default function DocumentsPage() {
                     {aiError}
                   </p>
                 )}
-                <button
-                  type="button"
-                  onClick={() => router.push(utilityNavPath('/documents/bulk-scan', companyId))}
-                  className="text-xs text-muted-foreground hover:text-foreground underline underline-offset-2 self-center"
-                >
-                  Several documents at once? Use Power Scan
-                </button>
               </div>
             </div>
 
+            {/* A client's document: the panel replaces everything below. The
+                ordinary controls stay mounted (hidden) so "Use the normal form"
+                gives back exactly what was there. */}
+            {clientDoc && (
+              <ClientDocPanel
+                key={clientDoc.file?.name + ':' + clientDoc.file?.size}
+                file={clientDoc.file}
+                scan={clientDoc.json}
+                title={clientDoc.json.title}
+                searchText={clientDoc.json.searchText}
+                usageIds={clientDoc.json.usageIds}
+                onSaved={() => { settleEmailUpload(clientDoc.file); setClientDoc(null); closeAddForm(); fetchDocuments(); }}
+                onChooseOwn={() => { setClientDoc(null); skipOwnerRef.current = true; handleAiScan(); }}
+                onUseNormalForm={() => setClientDoc(null)}
+              />
+            )}
+            <div className={clientDoc ? 'hidden' : 'contents'}>
             {/* ── Step 2: where it is filed, and who it belongs to ─────────
                 These three are the ONLY controls this page hardcodes. The
                 category decides everything below it, so it comes first. */}
@@ -2232,11 +2749,22 @@ export default function DocumentsPage() {
                 action="add"
               />
 
+              {acceptsCustomLabel(uploadCategory) && (
+                <OthersLabelInput
+                  id="uploadLabel"
+                  value={uploadLabel}
+                  onChange={setUploadLabel}
+                  disabled={uploading}
+                  className="md:col-span-2"
+                />
+              )}
+
               <div className="flex flex-col gap-1">
                 <HolderSelect
-                  value={holderId}
+                  multiple
+                  value={holderIds}
                   onChange={(val) => {
-                    setHolderId(val);
+                    setHolderIds(val);
                     setHolderFromScan(false);
                     setHolderError('');
                   }}
@@ -2244,6 +2772,7 @@ export default function DocumentsPage() {
                   required
                   error={holderError}
                   suggestedName={holderNameFromScan}
+                  onNeedsChoiceChange={setHolderNeedsChoice}
                 />
                 {holderFromScan && (
                   <p className="text-xs font-medium text-info-text">Matched from the scan — change it if that is wrong.</p>
@@ -2337,6 +2866,7 @@ export default function DocumentsPage() {
                 ) : 'Save Document'}
               </Button>
             </div>
+            </div>
           </form>
         </Card>
       )}
@@ -2358,6 +2888,10 @@ export default function DocumentsPage() {
           onSelectionChange={setSelectedIds}
           totalMatching={pagination?.totalCount || 0}
           onSelectAllMatching={handleSelectAllMatching}
+          onRowClick={handleRowClick}
+          onCardClick={handleRowClick}
+          compactCards
+          collapsibleFilters
           bulkActions={[
             // Disabled when NOTHING in the selection permits the action; a
             // partly-permitted selection stays enabled, acts on the subset and
@@ -2418,8 +2952,8 @@ export default function DocumentsPage() {
             },
             {
               key: 'holderId',
-              label: 'Members',
-              allLabel: 'All members',
+              label: 'Users',
+              allLabel: 'All users',
               multiple: true,
               options: holderFilterOptions
             }
@@ -2441,7 +2975,16 @@ export default function DocumentsPage() {
                       <FileText size={20} />
                     </span>
                     <div className="flex flex-col gap-0.5">
-                      <span className="font-bold text-foreground truncate max-w-[200px]">{doc.title}</span>
+                      {/* A real button so the keyboard can reach it; the whole
+                          row opens the panel too (onRowClick). */}
+                      <button
+                        type="button"
+                        onClick={() => setDetailDoc(doc)}
+                        className="text-left font-bold text-foreground truncate max-w-[200px] hover:text-primary hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
+                        title={`Open ${doc.title}`}
+                      >
+                        {doc.title}
+                      </button>
                       {/* Both tiers, so the row says where the document sits and
                           not merely which module owns it. The pair is roughly
                           twice as long as either half, so it WRAPS — a single
@@ -2532,127 +3075,162 @@ export default function DocumentsPage() {
           ]}
           renderCard={(doc, { checkbox }) => {
             const { fg: docColor, bg: docBg } = docColors(doc);
-            // No bottom margin on the Card: the table's mobile list already
-            // spaces these with `space-y-4`, and an `mb-4` on top of it left
-            // documents 32px apart while every other card list sits at 16px.
-            /* Content only: <DataTable> wraps every mobile row in <RecordCard>,
-               which owns the border, fill, padding and shadow — and paints the
-               selected state to match a selected desktop row. */
+            /* Content only: <DataTable> wraps every mobile row in <RecordCard>
+               (compact — see `compactCards`), which owns the border, fill and
+               the selected state.
+
+               ONE LINE OF CONTENT. The card names the document and offers its
+               three actions; category, number, holder and the rest are one tap
+               away in the detail panel (the whole card opens it), so repeating
+               them here only cost the screen four cards' worth of height. The
+               title takes the space between the icon and the buttons and wraps
+               to two lines rather than truncating on a phone, where there is no
+               hover tooltip. */
             return (
-              <div className="flex flex-col gap-4">
-                  <div className="flex items-start justify-between gap-4">
-                    {/* The selection control lives in the card's own header row,
-                        beside the file-type icon. Outside the card it indented
-                        the whole list away from the search box above it. */}
-                    <span className="flex items-center gap-3 min-w-0">
-                      {checkbox}
-                      <span
-                        className="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0"
-                        style={{ color: docColor, backgroundColor: docBg }}
-                      >
-                        <FileText size={20} />
-                      </span>
-                    </span>
+              <div className="flex items-center gap-2.5">
+                {/* The selection control sits in the card, beside the icon —
+                    outside it, it indented the list away from the search box. */}
+                <span className="flex items-center gap-2 shrink-0">
+                  {checkbox}
+                  <span
+                    className="w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0"
+                    style={{ color: docColor, backgroundColor: docBg }}
+                  >
+                    <FileText size={16} />
+                  </span>
+                </span>
 
-                    
-                    {/* The same gates as the table's Actions column above —
-                        permissions AND the bulk-selection greying. Both have to
-                        carry them or the mobile view keeps offering what the
-                        desktop one has stopped offering. */}
-                    <div className="relative flex items-center gap-1.5 min-w-0">
-                      {may(doc, 'share') && (
-                        <Button
-                          onClick={() => handleShare(doc)}
-                          // Starts fetching the file on press rather than on click, so the
-                          // bytes are usually in hand before the handler runs and
-                          // `navigator.share()` still holds the user activation it
-                          // requires. See warmShare.
-                          onPointerDown={() => warmShare([asShareItem(doc)])}
-                          variant="outline"
-                          size="icon"
-                          disabled={bulkSelectionActive}
-                          className="h-8 w-8 text-primary hover:text-primary hover:bg-primary/10 border-primary/20 bg-primary/5"
-                          title={rowActionTitle('Share')}
-                        >
-                          <Share2 size={13} />
-                        </Button>
-                      )}
-                      {doc.filePath && (
-                        <Button
-                          onClick={() => openPreview(doc)}
-                          variant="outline"
-                          size="icon"
-                          disabled={bulkSelectionActive}
-                          className="h-8 w-8 text-emerald-500 hover:text-emerald-600 hover:bg-emerald-500/10 border-emerald-500/20 bg-emerald-500/5"
-                          title={rowActionTitle('View')}
-                        >
-                          <Eye size={13} />
-                        </Button>
-                      )}
+                <span className="flex-1 min-w-0 text-sm font-bold leading-snug text-foreground line-clamp-2 break-words">
+                  {doc.title}
+                </span>
 
-                      <RowActionsMenu
-                        items={rowMenuItems(doc)}
-                        disabled={bulkSelectionActive}
-                        title={rowActionTitle('More actions')}
-                        triggerClassName="h-8 w-8 text-muted-foreground hover:bg-muted/10 border-border/50 bg-background/5"
-                      />
-                    </div>
-                  </div>
-                  
-                  <div className="flex flex-col gap-1 min-w-0">
-                    <span className="text-sm font-extrabold text-foreground truncate pr-2">{doc.title}</span>
-                    <div className="flex flex-col gap-1 mt-2">
-                      <div className="grid grid-cols-2 gap-x-2 gap-y-1.5">
-                        {/* Both tiers, exactly as the table's first column shows
-                            them. It spans the grid because the pair does not fit
-                            a half-width cell — this heading said "Category" and
-                            then named the SUB-category, which is the confusion
-                            the pair removes. */}
-                        <div className="flex flex-col gap-0.5 min-w-0 col-span-2">
-                          <span className="text-xs uppercase font-bold text-faint">Category</span>
-                          {/* Wraps rather than truncates: `title` is a hover
-                              tooltip, and there is no hover on a phone — the
-                              clipped half was simply unreadable. The block
-                              already spans both columns, so it has the width. */}
-                          <span
-                            className="text-xs font-semibold text-foreground whitespace-normal break-words leading-snug"
-                            title={docTaxonomyLabel(doc)}
-                          >
-                            {docTaxonomyLabel(doc).toUpperCase()}
-                          </span>
-                        </div>
-                        {doc.display?.number && (
-                          <div className="flex flex-col gap-0.5 min-w-0">
-                            {/* The category's own label — 'Voter ID Number',
-                                'Consumer Number' — rather than one word for
-                                eighty-three different kinds of number. */}
-                            <span className="text-xs uppercase font-bold text-faint">{doc.display.numberLabel || 'Doc No'}</span>
-                            <span className="text-xs font-mono font-medium text-foreground truncate">{doc.display.number}</span>
-                          </div>
-                        )}
-                        {doc.display?.holderName && (
-                          <div className="flex flex-col gap-0.5 min-w-0">
-                            <span className="text-xs uppercase font-bold text-faint">Holder</span>
-                            <span className="text-xs text-foreground truncate">{doc.display.holderName}</span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
+                {/* The same gates as the table's Actions column above —
+                    permissions AND the bulk-selection greying. Both have to
+                    carry them or the mobile view keeps offering what the
+                    desktop one has stopped offering. */}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {may(doc, 'share') && (
+                    <Button
+                      onClick={() => handleShare(doc)}
+                      // Starts fetching the file on press rather than on click, so the
+                      // bytes are usually in hand before the handler runs and
+                      // `navigator.share()` still holds the user activation it
+                      // requires. See warmShare.
+                      onPointerDown={() => warmShare([asShareItem(doc)])}
+                      variant="outline"
+                      size="icon"
+                      disabled={bulkSelectionActive}
+                      className="h-8 w-8 text-primary hover:text-primary hover:bg-primary/10 border-primary/20 bg-primary/5"
+                      title={rowActionTitle('Share')}
+                    >
+                      <Share2 size={13} />
+                    </Button>
+                  )}
+                  {doc.filePath && (
+                    <Button
+                      onClick={() => openPreview(doc)}
+                      variant="outline"
+                      size="icon"
+                      disabled={bulkSelectionActive}
+                      className="h-8 w-8 text-emerald-500 hover:text-emerald-600 hover:bg-emerald-500/10 border-emerald-500/20 bg-emerald-500/5"
+                      title={rowActionTitle('View')}
+                    >
+                      <Eye size={13} />
+                    </Button>
+                  )}
+                  <RowActionsMenu
+                    items={rowMenuItems(doc)}
+                    disabled={bulkSelectionActive}
+                    title={rowActionTitle('More actions')}
+                    triggerClassName="h-8 w-8 text-muted-foreground hover:bg-muted/10 border-border/50 bg-background/5"
+                  />
+                </div>
               </div>
             );
           }}
         />
       )}
 
+      {/* Password prompt for a locked PDF */}
+      <Dialog open={!!pdfPrompt} onOpenChange={(open) => { if (!open) skipPdfPassword(); }}>
+        <DialogContent aria-describedby={undefined} className="max-w-[420px] border-border/50 bg-popover/95 backdrop-blur shadow-glass">
+          <DialogHeader>
+            <DialogTitle className="text-base font-bold">This PDF is password-protected</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={submitPdfPassword} className="flex flex-col gap-3">
+            <p className="text-sm text-muted-foreground">
+              Enter the password to read it. It is used only to read this file and is not saved.
+            </p>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="pdf-password">PDF password</Label>
+              <Input
+                id="pdf-password"
+                type="password"
+                autoComplete="off"
+                autoFocus
+                value={pdfPasswordInput}
+                onChange={(e) => setPdfPasswordInput(e.target.value)}
+                aria-invalid={pdfPrompt?.incorrect || undefined}
+              />
+              {pdfPrompt?.incorrect && (
+                <p className="text-xs text-destructive">That password did not open the PDF. Try again.</p>
+              )}
+            </div>
+            <DialogFooter className="gap-2">
+              <Button type="button" variant="secondary" onClick={skipPdfPassword}>
+                Skip
+              </Button>
+              <Button type="submit" disabled={!pdfPasswordInput}>
+                Unlock and read
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Document detail — opened by clicking a row. Closes itself before
+          handing over to the full Edit form or the large preview, so two
+          dialogs are never stacked. */}
+      {detailDoc && (
+        <DocumentDetailPanel
+          key={detailDoc.id}
+          doc={detailDoc}
+          api={api}
+          companyId={companyId}
+          may={(action) => may(detailDoc, action)}
+          taxonomyLabel={docTaxonomyLabel(detailDoc)}
+          categoryOptions={categoryOptions}
+          onChanged={fetchDocuments}
+          onClose={() => setDetailDoc(null)}
+          onShare={() => handleShare(detailDoc)}
+          onDownload={() => handleDownload(detailDoc)}
+          onPrint={() => handlePrint(detailDoc)}
+          onDelete={async () => { if (await handleDelete(detailDoc.id)) setDetailDoc(null); }}
+          onEditAll={() => { const d = detailDoc; setDetailDoc(null); openEditModal(d); }}
+          onExpandPreview={() => { const d = detailDoc; setDetailDoc(null); openPreview(d); }}
+          onSaveRotation={(deg) => saveRotation(detailDoc.id, deg)}
+        />
+      )}
+
       {/* Preview Modal */}
       <Dialog open={!!previewDoc} onOpenChange={(open) => { if (!open) setPreviewDoc(null); }}>
         {previewDoc && (
-          <DialogContent aria-describedby={undefined} className="max-w-[800px] border-border/50 bg-popover/95 backdrop-blur shadow-glass flex flex-col gap-4">
+          <DialogContent aria-describedby={undefined} className="max-w-4xl border-border/50 bg-popover/95 backdrop-blur shadow-glass flex flex-col gap-4">
             <DialogHeader className="border-b border-border pb-3">
               <DialogTitle className="text-base font-bold truncate">
                 Preview: {previewDoc.title}
               </DialogTitle>
+              {/* The name the file had when it was uploaded — the title above
+                  is what the member called the document, which is often not it. */}
+              {previewDoc.fileName && (
+                <p className="flex items-center gap-1.5 text-xs text-muted-foreground min-w-0" title={previewDoc.fileName}>
+                  <FileText size={12} className="shrink-0" />
+                  <span className="truncate">
+                    Original file: <span className="font-medium text-foreground">{previewDoc.fileName}</span>
+                    {previewDoc.fileSize ? ` · ${formatBytes(previewDoc.fileSize)}` : ''}
+                  </span>
+                </p>
+              )}
             </DialogHeader>
             <FilePreviewPane
               className="min-h-[350px] max-h-[70vh] flex-1"
@@ -2663,6 +3241,9 @@ export default function DocumentsPage() {
                 name: previewDoc.title,
                 pageCount: previewDoc.pageCount,
               }}
+              tall
+              rotation={previewDoc.rotation}
+              onSaveRotation={may(previewDoc, 'edit') ? (deg) => saveRotation(previewDoc.id, deg) : null}
               emptyMessage={`No preview available for ${previewDoc.title}`}
               /* `previewDoc` carries the row's categoryRef for exactly this, so
                  the modal asks the same question the row did. */
@@ -2690,6 +3271,15 @@ export default function DocumentsPage() {
         onKeepBoth={() => answerDuplicate('keepBoth')}
       />
 
+      {/* ── Category mismatch ───────────────────────────────────────────
+          The AI says this is not what it was filed as. See CategoryMismatchDialog. */}
+      <CategoryMismatchDialog
+        open={Boolean(categoryMismatch)}
+        mismatch={categoryMismatch}
+        onYes={acceptCategoryMismatch}
+        onNo={declineCategoryMismatch}
+      />
+
       {/* Edit Document Modal */}
       <Dialog open={!!editingDoc} onOpenChange={(open) => { if (!open) setEditingDoc(null); }}>
         {editingDoc && (
@@ -2707,7 +3297,8 @@ export default function DocumentsPage() {
             {editSaving && editFile && (
               <ProcessingOverlay
                 position="fixed inset-0 z-50 rounded-xl"
-                title="Processing your document"
+                job={saveJob}
+                title="Saving your document"
                 message="Uploading the replacement file and saving it securely — this can take a few moments."
               />
             )}
@@ -2737,9 +3328,18 @@ export default function DocumentsPage() {
                   className="md:col-span-2"
                   action="edit"
                 />
+                {editTakesLabel && (
+                  <OthersLabelInput
+                    id="editLabel"
+                    value={editLabel}
+                    onChange={setEditLabel}
+                    disabled={editSaving || editLoading}
+                    className="md:col-span-2"
+                  />
+                )}
               </div>
 
-              <HolderSelect id="editHolderId" value={editHolderId} onChange={setEditHolderId} disabled={editSaving || editLoading} />
+              <HolderSelect multiple id="editHolderId" value={editHolderIds} onChange={setEditHolderIds} disabled={editSaving || editLoading} />
 
               {/* The record's OWN category decides what is asked here, from
                   the same spec the upload form renders. It must: the save
@@ -2869,31 +3469,6 @@ export default function DocumentsPage() {
         )}
       </Dialog>
 
-      {/* Mobile: the two header actions, reachable and clear of the bottom nav.
-          The geometry lives in <MobileActionFab>, which the sub-category
-          workspace uses too — the two screens cannot disagree about where the
-          primary action lives, and neither can scroll its last row underneath
-          it. */}
-      {canAddAnywhere && (
-        <MobileActionFab
-          actions={[
-            {
-              key: 'power-scan',
-              icon: <Sparkles size={18} />,
-              label: 'Power Scan',
-              variant: 'secondary',
-              onClick: () => router.push(utilityNavPath('/documents/bulk-scan', companyId)),
-            },
-            {
-              key: 'add',
-              icon: showAddForm ? <X size={22} /> : <Plus size={22} />,
-              label: showAddForm ? 'Close upload form' : 'Upload document',
-              primary: true,
-              onClick: () => (showAddForm ? closeAddForm() : setShowAddForm(true)),
-            },
-          ]}
-        />
-      )}
 
     </PageContainer>
   );

@@ -21,7 +21,7 @@ import {
   requiredChannels, isFullyVerified, outstandingChannels,
 } from '@/lib/verificationChannels';
 import {
-  readChallengeView, codeBoxes, challengeHeadline, isComplete, verifyPayload,
+  readChallengeView, codeBoxes, challengeHeadline, initialResendCountdown, verifyHeading, afterVerifyDestination, isComplete, verifyPayload,
   applyChallengeUpdate,
 } from '@/lib/otpForm';
 
@@ -39,16 +39,18 @@ const member = (o: any = {}) => ({
 
 const admin = (o: any = {}) => member({ role: 'TENANT_ADMIN', ...o });
 
-describe('a member is verified over WhatsApp and nothing else', () => {
+describe('a member is verified over WhatsApp while it is on', () => {
   it('never requires the email channel, even with an address on file', () => {
     expect(requiredChannels(member())).toEqual({ email: false, phone: true });
   });
 
-  it('is fully verified on the phone flag alone', () => {
+  it('is fully verified on either proven channel', () => {
     expect(isFullyVerified(member({ phoneVerified: true }))).toBe(true);
-    // And an `email_verified` left true by the pre-0052 backfill does NOT
-    // stand in for it.
-    expect(isFullyVerified(member({ emailVerified: true }))).toBe(false);
+    // A member who verified by email while WhatsApp was off stays verified when
+    // it comes back. (0052 copied email_verified into phone_verified, so no
+    // pre-0052 row reaches this with only the email flag set.)
+    expect(isFullyVerified(member({ emailVerified: true }))).toBe(true);
+    expect(isFullyVerified(member())).toBe(false);
   });
 });
 
@@ -133,6 +135,42 @@ describe('the verify screen draws one box per outstanding code', () => {
     expect(challengeHeadline(view({ needsEmailCode: true, needsPhoneCode: true })))
       .toContain('Both');
   });
+
+  it('does not claim a code was sent when nothing says one was', () => {
+    expect(challengeHeadline(view({}))).not.toMatch(/we sent/i);
+    expect(challengeHeadline(view({}))).toContain('Resend');
+  });
+
+  it('names the account being verified when a member opened one of their own', () => {
+    expect(verifyHeading(true).title).toBe('Verifying your new account');
+    expect(verifyHeading(true).note).toContain('separate from the workspace you were added to');
+    expect(verifyHeading(false)).toEqual({ title: 'Verify Your Account', note: '' });
+  });
+
+  it('sends a verified member to the dashboard with a plain message, never to billing', () => {
+    const dest = afterVerifyDestination('STANDARD', { plan: 'pro', discount: 'X' });
+    expect(dest).toEqual({ href: '/dashboard', message: 'Account verified.' });
+    // No tag: a member must not be greeted as a freshly verified admin.
+    expect(dest.tag).toBeUndefined();
+  });
+
+  it('keeps an owner on the plan-picking path', () => {
+    expect(afterVerifyDestination('TENANT_ADMIN')).toMatchObject({
+      href: '/billing?welcome=1',
+      message: 'Account verified — choose a plan to activate your workspace.',
+      tag: 'verified',
+    });
+    expect(afterVerifyDestination(undefined, { plan: 'pro', discount: 'A B' })).toMatchObject({
+      href: '/billing?autoCheckout=pro&discount=A%20B',
+      tag: 'verified',
+    });
+  });
+
+  it('holds Resend for a minute only when a code just went out', () => {
+    expect(initialResendCountdown(view({ needsEmailCode: true }))).toBe(60);
+    expect(initialResendCountdown(view({ needsPhoneCode: true }))).toBe(60);
+    expect(initialResendCountdown(view({}))).toBe(0);
+  });
 });
 
 describe('what the screen posts', () => {
@@ -172,5 +210,47 @@ describe('a rejected verify folds its progress back into the screen', () => {
     const before = { needsEmailCode: true, needsPhoneCode: true, emailHint: 'a', phoneHint: 'b' };
     expect(applyChallengeUpdate(before, {})).toEqual(before);
     expect(applyChallengeUpdate(before, null)).toEqual(before);
+  });
+});
+
+describe('requiredChannels — WhatsApp switched off', () => {
+  const off = { whatsappEnabled: false };
+
+  it('asks an admin for their email code only', () => {
+    expect(requiredChannels(admin(), off)).toEqual({ email: true, phone: false });
+  });
+
+  it('lets an admin through on email alone, without marking the phone verified', () => {
+    expect(isFullyVerified(admin({ emailVerified: true, phoneVerified: false }), off)).toBe(true);
+    expect(outstandingChannels(admin({ emailVerified: true }), off)).toEqual({ email: false, phone: false });
+  });
+
+  it('still owes the email code until it is entered', () => {
+    expect(outstandingChannels(admin(), off)).toEqual({ email: true, phone: false });
+    expect(isFullyVerified(admin(), off)).toBe(false);
+  });
+
+  it('falls back to the member\'s email when they have one', () => {
+    expect(requiredChannels(member(), off)).toEqual({ email: true, phone: false });
+    expect(outstandingChannels(member(), off)).toEqual({ email: true, phone: false });
+  });
+
+  it('sends a member with no number to their email even while WhatsApp is on', () => {
+    expect(requiredChannels(member({ phoneNumber: null }))).toEqual({ email: true, phone: false });
+    expect(requiredChannels(member({ phoneNumber: null }), { whatsappEnabled: true })).toEqual({ email: true, phone: false });
+  });
+
+  it('keeps phone required for a member with no email, so the send fails loudly', () => {
+    expect(requiredChannels(member({ email: null }), off)).toEqual({ email: false, phone: true });
+  });
+
+  it('does not re-challenge a member already verified on WhatsApp', () => {
+    expect(isFullyVerified(member({ phoneVerified: true }), off)).toBe(true);
+    expect(outstandingChannels(member({ phoneVerified: true }), off)).toEqual({ email: false, phone: false });
+  });
+
+  it('is unchanged when the flag is on or omitted', () => {
+    expect(requiredChannels(admin(), { whatsappEnabled: true })).toEqual({ email: true, phone: true });
+    expect(requiredChannels(admin())).toEqual({ email: true, phone: true });
   });
 });

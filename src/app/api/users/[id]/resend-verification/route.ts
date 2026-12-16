@@ -21,11 +21,13 @@
  * members list they are looking at. So it answers honestly — including telling
  * them the gateway rejected the send, which is the whole point of the button.
  */
+import { hasOtherLiveSeats } from '@/lib/account/sharedIdentity';
 import { NextResponse } from 'next/server';
 import { withTenant } from '@/lib/db';
 import { getUserFromRequest } from '@/lib/auth';
 import { requireActivePlan } from '@/lib/planGate';
 import { issueOtpChallenge, isFullyVerified } from '@/lib/otpChallenge';
+import { isWhatsAppEnabled } from '@/lib/whatsapp';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { serverError } from '@/lib/routeError';
 
@@ -56,12 +58,29 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     });
 
     if (!target) {
-      return NextResponse.json({ error: 'Member not found' }, { status: 404 });
+      return NextResponse.json({ error: 'User not found' }, { status: 404 });
     }
 
-    if (isFullyVerified(target)) {
+    // No access yet (or sign-in turned off): a code is pointless — they could
+    // not sign in with it. Giving access comes first.
+    // A pending invitation is not an account yet, and a person who belongs to
+    // other tenants verifies THEMSELVES when they sign in: a code minted here
+    // would be fanned out to their other seats and replace the live one there.
+    if (target.membershipStatus === 'pending' || await hasOtherLiveSeats(target)) {
       return NextResponse.json({
-        error: 'This member has already completed verification.',
+        error: 'This person verifies when they sign in themselves — there is nothing to re-send from here.',
+      }, { status: 400 });
+    }
+
+    if (target.signInDisabledAt) {
+      return NextResponse.json({
+        error: 'This user does not have access yet. Give them access first; they get a code when they first sign in.',
+      }, { status: 400 });
+    }
+
+    if (isFullyVerified(target, { whatsappEnabled: await isWhatsAppEnabled() })) {
+      return NextResponse.json({
+        error: 'This user has already completed verification.',
       }, { status: 400 });
     }
 
@@ -106,6 +125,6 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       phoneHint,
     });
   } catch (error) {
-    return serverError(error, 'resending member verification');
+    return serverError(error, 'resending user verification');
   }
 }

@@ -26,6 +26,11 @@ export interface AxisLockState {
   exists?: boolean;
   /** Expired, or never bought — the same screen either way. */
   lapsed?: boolean;
+  /**
+   * A plan has EVER been taken on this half. False means never subscribed — a
+   * new account, whose `expiresAt` is just its sign-up moment, not a lapse.
+   */
+  hasPlan?: boolean;
   expiresAt?: string | null;
 }
 
@@ -33,6 +38,8 @@ export interface PlanStatusPayload {
   accountType?: string | null;
   axes?: Partial<Record<LockAxis, AxisLockState>>;
   fullyLapsed?: boolean;
+  /** The free trial, from /api/auth/me. See src/lib/trial.ts. */
+  trial?: { active?: boolean; ended?: boolean; daysLeft?: number } | null;
   /** Pre-axes shape, still sent. Used only as the fallback below. */
   isExpired?: boolean;
   hasPlan?: boolean;
@@ -68,6 +75,16 @@ export function workspaceLock(
   const axes = planStatus?.axes;
 
   /**
+   * An ended free trial closes the whole account, whichever URL this is. The
+   * axis rule below would leave a company-less page open on a business-only
+   * account (it has no personal half to be lapsed), and nothing was ever paid
+   * for, so there is no other half to fall back to.
+   */
+  if (planStatus?.trial?.ended) {
+    return { locked: true, fullyLapsed: true, axis, otherHalfOpen: false };
+  }
+
+  /**
    * Before the axes block existed the answer was one boolean for the whole app.
    * A client that has not reloaded since a deploy — or any caller passing an
    * older payload — falls back to it rather than reading `undefined` as "open",
@@ -101,7 +118,83 @@ export function workspaceLock(
   };
 }
 
+/** Where a member of a locked account is sent; they cannot pay. */
+export const MEMBER_LOCK_PATH = '/billing/expired';
+
+/**
+ * The pages a locked-out user may still open (each covers its sub-pages).
+ *
+ * A lapsed PAID plan leaves Billing and Settings. An ended free trial leaves
+ * billing alone: nothing was ever paid for, so there is nothing to manage but
+ * the payment. An admin gets /billing; a member, who cannot pay, gets the lock
+ * screen — sending them to /billing would bounce the two redirects forever.
+ *
+ * The server's half is `requireActivePlan` and `requireTrialNotEnded`.
+ */
+export function lockedPaths(isTenantAdmin: boolean, trialEnded: boolean): string[] {
+  const billing = isTenantAdmin ? '/billing' : MEMBER_LOCK_PATH;
+  return trialEnded ? [billing] : [billing, '/settings'];
+}
+
 /** "Personal" / "Business", for a message that has to name the half that lapsed. */
 export function lockAxisLabel(axis: LockAxis): string {
   return axis === 'business' ? 'Business' : 'Personal';
+}
+
+/**
+ * ╔══════════════════════════════════════════════════════════════════════════╗
+ * ║   THE "EXPIRES SOON" BAR — ONE WORKSPACE, ONE CLOCK                      ║
+ * ╚══════════════════════════════════════════════════════════════════════════╝
+ *
+ * Days until the workspace in the URL stops, when that is inside `windowDays`;
+ * `null` when there is nothing to warn about. `0` means it stops today.
+ *
+ * ── WHY IT IS NOT `daysUntil(planStatus.expiresAt)` ────────────────────────
+ * That top-level `expiresAt` is the PERSONAL half's, kept for /settings and the
+ * lock screen. The bar read it for every workspace, which went wrong twice:
+ *
+ *   · a `business` tenant has no personal plan, so it still holds the moment of
+ *     sign-up (`subscription_expiry = now()`), and a customer who had just paid
+ *     was told their plan "expires today";
+ *   · a company workspace was warned about the household's date.
+ *
+ * So the date comes from the half the URL is in, and only when that half exists
+ * and is paid. A lapsed or never-bought half is the lock's business, not this.
+ *
+ * ── WHY `0` IS "TODAY" AND NOT "ALREADY OVER" ──────────────────────────────
+ * `daysUntil` is `ceil(ms / day)`, so it is 0 only for an expiry in the PAST by
+ * less than a day — the bar's `>= 0` test let a plan that had lapsed minutes ago
+ * through as "expires today". Here a past instant is never a warning, and 0 is
+ * reserved for an expiry later on the same calendar day.
+ *
+ * A payload from before `axes` existed falls back to the top-level fields, the
+ * same way `workspaceLock` does.
+ */
+export function expiryWarningDays(
+  planStatus: (PlanStatusPayload & { expiresAt?: string | null }) | null | undefined,
+  activeCompanyId: string | null | undefined,
+  windowDays: number,
+  now: Date = new Date(),
+): number | null {
+  if (!planStatus) return null;
+
+  const axis = planStatus.axes?.[lockAxisFor(activeCompanyId)];
+  let expiresAt: string | null | undefined;
+  if (planStatus.axes) {
+    if (axis?.exists !== true || axis.lapsed === true) return null;
+    expiresAt = axis.expiresAt;
+  } else {
+    if (planStatus.hasPlan === false || planStatus.isExpired) return null;
+    expiresAt = planStatus.expiresAt;
+  }
+  if (!expiresAt) return null; // null expiry is a lifetime plan.
+
+  const expiry = new Date(expiresAt);
+  const ms = expiry.getTime() - now.getTime();
+  if (Number.isNaN(ms) || ms <= 0) return null;
+
+  const days = expiry.toDateString() === now.toDateString()
+    ? 0
+    : Math.ceil(ms / (24 * 60 * 60 * 1000));
+  return days <= windowDays ? days : null;
 }

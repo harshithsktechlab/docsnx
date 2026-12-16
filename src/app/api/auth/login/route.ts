@@ -3,9 +3,9 @@ import { comparePassword, signToken } from '@/lib/auth';
 import { authRateLimiter } from '@/lib/rateLimit';
 import { getClientIp } from '@/lib/clientIp';
 import { findUserByIdentifier } from '@/lib/authLookup';
-import { findErasedAccount, erasedAccountResponse } from '@/lib/account/erasedAccountLookup';
 import { isSignInDisabled, signInDisabledResponse } from '@/lib/account/signInDisabled';
 import { issueOtpChallenge, isFullyVerified } from '@/lib/otpChallenge';
+import { isWhatsAppEnabled } from '@/lib/whatsapp';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { z } from 'zod';
 import { serverError } from '@/lib/routeError';
@@ -56,27 +56,44 @@ export async function POST(req: Request) {
     // Email or mobile, in any spelling — see src/lib/authLookup.ts. The number
     // is matched on the normalised `phone_dial`, not the display value, so the
     // three ways of writing one handset all land on the same account.
-    const user = await findUserByIdentifier(loginIdentifier);
+    // A person who belongs to several tenants has one seat per tenant, all with
+    // this same password. `intent: 'login'` picks a seat they can actually sign
+    // in to — see src/lib/account/membershipPick.ts.
+    const whatsappEnabled = await isWhatsAppEnabled();
+    const user = await findUserByIdentifier(loginIdentifier, { intent: 'login', whatsappEnabled });
 
     if (!user) {
-      // No live account — but was there one? An admin who erased their
-      // workspace and forgot is told so, with the date, rather than being
-      // left to retry a password that can never work. Only on a MISS: a wrong
-      // password on a live account stays the generic 401 below. See the
-      // header of erasedAccountLookup.ts for what this deliberately reveals.
-      const erased = await findErasedAccount(loginIdentifier);
-      if (erased) return erasedAccountResponse(erased, loginIdentifier);
-
-      return NextResponse.json({ error: 'Invalid credentials' }, { status: 401 });
+      // No live account: never registered, or since permanently deleted. Both
+      // get the same answer — retyping the password cannot help, so the page
+      // points at sign-up. This deliberately tells the caller the identifier is
+      // not registered (the wrong-password answer below is a different one);
+      // authRateLimiter above is the brake on probing.
+      return NextResponse.json({
+        error: 'This account does not exist. Please sign up first.',
+        accountNotFound: true,
+      }, { status: 404 });
     }
 
     if (user.tenant && !user.tenant.isActive) {
       return NextResponse.json({ error: 'Account inactive or suspended' }, { status: 403 });
     }
 
+    /**
+     * An invited member who has not set their own password yet (0071). Their
+     * stored hash is random, so any password would fail as "Invalid
+     * credentials" — which tells them nothing. Point them at /activate instead.
+     * Only while sign-in is on: a switched-off member gets the usual answer.
+     */
+    if (user.role === 'STANDARD' && !user.activatedAt && !isSignInDisabled(user)) {
+      return NextResponse.json({
+        error: 'You haven’t set up your account yet. Use “Set up my account” to get a code and choose your password.',
+        requireActivation: true,
+      }, { status: 403 });
+    }
+
     const isValid = await comparePassword(password, user.passwordHash);
     if (!isValid) {
-      return NextResponse.json({ error: 'Invalid credentials' }, { status: 401 });
+      return NextResponse.json({ error: 'Incorrect username or password.' }, { status: 401 });
     }
 
     // After the password, so only someone who already holds it learns why.
@@ -88,7 +105,7 @@ export async function POST(req: Request) {
     // messages at someone else's inbox or handset without already holding their
     // credentials. It used to refuse without issuing anything, leaving the
     // person to find the Resend button on a screen they had never seen.
-    if (!isFullyVerified(user)) {
+    if (!isFullyVerified(user, { whatsappEnabled })) {
       const {
         emailHint, phoneHint, issued, delivered, channels, needsEmailCode, needsPhoneCode,
       } = await issueOtpChallenge(user);
@@ -109,7 +126,7 @@ export async function POST(req: Request) {
       if (!emailOk && !phoneOk) {
         return NextResponse.json({
           error: user.role === 'STANDARD'
-            ? 'We could not send your verification code over WhatsApp. Please ask your workspace admin to check the connection and re-send it.'
+            ? 'We could not send your verification code by WhatsApp or email. Please ask your workspace admin to check the connection and re-send it.'
             : 'We could not send your verification code on either channel. Please try again in a few minutes, or contact support if it keeps failing.',
           requireVerification: true,
           verificationUndeliverable: true,

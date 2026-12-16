@@ -106,6 +106,23 @@ export function workspaceMenu(
 }
 
 /**
+ * May this viewer be OFFERED an "Add company" row?
+ *
+ * Only the account owner (POST /api/companies is TENANT_ADMIN-only) and only on
+ * an account that has a business half. Whether a slot is actually free is the
+ * server's call — the dialog asks it — so this is about showing the door, not
+ * about the room behind it. A personal-only tenant is sent to Billing to get a
+ * business plan, not offered a form that can only 403.
+ */
+export function canAddCompany(
+  accountType: string | null | undefined,
+  viewer?: Viewer | null,
+): boolean {
+  return viewer?.role === 'TENANT_ADMIN'
+    && (accountType === 'business' || accountType === 'both');
+}
+
+/**
  * ╔══════════════════════════════════════════════════════════════════════════╗
  * ║   THE WORKSPACE TO OPEN WHEN THE URL NAMES NONE                          ║
  * ╚══════════════════════════════════════════════════════════════════════════╝
@@ -188,7 +205,12 @@ export function activeWorkspace(
  * WorkspaceTabs.jsx), so the menu setting it selects the right tab as a side
  * effect rather than as a second mechanism.
  */
-export const ACCOUNT_PATHS = ['/settings', '/billing', '/billing/credits', '/audit-logs'];
+export const ACCOUNT_PATHS = [
+  '/settings', '/billing', '/billing/credits', '/audit-logs',
+  // The mail review list is the person's, across workspaces, so it carries
+  // `?company=` the same way to stay in the business it was opened from.
+  '/email-sync',
+];
 
 /** Is this one of the four? Exact match — `/billing/expired` is a gate, not one of them. */
 export function isAccountPath(pathname: string | null | undefined): boolean {

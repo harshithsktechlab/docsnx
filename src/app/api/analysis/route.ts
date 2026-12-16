@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { aiAnalysisCache } from '@/db/schema';
-import { getUserFromRequest, hasCompanyAccess, hasPersonalAccess } from '@/lib/auth';
+import { getUserFromRequest, hasCompanyAccess, hasPermission, hasPersonalAccess } from '@/lib/auth';
 import { requireActivePlan, requireActivePlanFor } from '@/lib/planGate';
 import { eq, and } from 'drizzle-orm';
 import { generateCategoryAnalysis } from '@/lib/ai';
@@ -16,6 +16,22 @@ import { AI_ERROR_MESSAGES, AI_STATUS } from '@/lib/aiErrors';
 /** A failure placeholder rather than an analysis — never cached, never served from cache. */
 function isFailedAnalysis(data: unknown): boolean {
   return typeof data === 'object' && data !== null && 'error' in data;
+}
+
+/**
+ * What a fresh category analysis costs, for the page's "Generate" button. Same
+ * arithmetic as `executeTenantWithRotation` (`ceil(base)`, a flat price), so
+ * the figure shown is the figure charged. Purely informational: a failure here
+ * must never block the cache read, so it is null.
+ */
+async function categoryAnalysisCreditCost(): Promise<number | null> {
+  try {
+    const config = await db.query.systemConfigs.findFirst();
+    const base = parseFloat(config?.aiCostCategoryAnalysis as string) || 2.0;
+    return Math.ceil(base);
+  } catch {
+    return null;
+  }
 }
 
 export async function GET(req: Request) {
@@ -35,6 +51,9 @@ export async function GET(req: Request) {
 
     const { searchParams } = new URL(req.url);
     const forceRefresh = searchParams.get('refresh') === 'true';
+    // Opening the page asks with this set: serve what is saved, never call the
+    // model. Generating is a separate, explicit request (no param, or refresh).
+    const cacheOnly = searchParams.get('cacheOnly') === 'true' && !forceRefresh;
     const category = searchParams.get('category');
 
     if (!category) {
@@ -118,6 +137,14 @@ export async function GET(req: Request) {
     const workspaceGate = requireActivePlanFor(user, companyId ?? null);
     if (workspaceGate) return workspaceGate;
 
+    /**
+     * May this member spend credits on a fresh analysis? The tenant admin sets
+     * it per member (`ai_analysis` in the permission matrix). Reading what is
+     * already saved is not gated by it — only the model call below is — and
+     * the answer rides on every response so the page can say so before a click.
+     */
+    const canRefresh = await hasPermission(user, 'ai_analysis', 'add');
+
     // Check cache first if not force refreshing
     //
     // The company is resolved ABOVE this rather than after it, which is the
@@ -145,9 +172,36 @@ export async function GET(req: Request) {
           },
           disclaimer: profile.mandatoryDisclaimer,
           cached: true,
-          updatedAt: cached.updatedAt
+          updatedAt: cached.updatedAt,
+          canRefresh,
         });
       }
+    }
+
+    // Nothing saved for this member in this workspace. The cache is per member
+    // on purpose — what the model is shown depends on which records THIS member
+    // may view (`recordContextFor` below) — so another member's answer is not a
+    // substitute. Report the gap and what filling it would cost, and stop: no
+    // records read, no model call, no credits spent.
+    if (cacheOnly) {
+      return NextResponse.json({
+        success: true,
+        analysis: null,
+        cached: false,
+        creditCost: await categoryAnalysisCreditCost(),
+        canRefresh,
+      });
+    }
+
+    // Everything past here is a billed model call.
+    if (!canRefresh) {
+      return NextResponse.json(
+        {
+          error: 'You do not have permission to refresh this analysis. Ask your account admin for access.',
+          errorCode: 'NO_REFRESH_PERMISSION',
+        },
+        { status: 403 },
+      );
     }
 
     // One query where there were fifteen branches. `prepareAiPayload` still
@@ -171,7 +225,11 @@ export async function GET(req: Request) {
       ...r.fields,
     }));
 
-    const analysis = await generateCategoryAnalysis(moduleKey, categoryData, tenantId, user.id, companyId);
+    // Usage-row context: the scope analysed and how many records it covered.
+    const analysis = await generateCategoryAnalysis(moduleKey, categoryData, tenantId, user.id, companyId, {
+      moduleKey,
+      fileCount: categoryData.length,
+    });
     // `generateCategoryAnalysis` throws on failure now. This guard stays in case
     // it ever returns a failure again, because caching one overwrites the last
     // good analysis.
@@ -219,7 +277,8 @@ export async function GET(req: Request) {
       success: true,
       analysis: enrichedAnalysis,
       disclaimer: profile.mandatoryDisclaimer,
-      cached: false
+      cached: false,
+      canRefresh,
     });
   } catch (error: any) {
     // A classified AI failure carries a written, actionable sentence and its
@@ -228,7 +287,11 @@ export async function GET(req: Request) {
     // id or key material, so it goes to the journal and not to the browser.
     if (error?.errorCode) {
       return NextResponse.json(
-        { error: AI_ERROR_MESSAGES[error.errorCode] || error.message, errorCode: error.errorCode },
+        {
+          error: error.errorCode === 'CREDIT_POOL_EMPTY' ? error.message : (AI_ERROR_MESSAGES[error.errorCode] || error.message),
+          errorCode: error.errorCode,
+          ...(error.errorCode === 'CREDIT_POOL_EMPTY' ? { borrowFrom: error.borrowFrom, required: error.required, otherBalance: error.otherBalance } : {}),
+        },
         { status: AI_STATUS[error.errorCode] || 500 },
       );
     }

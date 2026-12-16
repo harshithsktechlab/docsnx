@@ -74,7 +74,18 @@ vi.mock('@/lib/audit', async (importOriginal) => ({
 // The gateway preflight. A member's first-login code has no channel but
 // WhatsApp, so the route refuses outright without one — and every case below
 // would be that 503 rather than the thing it is about.
-vi.mock('@/lib/whatsapp', () => ({ getWhatsAppConfig: async () => ({ url: 'http://x', key: 'k' }) }));
+vi.mock('@/lib/whatsapp', () => ({
+  getWhatsAppConfig: async () => ({ url: 'http://x', key: 'k' }),
+  isWhatsAppEnabled: async () => true,
+  sendWhatsAppTemplate: async () => ({ success: true }),
+}));
+
+// Nobody else holds the contacts under test: this file is about WHERE a new
+// member is filed. The existing-person path is onboardingExistingMember.test.ts.
+vi.mock('@/lib/account/attachExisting', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/account/attachExisting')>()),
+  matchExistingPerson: async () => ({ kind: 'none' }),
+}));
 
 vi.mock('@/lib/db', () => {
   const makeTx = () => {
@@ -339,7 +350,7 @@ describe('what the audit log says', () => {
     // `account_scope` is immutable, so the log is the only record of a choice
     // that can only be undone by deleting the member.
     await add({});
-    expect(writeAudit.mock.calls[0][0].details).toMatch(/household/i);
+    expect(writeAudit.mock.calls[0][0].details).toMatch(/personal account/i);
   });
 });
 
@@ -349,10 +360,12 @@ describe('what has not changed', () => {
     expect((await add({})).status).toBe(401);
   });
 
-  it('still demands a mobile number', async () => {
-    // The member login identity. A null `phone_dial` is an account with no way in.
+  it('adds a member with no mobile number, without access', async () => {
+    // Added as a record only; a contact is needed when access is given.
     const res = await add({ phoneNumber: '' });
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(200);
+    expect(insertedUser().phoneNumber).toBeNull();
+    expect(insertedUser().signInDisabledAt).toBeInstanceOf(Date);
   });
 
   it('still writes the dial string alongside the number', async () => {

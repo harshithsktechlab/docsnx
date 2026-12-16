@@ -1,6 +1,6 @@
 /**
  * ╔══════════════════════════════════════════════════════════════════════════╗
- * ║  DOCUMENT CATEGORY TAXONOMY — SINGLE SOURCE OF TRUTH (28 modules / 151)  ║
+ * ║  DOCUMENT CATEGORY TAXONOMY — SINGLE SOURCE OF TRUTH (31 modules / 196)  ║
  * ╚══════════════════════════════════════════════════════════════════════════╝
  *
  * Every document is filed under exactly one row of this taxonomy, resolved to
@@ -122,7 +122,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
     moduleKey: 'identity',
     moduleName: 'Identity',
     subCategories: [
-      { documentKey: 'aadhaar_card', documentName: 'Aadhaar Card (all members)' },
+      { documentKey: 'aadhaar_card', documentName: 'Aadhaar Card' },
       { documentKey: 'pan_card', documentName: 'PAN Card' },
       { documentKey: 'passport', documentName: 'Passport' },
       { documentKey: 'voter_id', documentName: 'Voter ID' },
@@ -130,6 +130,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'birth_certificate', documentName: 'Birth Certificate' },
       { documentKey: 'death_certificate', documentName: 'Death Certificate' },
       { documentKey: 'ration_card', documentName: 'Ration Card' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -147,6 +148,15 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'epf_ppf_nps_statements', documentName: 'EPF / PPF / NPS statements' },
       { documentKey: 'cheque_books', documentName: 'Cheque books, cancelled cheques' },
       { documentKey: 'bank_locker_agreement', documentName: 'Bank locker agreement and inventory list' },
+      // 0070. What is IN the locker, one record per item — owner, weight,
+      // invoice, photos — each pointing at its `bank_locker_agreement` through
+      // the `locker_ref` record_link field.
+      { documentKey: 'locker_items', documentName: 'Locker inventory — jewellery & valuables' },
+      // 0074. Gold, silver and diamonds bought as an INVESTMENT — the jeweller's
+      // or bullion dealer's bill, a coin or bar, digital gold, an SGB. Where an
+      // item is kept is a field; a locker's contents stay under `locker_items`.
+      { documentKey: 'precious_metals_purchases', documentName: 'Gold / Silver / Diamond Purchase' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -160,6 +170,9 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'home_property_policies', documentName: 'Home / property insurance' },
       { documentKey: 'term_policies', documentName: 'Term insurance' },
       { documentKey: 'premium_receipts', documentName: 'Policy premium receipts' },
+      // The bracket matters: auto titles use the name up to it.
+      { documentKey: 'corporate_health_insurance', documentName: 'Corporate health insurance (employer group mediclaim)' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -175,6 +188,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'power_of_attorney', documentName: 'Power of attorney' },
       { documentKey: 'khata_mutation_certificates', documentName: 'Khata / mutation certificates (state-specific land records)' },
       { documentKey: 'divorce_custody', documentName: 'Divorce decree / custody documents' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -186,6 +200,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'degree_diploma', documentName: 'Degree / diploma certificates' },
       { documentKey: 'migration_transfer', documentName: 'Migration and transfer certificates' },
       { documentKey: 'entrance_exam_scorecards', documentName: 'Entrance exam scorecards' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -199,6 +214,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'discharge_summaries', documentName: 'Hospital discharge summaries' },
       { documentKey: 'insurance_claims', documentName: 'Health insurance claim documents' },
       { documentKey: 'disability_certificate', documentName: 'Disability certificate' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -210,6 +226,8 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'salary_slips', documentName: 'Salary slips' },
       { documentKey: 'experience_relieving_letters', documentName: 'Experience / relieving letters' },
       { documentKey: 'epf_uan_documents', documentName: 'EPF UAN documents' },
+      { documentKey: 'resume_cv', documentName: 'Resume / CV' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -224,6 +242,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       // and are listed here as well. Nothing is ever filed under this pair — see
       // src/lib/categoryMirrors.ts. The row stays because it IS the Vehicle tile.
       { documentKey: 'insurance_cross_ref', documentName: 'Vehicle insurance' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -236,6 +255,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'caste_income_certificates', documentName: 'Caste / income certificates' },
       { documentKey: 'senior_citizen_card', documentName: 'Senior citizen card' },
       { documentKey: 'oci_visa_residency', documentName: 'OCI card / visa / residency permits (NRI documents)' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -245,6 +265,10 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
     subCategories: [
       { documentKey: 'appliance_warranties', documentName: 'Appliance warranties' },
       { documentKey: 'amc_contracts', documentName: 'AMC contracts' },
+      // 0073. A shop's bill for goods bought — before it, a retail tax invoice
+      // had nowhere to go and fell to Others.
+      { documentKey: 'purchase_bills', documentName: 'Purchase bills / shopping invoices & receipts' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -254,6 +278,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
     subCategories: [
       { documentKey: 'rental_agreements', documentName: 'Rental agreements' },
       { documentKey: 'subscription_receipts', documentName: 'Subscription receipts / contracts (OTT, SaaS, gym, etc.)' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -264,6 +289,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'electricity', documentName: 'Electricity bills' },
       { documentKey: 'gas', documentName: 'Gas bills' },
       { documentKey: 'water', documentName: 'Water bills' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -275,6 +301,27 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'advance_tax_receipts', documentName: 'Advance tax payment receipts' },
       { documentKey: 'wealth_asset_declarations', documentName: 'Wealth / asset declaration documents' },
       { documentKey: 'pension_payment_order', documentName: 'Pension Payment Order (PPO) / retirement pension statements' },
+      { documentKey: 'other', documentName: 'Other' },
+    ],
+  },
+  {
+    /**
+     * Added by 0065 in the free slot 14. Before it, a flight e-ticket had
+     * nowhere to go and the classifier — told never to use the fallback — filed
+     * it under Rentals & Subscriptions on the strength of a "convenience fee"
+     * and a card-offer banner.
+     */
+    moduleNo: 14,
+    moduleKey: 'travel',
+    moduleName: 'Travel & Tickets',
+    subCategories: [
+      { documentKey: 'flight_tickets', documentName: 'Flight tickets / e-tickets' },
+      { documentKey: 'train_tickets', documentName: 'Train tickets (IRCTC etc.)' },
+      { documentKey: 'bus_tickets', documentName: 'Bus tickets' },
+      { documentKey: 'hotel_bookings', documentName: 'Hotel / stay booking confirmations' },
+      { documentKey: 'cab_car_rentals', documentName: 'Cab / self-drive car rental bookings' },
+      { documentKey: 'event_tickets', documentName: 'Event, movie & other tickets' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -292,7 +339,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
   },
 
   // ── THE BUSINESS TAXONOMY ────────────────────────────────────────────────
-  // Modules 101-114, added for the Business Account. They live in this same
+  // Modules 101-115, added for the Business Account (115 by 0065). They live in this same
   // list, and therefore in the same global `document_categories` table, because
   // a module key is simultaneously the permission key, the Drive folder name
   // and the AAD binding — a second parallel taxonomy would need a second copy
@@ -314,6 +361,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'shop_establishment_license', documentName: 'Shop & Establishment License' },
       { documentKey: 'pan_card', documentName: 'PAN Card (Business)' },
       { documentKey: 'tan_certificate', documentName: 'TAN Certificate' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -328,6 +376,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'advance_tax_challans', documentName: 'Advance Tax Challans' },
       { documentKey: 'professional_tax_registration', documentName: 'Professional Tax Registration' },
       { documentKey: 'tax_audit_reports', documentName: 'Tax Audit Reports (Form 3CA / 3CB / 3CD)' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -343,6 +392,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'ledger_trial_balance', documentName: 'Ledger / Trial Balance' },
       { documentKey: 'invoices', documentName: 'Invoices (Sales & Purchase)' },
       { documentKey: 'credit_debit_notes', documentName: 'Credit / Debit Notes' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -357,6 +407,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'bank_guarantee', documentName: 'Bank Guarantee' },
       { documentKey: 'letter_of_credit', documentName: 'Letter of Credit' },
       { documentKey: 'cheque_rtgs_neft_records', documentName: 'Cheque Books / RTGS-NEFT Records' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -371,6 +422,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'fire_safety_certificate', documentName: 'Fire Safety Certificate' },
       { documentKey: 'pollution_control_clearance', documentName: 'Pollution Control Board Clearance' },
       { documentKey: 'industry_regulatory_licenses', documentName: 'Industry-specific Regulatory Licenses' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -384,6 +436,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'labour_law_compliance', documentName: 'Labour Law Compliance Records' },
       { documentKey: 'statutory_audit_reports', documentName: 'Statutory Audit Reports' },
       { documentKey: 'board_resolutions', documentName: 'Board Resolutions' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -398,6 +451,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'employment_contracts', documentName: 'Employment Contracts' },
       { documentKey: 'franchise_agreements', documentName: 'Franchise Agreements' },
       { documentKey: 'mou', documentName: 'Memorandum of Understanding (MOU)' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -412,6 +466,8 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'payroll_records', documentName: 'Payroll Records' },
       { documentKey: 'pf_esi_employee_records', documentName: 'PF / ESI Employee Records' },
       { documentKey: 'performance_appraisals', documentName: 'Performance Appraisal Records' },
+      { documentKey: 'resumes_cvs', documentName: 'Resumes / CVs' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -424,6 +480,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'copyright_registration', documentName: 'Copyright Registration' },
       { documentKey: 'trade_secret_documentation', documentName: 'Trade Secret Documentation' },
       { documentKey: 'domain_brand_ownership', documentName: 'Domain / Brand Ownership Records' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -436,6 +493,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'employee_group_insurance', documentName: 'Employee Group Insurance' },
       { documentKey: 'fire_theft_insurance', documentName: 'Fire & Theft Insurance' },
       { documentKey: 'marine_cargo_insurance', documentName: 'Marine / Cargo Insurance' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -448,6 +506,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'shareholder_agreements', documentName: 'Shareholder Agreements' },
       { documentKey: 'statutory_registers', documentName: 'Statutory Registers (Members, Directors, Charges)' },
       { documentKey: 'director_kyc', documentName: 'Director KYC (DIN-related)' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -459,6 +518,7 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'vendor_contracts', documentName: 'Vendor Contracts' },
       { documentKey: 'quality_certifications', documentName: 'Quality Certifications' },
       { documentKey: 'supplier_compliance', documentName: 'Supplier Compliance Documents' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -466,10 +526,18 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
     moduleKey: 'biz_sales',
     moduleName: 'Sales & Marketing',
     subCategories: [
-      { documentKey: 'sales_agreements', documentName: 'Sales Agreements' },
-      { documentKey: 'marketing_collateral_approvals', documentName: 'Marketing Collateral Approvals' },
-      { documentKey: 'customer_contracts_slas', documentName: 'Customer Contracts / SLAs' },
-      { documentKey: 'warranty_documents', documentName: 'Warranty Documents' },
+      // 0095 retired sales_agreements, marketing_collateral_approvals,
+      // customer_contracts_slas and warranty_documents (is_active = false).
+      // Their keys name Drive folders and bind ciphertext AAD, so they are
+      // never reused or deleted; they are simply absent from this list.
+      { documentKey: 'company_profile', documentName: 'Company Profile' },
+      { documentKey: 'pitch_deck', documentName: 'Pitch Deck' },
+      { documentKey: 'marketing_deck', documentName: 'Marketing Deck' },
+      { documentKey: 'marketing_materials', documentName: 'Marketing Materials' },
+      { documentKey: 'brochures_catalogs', documentName: 'Brochures & Catalogs' },
+      { documentKey: 'case_studies_testimonials', documentName: 'Case Studies & Testimonials' },
+      { documentKey: 'price_lists_quotations', documentName: 'Price Lists & Quotations' },
+      { documentKey: 'other', documentName: 'Other' },
     ],
   },
   {
@@ -481,6 +549,37 @@ export const DOCUMENT_CATEGORY_MODULES: readonly DocumentCategoryModule[] = [
       { documentKey: 'asset_registers', documentName: 'Asset Registers' },
       { documentKey: 'equipment_purchase_maintenance', documentName: 'Equipment Purchase / Maintenance Records' },
       { documentKey: 'utility_bills', documentName: 'Utility Bills (Business Premises)' },
+      { documentKey: 'other', documentName: 'Other' },
+    ],
+  },
+  {
+    // Added by 0065, alongside the personal `travel` module.
+    moduleNo: 115,
+    moduleKey: 'biz_travel',
+    moduleName: 'Travel & Expenses',
+    subCategories: [
+      { documentKey: 'flight_tickets', documentName: 'Flight tickets / e-tickets' },
+      { documentKey: 'train_tickets', documentName: 'Train tickets' },
+      { documentKey: 'bus_tickets', documentName: 'Bus tickets' },
+      { documentKey: 'hotel_bookings', documentName: 'Hotel / stay booking confirmations' },
+      { documentKey: 'cab_car_rentals', documentName: 'Cab / car rental bookings' },
+      { documentKey: 'travel_expense_claims', documentName: 'Travel expense claims / reimbursements' },
+      { documentKey: 'other', documentName: 'Other' },
+    ],
+  },
+  {
+    /**
+     * The company's catch-all, added by 0067 — the business twin of `other`.
+     * A company document the classifier could not place used to come back with
+     * no category at all, and the member faced a blank picker. It lands here
+     * instead: visible, saveable, and changed from the picker or the edit
+     * dialog like any other category. Hidden from the sidebar, like `other`.
+     */
+    moduleNo: 116,
+    moduleKey: 'biz_other',
+    moduleName: 'Others',
+    subCategories: [
+      { documentKey: 'uncategorized', documentName: 'Others' },
     ],
   },
 ] as const;
@@ -498,6 +597,61 @@ export const UNCATEGORIZED = {
   moduleName: 'Others',
   documentName: 'Others',
 } as const;
+
+/** The company workspace's catch-all — `UNCATEGORIZED` for the business taxonomy. */
+export const BUSINESS_UNCATEGORIZED = {
+  moduleNo: 116,
+  moduleKey: 'biz_other',
+  documentKey: 'uncategorized',
+  moduleName: 'Others',
+  documentName: 'Others',
+} as const;
+
+/** Every catch-all module key — `other` and `biz_other`. */
+export const CATCH_ALL_MODULE_KEYS: readonly string[] = [
+  UNCATEGORIZED.moduleKey, BUSINESS_UNCATEGORIZED.moduleKey,
+];
+
+/** The catch-all an unplaced document of this taxonomy files under. */
+export function catchAllFor(scope: 'personal' | 'business' = 'personal') {
+  return scope === 'business' ? BUSINESS_UNCATEGORIZED : UNCATEGORIZED;
+}
+
+/**
+ * Is this pair a catch-all — the classifier saying "I don't know" rather than
+ * naming a category? True for either taxonomy's.
+ */
+export function isCatchAll(key: { moduleKey?: unknown; documentKey?: unknown } | null | undefined): boolean {
+  return Boolean(key)
+    && CATCH_ALL_MODULE_KEYS.includes(key!.moduleKey as string)
+    && key!.documentKey === UNCATEGORIZED.documentKey;
+}
+
+/**
+ * The document key of every real module's own "Other" (0084).
+ *
+ * Not a catch-all: the MODULE is known, only the sub-category is not, so the
+ * record stays in its module's list. Deliberately a new key rather than the
+ * `miscellaneous` 0023 retired and 0036 reaped — a key is a Drive path and an
+ * AAD binding, and reusing a dead one invites old ciphertext to match.
+ */
+export const MODULE_OTHER_KEY = 'other';
+
+/** Is this pair a module's own "Other" — `insurance/other`, `biz_hr/other`? */
+export function isModuleOther(key: { moduleKey?: unknown; documentKey?: unknown } | null | undefined): boolean {
+  return Boolean(key)
+    && key!.documentKey === MODULE_OTHER_KEY
+    && typeof key!.moduleKey === 'string'
+    && !CATCH_ALL_MODULE_KEYS.includes(key!.moduleKey);
+}
+
+/**
+ * May a document filed under this pair carry a member's own label
+ * (`documents.custom_subcategory`)? Under either kind of "Other", yes.
+ */
+export function acceptsCustomLabel(key: { moduleKey?: unknown; documentKey?: unknown } | null | undefined): boolean {
+  return isCatchAll(key) || isModuleOther(key);
+}
 
 export interface SeedCategoryRow {
   moduleNo: number;
@@ -530,7 +684,7 @@ export const DOCUMENT_CATEGORY_SEED: readonly SeedCategoryRow[] =
  * ║   TWO TAXONOMIES, ONE TABLE — the `biz_` prefix                          ║
  * ╚══════════════════════════════════════════════════════════════════════════╝
  *
- * Personal modules (1-15) and business modules (101-114) share
+ * Personal modules (1-15) and business modules (101-115) share
  * `document_categories`, and deliberately so. A module key is simultaneously
  * the `hasPermission` key, the Drive folder name and half the AAD binding — a
  * second, parallel taxonomy table would need a second copy of all three, and
@@ -552,6 +706,27 @@ export const DOCUMENT_CATEGORY_SEED: readonly SeedCategoryRow[] =
  * by `renderAiCategoryList` as an explicit Fallback stanza.
  */
 export const BUSINESS_MODULE_PREFIX = 'biz_';
+
+/**
+ * The two CLIENT DOCUMENTS modules — see src/lib/clientCategories.ts.
+ *
+ * Defined HERE, in the leaf, because `keysForWorkspace` below must be able to
+ * leave them out and clientCategories.ts imports THIS file, not the reverse.
+ * They are `biz_` modules (so every scope rule applies to them), but they are
+ * not part of a plain company workspace: a client document needs a client.
+ */
+export const CLIENT_INDIVIDUAL_MODULE = 'biz_client_individual';
+export const CLIENT_COMPANY_MODULE = 'biz_client_company';
+
+export function isClientModule(moduleKey: unknown): boolean {
+  return moduleKey === CLIENT_INDIVIDUAL_MODULE || moduleKey === CLIENT_COMPANY_MODULE;
+}
+
+/** Module number and display name of each client module — one definition, read by clientCategories.ts. */
+export const CLIENT_MODULE_DISPLAY = {
+  [CLIENT_INDIVIDUAL_MODULE]: { moduleNo: 117, moduleName: 'Client Documents — Individual' },
+  [CLIENT_COMPANY_MODULE]: { moduleNo: 118, moduleName: 'Client Documents — Company' },
+} as const;
 
 /** Which taxonomy a module belongs to. Not a permission and not an account type. */
 export type TaxonomyScope = 'personal' | 'business';
@@ -597,14 +772,19 @@ export function keysForWorkspace<T extends { moduleKey: string }>(
   keys: readonly T[],
   companyId: string | null | undefined,
 ): T[] {
-  return keys.filter((k) => belongsToWorkspace(k.moduleKey, companyId));
+  // The client modules are `biz_`, so `belongsToWorkspace` would admit them — and
+  // a plain company workspace must NOT offer them: the Document Manager's picker,
+  // list, dashboard and bulk routes are the company's OWN documents, and a client
+  // document there would have no client to belong to. They are reached through
+  // the Client Documents pages, which name the client.
+  return keys.filter((k) => belongsToWorkspace(k.moduleKey, companyId) && !isClientModule(k.moduleKey));
 }
 
 /** The personal modules, catch-all included. */
 export const PERSONAL_CATEGORY_MODULES: readonly DocumentCategoryModule[] =
   DOCUMENT_CATEGORY_MODULES.filter((m) => !isBusinessModule(m.moduleKey));
 
-/** The 14 business modules. */
+/** The 15 business modules. */
 export const BUSINESS_CATEGORY_MODULES: readonly DocumentCategoryModule[] =
   DOCUMENT_CATEGORY_MODULES.filter((m) => isBusinessModule(m.moduleKey));
 
@@ -631,6 +811,7 @@ export const MODULE_COLORS: Readonly<Record<string, { fg: string; bg: string }>>
   rentals_subscriptions: { fg: '#ec4899', bg: 'rgba(236, 72, 153, 0.12)' },
   utility_bills: { fg: '#84cc16', bg: 'rgba(132, 204, 22, 0.12)' },
   tax_compliance: { fg: '#0ea5e9', bg: 'rgba(14, 165, 233, 0.12)' },
+  travel: { fg: '#0284c7', bg: 'rgba(2, 132, 199, 0.12)' },
   other: { fg: '#94a3b8', bg: 'rgba(148, 163, 184, 0.12)' },
 
   // Business taxonomy. `biz_registration` inherits the indigo of the personal
@@ -649,6 +830,8 @@ export const MODULE_COLORS: Readonly<Record<string, { fg: string; bg: string }>>
   biz_procurement: { fg: '#84cc16', bg: 'rgba(132, 204, 22, 0.12)' },
   biz_sales: { fg: '#eab308', bg: 'rgba(234, 179, 8, 0.12)' },
   biz_operations: { fg: '#ef4444', bg: 'rgba(239, 68, 68, 0.12)' },
+  biz_travel: { fg: '#0284c7', bg: 'rgba(2, 132, 199, 0.12)' },
+  biz_other: { fg: '#94a3b8', bg: 'rgba(148, 163, 184, 0.12)' },
 };
 
 export const DEFAULT_MODULE_COLOR = { fg: '#94a3b8', bg: 'rgba(148, 163, 184, 0.12)' };
@@ -704,6 +887,18 @@ export function categoryLabel(key: CategoryKey): string {
 export function categoryDisplay(
   key: CategoryKey,
 ): { moduleName: string; documentName: string; moduleNo: number } | undefined {
+  // A client category is named for what it derives from: `identity-pan_card` under
+  // Client Documents reads "PAN Card". The separator is the one clientCategories.ts
+  // defines; it is spelled out here because that file imports this one.
+  if (isClientModule(key.moduleKey)) {
+    const display = CLIENT_MODULE_DISPLAY[key.moduleKey as keyof typeof CLIENT_MODULE_DISPLAY];
+    if (key.documentKey === 'uncategorized') return { ...display, documentName: 'Others' };
+    const at = key.documentKey.indexOf('-');
+    const source = at > 0
+      ? DOCUMENT_CATEGORY_SEED.find((r) => r.moduleKey === key.documentKey.slice(0, at) && r.documentKey === key.documentKey.slice(at + 1))
+      : undefined;
+    return source ? { ...display, documentName: source.documentName } : undefined;
+  }
   const row = DOCUMENT_CATEGORY_SEED.find(
     (r) => r.moduleKey === key.moduleKey && r.documentKey === key.documentKey,
   );
@@ -749,43 +944,45 @@ export function subCategoriesFor(moduleKey: string): readonly DocumentSubCategor
  */
 const AI_MODULE_HINTS: Readonly<Record<string, string>> = {
   identity: 'Government photo ID and civil identity of a PERSON. Not a company\'s registrations.',
-  bank_investments: 'A private individual\'s banking, investments, loans and retirement savings.',
-  insurance: 'Any insurance POLICY or premium receipt — life, health, vehicle, home, term.',
+  bank_investments: 'A private individual\'s banking — including bank account statements and passbooks — investments, loans and retirement savings. Also a jeweller\'s or bullion dealer\'s bill for gold, silver or diamonds, and digital gold or Sovereign Gold Bond statements.',
+  insurance: 'Any insurance POLICY or premium receipt — life, health, vehicle, home, term. Also an employer\'s group health insurance policy or e-card, often issued by a TPA, naming an employee code and the employer as policy holder.',
   property_legal: 'Ownership, transfer and inheritance of immovable property; deeds and court orders.',
   education: 'Proof of study: mark sheets, degrees, transfer certificates, exam scorecards.',
   health_medical: 'Anything issued by a doctor, hospital, lab or vaccination centre about a patient.',
-  employment: 'The employer-employee relationship: hiring, pay, leaving, provident fund.',
+  employment: 'The employer-employee relationship: hiring, pay, leaving, provident fund — and a person\'s own resume or CV (career history, skills, qualifications).',
   vehicle: 'Papers that follow the VEHICLE itself — registration, emissions, purchase. A motor insurance policy is Insurance, and is listed under Vehicle from there.',
   civil_government: 'Civil status and entitlement certificates issued by a government body.',
-  warranty_amc: 'Cover for an appliance or equipment: warranty cards, annual maintenance contracts.',
-  rentals_subscriptions: 'Recurring agreements to use something owned by someone else.',
+  warranty_amc: 'Cover for an appliance or equipment: warranty cards, annual maintenance contracts. Also a shop or online store\'s bill, tax invoice or purchase receipt for goods a person BOUGHT (clothes, bags, electronics, furniture, groceries) — whether or not a warranty is printed. Not a bill for gold, silver or diamond jewellery, coins or bars, which is Bank & Investments. Not a utility bill, a subscription or a ticket.',
+  rentals_subscriptions: 'Ongoing agreements that renew or recur: a rental or lease, or a periodic service plan (OTT, SaaS, gym). Not a one-off booking or ticket.',
   utility_bills: 'A periodic consumption bill for electricity, gas or water at a premises.',
   tax_compliance: 'Tax deducted, tax paid in advance, declared wealth, pension orders.',
+  travel: 'A booking or ticket for one journey, stay or event — PNR, booking ID, date of travel. A one-off purchase, never a subscription, even when the page carries offers or a convenience fee.',
 
   // Business taxonomy. These modules are only ever rendered into a prompt for a
   // BUSINESS scan (see `buildAiCategoryList`), so the boundaries they state are
   // against each other, not against the personal modules above.
   biz_registration: 'A company\'s own EXISTENCE and legal form — how the entity was constituted and registered.',
   biz_tax: 'The entity\'s tax registrations, periodic returns and tax audit reports.',
-  biz_finance: 'Books of account and financial statements. Not bank-issued paper, which is Banking & Credit.',
-  biz_banking: 'Paper the BANK issues to the entity — facilities, sanctions, guarantees and instruments.',
+  biz_finance: 'Books of account, financial statements, invoices — and the entity\'s bank account statements.',
+  biz_banking: 'Credit and account paperwork the BANK issues to the entity — facilities, sanctions, guarantees and instruments. Not account statements, which are Financial & Accounting.',
   biz_licenses: 'Permission from a REGULATOR to operate or to trade in something. Not the entity registration itself.',
   biz_compliance: 'Periodic statutory FILINGS and returns made to a registrar or a labour authority.',
   biz_contracts: 'An agreement with an OUTSIDE party. Staff paperwork belongs to Human Resources.',
-  biz_hr: 'Paperwork about the entity\'s own EMPLOYEES — hiring, pay and appraisal.',
+  biz_hr: 'Paperwork about the entity\'s own EMPLOYEES — hiring, pay and appraisal — including an employee\'s or job candidate\'s resume or CV.',
   biz_ip: 'Registered or asserted ownership of a mark, an invention, a work or a name.',
   biz_insurance: 'An insurance POLICY held by the entity. Employee group cover sits here, not in Human Resources.',
   biz_governance: 'How the company is DIRECTED — meetings, members, officers and statutory registers.',
   biz_procurement: 'The BUYING side: orders raised on suppliers and the compliance evidence they provide.',
-  biz_sales: 'The SELLING side: what was promised to a customer and the collateral that promised it.',
+  biz_sales: 'The company\'s own SELLING and marketing collateral: company profile, pitch and marketing decks, brochures, catalogs, case studies and price lists. Customer contracts sit in Contracts & Agreements.',
   biz_operations: 'Physical premises and things the entity OWNS or runs, and the bills for them.',
+  biz_travel: 'Staff business travel: tickets, stay bookings and the expense claims for them. Not premises or assets, which are Operations.',
 };
 
 /**
  * The taxonomy rendered for an AI prompt, grouped by module:
  *
  *   Module 1 — Identity (moduleKey: "identity"):
- *     - "aadhaar_card": Aadhaar Card (all members)
+ *     - "aadhaar_card": Aadhaar Card
  *     …
  *
  * The module key is spelled out in the header so the model can emit both halves
@@ -829,9 +1026,13 @@ export interface AiCategoryModule {
  * classifier would start disagreeing about where a document goes — the failure
  * the module-hints comment above warns about, one level up.
  */
-export function renderAiCategoryList(modules: readonly AiCategoryModule[]): string {
+export function renderAiCategoryList(
+  modules: readonly AiCategoryModule[],
+  scope: TaxonomyScope = modules.some((m) => isBusinessModule(m.moduleKey)) ? 'business' : 'personal',
+): string {
+  const fallback = catchAllFor(scope);
   const rendered = modules
-    .filter((m) => m.moduleKey !== UNCATEGORIZED.moduleKey)
+    .filter((m) => !CATCH_ALL_MODULE_KEYS.includes(m.moduleKey))
     .map((m) => {
       const items = m.subCategories
         // A mirror alias is a second ADDRESS for another module's category, not
@@ -840,7 +1041,11 @@ export function renderAiCategoryList(modules: readonly AiCategoryModule[]): stri
         // policies somewhere nothing lists them. Its canonical is still here,
         // under the module that owns it.
         .filter((s) => !isMirrorAlias({ moduleKey: m.moduleKey, documentKey: s.documentKey }))
-        .map((s) => `     - "${s.documentKey}": ${s.documentName}`)
+        // A module's own "Other" is a last resort WITHIN the module, stated as
+        // such so the model does not reach for it ahead of a real sub-category.
+        .map((s) => (isModuleOther({ moduleKey: m.moduleKey, documentKey: s.documentKey })
+          ? `     - "${s.documentKey}": ${s.documentName} (use ONLY when the document clearly belongs to this module but fits none of its other entries)`
+          : `     - "${s.documentKey}": ${s.documentName}`))
         .join('\n');
       // The hint goes on its OWN line, below the heading and above the
       // entries — the heading's exact shape is what the model pairs the two
@@ -855,7 +1060,7 @@ export function renderAiCategoryList(modules: readonly AiCategoryModule[]): stri
 
   return [
     ...rendered,
-    `   Fallback (moduleKey: "${UNCATEGORIZED.moduleKey}"):\n     - "${UNCATEGORIZED.documentKey}": use ONLY when the document genuinely fits none of the above.`,
+    `   Fallback (moduleKey: "${fallback.moduleKey}"):\n     - "${fallback.documentKey}": use ONLY when the document genuinely fits none of the above.`,
   ].join('\n');
 }
 
@@ -876,5 +1081,6 @@ export function renderAiCategoryList(modules: readonly AiCategoryModule[]): stri
 export function buildAiCategoryList(scope: TaxonomyScope = 'personal'): string {
   return renderAiCategoryList(
     scope === 'business' ? BUSINESS_CATEGORY_MODULES : PERSONAL_CATEGORY_MODULES,
+    scope,
   );
 }

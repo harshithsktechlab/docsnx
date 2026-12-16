@@ -44,7 +44,7 @@ import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import {
   AlertCircle, AlertTriangle, ArrowLeft, CalendarClock, ChevronRight, Clock,
   Download, Eye, FileText, FolderOpen, HardDrive, Loader2, Lock,
-  Pencil, Plus, Printer, Share2, ShieldAlert, Trash2, Users,
+  Pencil, Plus, Printer, Share2, ShieldAlert, Tag, Trash2, Users,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -63,14 +63,23 @@ import {
 } from '@/lib/sharePrintHelper';
 import { reportShareResult } from '@/lib/shareToast';
 import { apiRequest } from '@/lib/net/apiRequest';
+import { applyRotation } from '@/lib/records/applyRotation';
+import { clientIdFromPath } from '@/lib/net/useWorkspaceApi';
 import { toastApiError } from '@/lib/net/toastApiError';
 import FilePreviewPane from '@/components/records/FilePreviewPane';
 import { CUSTOM_FIELDS_KEY } from '@/lib/records/fieldValidation';
 import { LINKED_CARDS_KEY } from '@/lib/records/linkedCards';
-import { MODULE_COLORS, DEFAULT_MODULE_COLOR } from '@/lib/documentCategories';
-import { scopeForCategory } from '@/lib/records/registry';
+import { MODULE_COLORS, DEFAULT_MODULE_COLOR, isCatchAll } from '@/lib/documentCategories';
+import { UNLABELLED } from '@/lib/records/customSubcategory';
+import { scopeForCategory, homeScopeForModule } from '@/lib/records/registry';
 import { MODULE_BASE, ALL_NAV_MODULES } from '@/lib/moduleRegistry';
 import CategoryRecordForm from '@/app/components/CategoryRecordForm';
+import { AttachmentThumb, attachmentUrl } from '@/app/components/RecordPhotos';
+import { invalidateLinkedRecords, linkedRecordLabel, useLinkedRecords } from '@/app/components/useLinkedRecords';
+import {
+  LOCKERS, LOCKER_ITEMS, LockerInventoryPanel, itemsInLocker, useLockerColumns,
+} from '@/app/components/LockerWorkspace';
+import { formatFieldValue } from '@/lib/records/fieldRefs';
 import PageContainer from '@/app/components/PageContainer';
 import MobileActionFab from '@/app/components/MobileActionFab';
 
@@ -81,6 +90,15 @@ function formatBytes(bytes) {
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/** A renewal's countdown in words: "in 17 days", "Due today", "Overdue by 3 days". */
+function dueInWords(daysLeft) {
+  const n = Math.abs(daysLeft);
+  const days = `${n} day${n === 1 ? '' : 's'}`;
+  if (daysLeft < 0) return `Overdue by ${days}`;
+  if (daysLeft === 0) return 'Due today';
+  return `in ${days}`;
 }
 
 function StatTile({ icon: Icon, label, value, tone = 'default', hint }) {
@@ -119,8 +137,27 @@ function StatTile({ icon: Icon, label, value, tone = 'default', hint }) {
  * whether a company qualifies the request. `companyId` arrives through
  * `useParams`, so it is simply absent on the personal route.
  */
-export default function SubCategoryWorkspace() {
-  const { moduleKey, documentKey, companyId } = useParams();
+export default function SubCategoryWorkspace({
+  moduleKey: moduleKeyProp,
+  documentKey: documentKeyProp,
+  backHref,
+  backLabel,
+  addBlockedMessage,
+} = {}) {
+  const params = useParams();
+  const { companyId } = params;
+  // The two props are for the CLIENT pages (/business/<id>/clients/<clientId>/<d>),
+  // whose URL names a client and a document key but not a module — the module is
+  // the client type's. Everywhere else they are absent and the URL decides.
+  const moduleKey = moduleKeyProp ?? params.moduleKey;
+  const documentKey = documentKeyProp ?? params.documentKey;
+  /**
+   * The client these records belong to, on a client page; null everywhere else.
+   * Read from the path by the same helper `withCompany` uses, so the requests
+   * this page builds BY HAND below and the ones its child components build
+   * through `withCompany` cannot disagree about it.
+   */
+  const clientId = clientIdFromPath(typeof window === 'undefined' ? '' : window.location.pathname);
   /**
    * Appended to every request this page makes.
    *
@@ -128,7 +165,9 @@ export default function SubCategoryWorkspace() {
    * and a personal module with one are both 400s — so this is not a filter that
    * can be forgotten into a wrong-but-plausible result.
    */
-  const companyParam = companyId ? `companyId=${encodeURIComponent(companyId)}` : '';
+  const companyParam = companyId
+    ? `companyId=${encodeURIComponent(companyId)}${clientId ? `&clientId=${encodeURIComponent(clientId)}` : ''}`
+    : '';
   /** Prefix for every link out of this page. */
   const prefix = companyId ? `/business/${companyId}` : '';
   const router = useRouter();
@@ -151,6 +190,12 @@ export default function SubCategoryWorkspace() {
   const [fieldSpecs, setFieldSpecs] = useState([]);
   /** The record open in the preview modal. The bytes are FilePreviewPane's. */
   const [previewRecord, setPreviewRecord] = useState(null);
+  /** Which photo of `previewRecord` is shown; null is its own document (0069). */
+  const [previewAttachment, setPreviewAttachment] = useState(null);
+  /** "Add item to this locker" — the item form, opened from the lockers page. */
+  const [itemFormLocker, setItemFormLocker] = useState(null);
+  /** Bumped after an item is added from here, so the inventory re-reads. */
+  const [inventoryRefresh, setInventoryRefresh] = useState(0);
 
   const tab = searchParams.get('tab') === 'files' ? 'files' : 'summary';
   const colors = MODULE_COLORS[moduleKey] || DEFAULT_MODULE_COLOR;
@@ -161,11 +206,16 @@ export default function SubCategoryWorkspace() {
   // list already returns a `filePath` resolved against the scope that OWNS the
   // category, which need not be this page's (see records/fileUrl.ts).
   const scope = useMemo(
-    () => scopeForCategory({ moduleKey, documentKey }),
+    // A category a super admin created after this build is in no scope's list;
+    // the server files it under its module's home scope (records/handler.ts),
+    // so the client must address it the same way.
+    () => scopeForCategory({ moduleKey, documentKey }) ?? homeScopeForModule(moduleKey),
     [moduleKey, documentKey],
   );
 
-  const canAdd = clientCan(user, moduleKey, documentKey, 'add');
+  // A client page whose kind of client has nothing ticked yet: configuring comes
+  // first, so adding is off (the server refuses it too) and the page says why.
+  const canAdd = !addBlockedMessage && clientCan(user, moduleKey, documentKey, 'add');
   const canEdit = clientCan(user, moduleKey, documentKey, 'edit');
   const canDelete = clientCan(user, moduleKey, documentKey, 'delete');
   // Taking a copy out is what `share` governs — see the file route. A view-only
@@ -199,6 +249,7 @@ export default function SubCategoryWorkspace() {
       const qs = new URLSearchParams(window.location.search);
       qs.delete('tab');
       if (companyParam) qs.set('companyId', companyId);
+      if (clientId) qs.set('clientId', clientId);
       const outcome = await apiRequest(`/api/modules/${moduleKey}/${documentKey}?${qs.toString()}`);
       if (!outcome.ok) {
         // 403 and 404 are answered by the page itself — a permission wall and a
@@ -295,10 +346,40 @@ export default function SubCategoryWorkspace() {
    * "Number" for a category that declares none, and while the spec is still
    * loading — a heading that appears late is better than one that changes.
    */
+  /**
+   * The records a `record_link` field here points at, so a print-out or a
+   * share sheet names the locker rather than printing its id. Null target —
+   * nothing loaded — for the categories with no link field.
+   */
+  const linkSpec = useMemo(
+    () => fieldSpecs.find((f) => f.dataType === 'record_link' && f.linkTarget) || null,
+    [fieldSpecs],
+  );
+  const linkedTargets = useLinkedRecords(linkSpec?.linkTarget || null);
+  const linkTitles = useMemo(
+    () => new Map(linkedTargets.records.map((r) => [r.id, linkedRecordLabel(r)])),
+    [linkedTargets.records],
+  );
+
+  const isLockers = moduleKey === LOCKERS.moduleKey && documentKey === LOCKERS.documentKey;
+  const canAddItems = clientCan(user, LOCKER_ITEMS.moduleKey, LOCKER_ITEMS.documentKey, 'add');
+
   const numberLabel = useMemo(() => {
     const identifier = fieldSpecs.find((f) => f.isIdentifier);
     return identifier?.fieldLabel || 'Number';
   }, [fieldSpecs]);
+
+  /** Others (0068): records carry the member's own labels, grouped and filtered by. */
+  const catchAll = isCatchAll({ moduleKey, documentKey });
+
+  /** Open the Files tab filtered to one label — `'none'` is "no label". */
+  const openLabel = (label) => {
+    const params = new URLSearchParams(searchParams.toString());
+    params.set('tab', 'files');
+    params.set('label', label ?? 'none');
+    params.delete('page');
+    router.replace(`?${params.toString()}`, { scroll: false });
+  };
 
   const setTab = (next) => {
     const params = new URLSearchParams(searchParams.toString());
@@ -311,6 +392,20 @@ export default function SubCategoryWorkspace() {
     setFormHolder(holderId);
     setFormOpen(true);
   };
+
+  // `?add=1` opens the add form straight away: the client page's "Add document"
+  // picks a type and lands here, and a second click on "Add …" would be a pointless
+  // step. Once, and only when adding is possible; the parameter is then dropped so
+  // a refresh or a back-navigation does not reopen it.
+  useEffect(() => {
+    if (searchParams.get('add') !== '1' || !canAdd || !user) return;
+    openForm();
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete('add');
+    const rest = params.toString();
+    router.replace(rest ? `?${rest}` : window.location.pathname, { scroll: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, canAdd, user]);
 
   /**
    * Edit a record in the same generated form that added it.
@@ -343,7 +438,14 @@ export default function SubCategoryWorkspace() {
   };
 
   const remove = async (record) => {
-    if (!window.confirm(`Delete "${record.title}"? It moves to deleted records.`)) return;
+    // A locker that still holds items is asked about twice: the items stay,
+    // but they will say "Locker removed" until moved.
+    let warning = '';
+    if (isLockers) {
+      const held = itemsInLocker(lockerItems.records, record.id);
+      if (held > 0) warning = `\n\n${held} item${held === 1 ? '' : 's'} in the inventory still point at this locker and will show "Locker removed".`;
+    }
+    if (!window.confirm(`Delete "${record.title}"? It moves to deleted records.${warning}`)) return;
     setBusyId(record.id);
     try {
       const outcome = await apiRequest(
@@ -358,6 +460,7 @@ export default function SubCategoryWorkspace() {
         return;
       }
       toast.success('Record deleted');
+      invalidateLinkedRecords({ moduleKey, documentKey });
       loadList();
       loadSummary();
     } finally {
@@ -433,7 +536,8 @@ export default function SubCategoryWorkspace() {
       seen.add(key);
       const value = masked[key] ?? open[key];
       if (value === undefined || value === null || value === '') continue;
-      out.push({ label: spec.fieldLabel || key, value: String(value) });
+      // A pointer (0069) prints what it points at, never an id.
+      out.push({ label: spec.fieldLabel || key, value: formatFieldValue(spec, value, { linkTitles }) });
     }
     // Anything the spec no longer declares but the record still holds. Masked
     // spread LAST, so it wins here for the same reason.
@@ -448,7 +552,7 @@ export default function SubCategoryWorkspace() {
     // as 'All members'. See holderDisplayName.
     out.push({ label: 'Belongs to', value: record.display?.holderName || '' });
     return out.filter((f) => f.value !== '');
-  }, [fieldSpecs]);
+  }, [fieldSpecs, linkTitles]);
 
   /** The shape `shareRecords`/`printRecords` read a record as. */
   const shareItem = useCallback((record) => ({
@@ -476,7 +580,45 @@ export default function SubCategoryWorkspace() {
 
   // The pane resets itself when the record changes — there is no local blob or
   // error to clear here any more.
-  const openPreview = (record) => setPreviewRecord(record);
+  const openPreview = (record) => {
+    setPreviewRecord(record);
+    // No document but photos: open on the first photo rather than an empty pane.
+    setPreviewAttachment(!record.filePath && record.attachments?.length ? record.attachments[0].id : null);
+  };
+  /** Something to look at: the document, or at least one photo. */
+  const hasPreview = (record) => Boolean(record.filePath || record.attachments?.length);
+  /** A record's own scope — a locker item opened from the lockers page is not this page's. */
+  const scopeOf = (record) => scopeForCategory({
+    moduleKey: record.categoryModuleKey || moduleKey,
+    documentKey: record.categoryDocumentKey || documentKey,
+  }) || scope;
+
+  const lockerColumns = useLockerColumns({ moduleKey, documentKey }, { onPreview: openPreview });
+  // Read for the locker delete warning; a null target on every other page.
+  const lockerItems = useLinkedRecords(isLockers ? LOCKER_ITEMS : null);
+
+  /**
+   * Remember the turn a member gave the open record's scan (0085). Throws so the
+   * pane can put the picture back and say so. `previewRecord` and the list row
+   * are both updated: reopening the same row would otherwise rebuild the dialog
+   * from the stale `rotation` it was listed with and turn the scan back.
+   */
+  const saveRotation = async (degrees) => {
+    const id = previewRecord?.id;
+    if (!id) return undefined;
+    // Rewrites the stored file (rotation → 0, new size) — or, for a type that
+    // cannot be rewritten, keeps only the display preference.
+    const outcome = await applyRotation((url, init) => apiRequest(
+      companyParam ? `${url}${url.includes('?') ? '&' : '?'}${companyParam}` : url,
+      init,
+    ), id, degrees);
+    const patch = outcome.mode === 'file'
+      ? { rotation: 0, ...(outcome.fileSize ? { fileSize: outcome.fileSize } : {}) }
+      : { rotation: outcome.rotation };
+    setPreviewRecord((prev) => (prev && prev.id === id ? { ...prev, ...patch } : prev));
+    setRecords((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+    return outcome;
+  };
 
   const download = async (record) => {
     if (!record.filePath) {
@@ -511,7 +653,7 @@ export default function SubCategoryWorkspace() {
           </h1>
           <p className="text-sm text-muted-foreground">
             {denied
-              ? 'Ask a workspace admin to grant you access to it under Members → Permissions.'
+              ? 'Ask a workspace admin to grant you access to it under Users → Permissions.'
               : 'The link may be out of date. Pick a sub-category from the sidebar to continue.'}
           </p>
         </div>
@@ -535,10 +677,10 @@ export default function SubCategoryWorkspace() {
           </span>
           <div className="flex flex-col min-w-0">
             <button
-              onClick={() => router.push(`${prefix}${MODULE_BASE}/${moduleKey}`)}
+              onClick={() => router.push(backHref ?? `${prefix}${MODULE_BASE}/${moduleKey}`)}
               className="flex items-center gap-1 text-xs font-semibold text-muted-foreground hover:text-primary transition-colors w-fit"
             >
-              {moduleName}
+              {backLabel ?? moduleName}
               <ChevronRight size={11} />
             </button>
             <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-foreground capitalize truncate">
@@ -556,6 +698,9 @@ export default function SubCategoryWorkspace() {
           </div>
         </div>
 
+        {addBlockedMessage && (
+          <p role="status" className="text-xs text-warning-text max-w-xs">{addBlockedMessage}</p>
+        )}
         {canAdd && (
           <Button onClick={() => openForm()} className="gap-2 hidden sm:flex">
             <Plus size={15} /> Add {categoryName.toLowerCase()}
@@ -612,6 +757,16 @@ export default function SubCategoryWorkspace() {
                 />
               </div>
 
+              {/* Bank lockers (0069/0070): what each locker holds, and its weight. */}
+              {isLockers && (
+                <LockerInventoryPanel
+                  canAddItems={canAddItems}
+                  onAddItem={(lockerId) => setItemFormLocker(lockerId)}
+                  onPreviewItem={openPreview}
+                  refreshKey={inventoryRefresh}
+                />
+              )}
+
               {/*
                 * Equal-height cards in a two-column grid.
                 *
@@ -622,6 +777,41 @@ export default function SubCategoryWorkspace() {
                 * deliberate layout rather than a broken one.
                 */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 auto-rows-fr">
+                {/* Others only: what the member has called what landed here. */}
+                {catchAll && summary.labels && (
+                  <Card className="border-border/50 bg-card flex flex-col">
+                    <CardHeader className="pb-2">
+                      <CardTitle className="text-sm font-bold flex items-center gap-2">
+                        <Tag size={15} className="text-primary" />
+                        By label
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent className="flex-1">
+                      {summary.labels.length === 0 ? (
+                        <p className="text-xs text-muted-foreground">
+                          Nothing here yet. Documents the AI cannot place land in Others — give them a label to group them.
+                        </p>
+                      ) : (
+                        <div className="flex flex-col gap-1">
+                          {summary.labels.map((l) => (
+                            <button
+                              key={l.label ?? '__none'}
+                              type="button"
+                              onClick={() => openLabel(l.label)}
+                              className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-muted/40"
+                            >
+                              <span className={cn('truncate', l.label ? 'font-medium text-foreground' : 'text-muted-foreground')}>
+                                {l.label ?? `${UNLABELLED} (no label)`}
+                              </span>
+                              <span className="tabular-nums text-muted-foreground">{l.count}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </CardContent>
+                  </Card>
+                )}
+
                 {/* Renewals & expiry */}
                 <Card className="border-border/50 bg-card flex flex-col">
                   <CardHeader className="pb-2">
@@ -664,7 +854,7 @@ export default function SubCategoryWorkspace() {
                                 {summary.renewals.dueWithin?.[days] ?? 0}
                               </span>
                               <span className="text-xs font-semibold uppercase text-muted-foreground">
-                                {days}d
+                                {days} days
                               </span>
                             </div>
                           ))}
@@ -684,43 +874,43 @@ export default function SubCategoryWorkspace() {
                               <button
                                 key={item.id}
                                 onClick={() => openRecord(item.recordId)}
-                                className="flex items-center justify-between gap-3 rounded-lg border border-border/40 bg-background/30 px-3 py-2 text-left hover:border-primary/40 hover:bg-muted/30 transition-colors"
+                                className="flex min-w-0 flex-col gap-0.5 rounded-lg border border-border/40 bg-background/30 px-3 py-2 text-left hover:border-primary/40 hover:bg-muted/30 transition-colors"
                               >
-                                <span className="flex min-w-0 flex-col gap-0.5">
-                                  <span className="truncate text-xs font-bold text-foreground">
-                                    {item.recordTitle}
-                                  </span>
-                                  {/*
-                                    * `min-w-0` is the whole reason the badge no
-                                    * longer sits ON the holder name. This row is
-                                    * a nested flex container, so its automatic
-                                    * `min-width: auto` was its MIN-CONTENT width:
-                                    * the column above it shrank, this row did not,
-                                    * and its tail ran out past the column's right
-                                    * edge and under the `shrink-0` badge. Wrapping
-                                    * rather than truncating keeps the field label
-                                    * — "Policy renewal date" — readable on a phone.
-                                    */}
-                                  <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
-                                    <span className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 font-semibold">
-                                      {item.fieldLabel}
-                                    </span>
-                                    <span>{formatDate(item.dueDate)}</span>
-                                    {item.holderName && (
-                                      <span className="min-w-0 max-w-full truncate">· {item.holderName}</span>
-                                    )}
-                                  </span>
+                                <span className="truncate text-xs font-bold text-foreground">
+                                  {item.recordTitle}
                                 </span>
-                                <Badge
-                                  variant={item.daysLeft < 0 ? 'destructive' : 'secondary'}
-                                  className="shrink-0 text-2xs"
+                                {/*
+                                  * The countdown sits under the title, in words.
+                                  * "IN 17D" in a pill on the right read as a code,
+                                  * and the pill stole width from the line below.
+                                  */}
+                                <span
+                                  className={cn(
+                                    'text-xs font-semibold',
+                                    item.daysLeft < 0
+                                      ? 'text-danger-text'
+                                      : item.daysLeft <= 30
+                                        ? 'text-primary'
+                                        : 'text-muted-foreground',
+                                  )}
                                 >
-                                  {item.daysLeft < 0
-                                    ? `${Math.abs(item.daysLeft)}d overdue`
-                                    : item.daysLeft === 0
-                                      ? 'today'
-                                      : `in ${item.daysLeft}d`}
-                                </Badge>
+                                  {dueInWords(item.daysLeft)}
+                                </span>
+                                {/*
+                                  * Wrapping rather than truncating keeps the field
+                                  * label — "Policy renewal date" — readable on a
+                                  * phone; `min-w-0` lets the holder name truncate
+                                  * instead of pushing past the card's edge.
+                                  */}
+                                <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+                                  <span className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 font-semibold">
+                                    {item.fieldLabel}
+                                  </span>
+                                  <span>{formatDate(item.dueDate)}</span>
+                                  {item.holderName && (
+                                    <span className="min-w-0 max-w-full truncate">· {item.holderName}</span>
+                                  )}
+                                </span>
                               </button>
                             ))}
                           </div>
@@ -736,7 +926,7 @@ export default function SubCategoryWorkspace() {
                     <CardHeader className="pb-2">
                       <CardTitle className="text-sm font-bold flex items-center gap-2">
                         <Users size={15} className="text-primary" />
-                        Member coverage
+                        User coverage
                         <span className="ml-auto text-xs font-bold text-muted-foreground tabular-nums">
                           {summary.coverage.coveredMembers} / {summary.coverage.totalMembers}
                         </span>
@@ -786,7 +976,7 @@ export default function SubCategoryWorkspace() {
                           </div>
                           {summary.coverage.coversAllMembers && (
                             <p className="text-xs text-faint">
-                              Some records here are filed for all members rather than one member.
+                              Some records here are filed for all users rather than one user.
                             </p>
                           )}
                         </>
@@ -891,8 +1081,18 @@ export default function SubCategoryWorkspace() {
                 key: 'holderId',
                 label: 'Belongs to',
                 options: (summary?.coverage
-                  ? [{ value: 'none', label: 'All members' }]
+                  ? [{ value: 'none', label: 'All users' }]
                   : []),
+              },
+              {
+                key: 'label',
+                label: 'Label',
+                options: catchAll && summary?.labels
+                  ? summary.labels.map((l) => ({
+                    value: l.label ?? 'none',
+                    label: l.label ?? `${UNLABELLED} (no label)`,
+                  }))
+                  : [],
               },
             ].filter((f) => f.options.length > 0)}
             columns={[
@@ -902,12 +1102,19 @@ export default function SubCategoryWorkspace() {
                 render: (r) => (
                   <div className="flex flex-col gap-0.5 min-w-0">
                     <span className="text-xs font-bold text-foreground truncate">{r.title}</span>
+                    {catchAll && (
+                      <Badge variant="outline" className="text-2xs w-fit max-w-full truncate">
+                        {r.customSubcategory || UNLABELLED}
+                      </Badge>
+                    )}
                     <span className="text-xs text-muted-foreground truncate">
                       {r.fileName || 'No document attached'}
                     </span>
                   </div>
                 ),
               },
+              // Per-category extras — empty for everything but the locker pair (0069/0070).
+              ...lockerColumns,
               {
                 /**
                  * The category's OWN word for its number — "PAN", "ARN", "GSTIN".
@@ -969,7 +1176,7 @@ export default function SubCategoryWorkspace() {
                     </Button>
                     {/* Gated on the file the same way the mobile card's Open is:
                         a record with no scan has nothing to preview. */}
-                    {r.filePath && (
+                    {hasPreview(r) && (
                       <Button
                         variant="outline"
                         size="icon"
@@ -1023,6 +1230,11 @@ export default function SubCategoryWorkspace() {
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex flex-col min-w-0">
                     <span className="text-sm font-bold text-foreground truncate">{r.title}</span>
+                    {catchAll && (
+                      <Badge variant="outline" className="text-2xs w-fit max-w-full truncate">
+                        {r.customSubcategory || UNLABELLED}
+                      </Badge>
+                    )}
                     {/* The number gets its own line rather than joining the
                         dotted list below: it is the thing someone scanning a
                         phone screen is looking FOR, and it is the one line that
@@ -1045,7 +1257,7 @@ export default function SubCategoryWorkspace() {
                 {/* Touch targets, not a kebab menu: on a phone the actions ARE
                     the card, and a 36px row of them beats a popover. */}
                 <div className="flex flex-wrap items-center gap-2">
-                  {r.filePath && (
+                  {hasPreview(r) && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -1132,23 +1344,59 @@ export default function SubCategoryWorkspace() {
           record reached through the sidebar is the record reached through
           /documents — opening a raw file tab for one and a preview for the
           other made them look like two different things. */}
-      <Dialog open={!!previewRecord} onOpenChange={(open) => { if (!open) setPreviewRecord(null); }}>
+      <Dialog open={!!previewRecord} onOpenChange={(open) => { if (!open) { setPreviewRecord(null); setPreviewAttachment(null); } }}>
         {previewRecord && (
-          <DialogContent aria-describedby={undefined} className="max-w-[800px] border-border/50 bg-popover/95 backdrop-blur shadow-glass flex flex-col gap-4">
+          <DialogContent aria-describedby={undefined} className="max-w-4xl border-border/50 bg-popover/95 backdrop-blur shadow-glass flex flex-col gap-4">
             <DialogHeader className="border-b border-border pb-3">
               <DialogTitle className="text-base font-bold truncate">
                 Preview: {previewRecord.title}
               </DialogTitle>
             </DialogHeader>
+            {/* The record's document and its photos (0069), one tap apart. */}
+            {previewRecord.attachments?.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                {previewRecord.filePath && (
+                  <Button
+                    size="sm"
+                    variant={previewAttachment ? 'outline' : 'secondary'}
+                    className="h-10 gap-1.5 text-xs"
+                    onClick={() => setPreviewAttachment(null)}
+                  >
+                    <FileText size={13} /> Invoice / document
+                  </Button>
+                )}
+                {previewRecord.attachments.map((a) => (
+                  <AttachmentThumb
+                    key={a.id}
+                    scope={scopeOf(previewRecord)}
+                    recordId={previewRecord.id}
+                    attachment={a}
+                    className={cn('h-10 w-10', previewAttachment === a.id && 'ring-2 ring-primary')}
+                    onClick={() => setPreviewAttachment(a.id)}
+                  />
+                ))}
+              </div>
+            )}
             <FilePreviewPane
               className="min-h-[350px] max-h-[70vh] flex-1"
-              source={{
+              source={previewAttachment ? {
+                kind: 'record',
+                filePath: attachmentUrl(scopeOf(previewRecord), previewRecord.id, previewAttachment),
+                mimeType: previewRecord.attachments?.find((a) => a.id === previewAttachment)?.mimeType || 'image/jpeg',
+                name: previewRecord.attachments?.find((a) => a.id === previewAttachment)?.name || previewRecord.title,
+                pageCount: 1,
+              } : {
                 kind: 'record',
                 filePath: previewRecord.filePath,
                 mimeType: previewRecord.mimeType,
                 name: previewRecord.title,
                 pageCount: previewRecord.pageCount,
               }}
+              /* The saved turn belongs to the record's own document, not to a
+                 photo attachment shown in its place. */
+              rotation={previewAttachment ? 0 : (previewRecord.rotation || 0)}
+              tall
+              onSaveRotation={canEdit && !previewAttachment ? saveRotation : null}
               emptyMessage={`No preview available for ${previewRecord.title}`}
               fallbackAction={canShare ? (
                 <Button className="mt-4 gap-1.5" onClick={() => download(previewRecord)}>
@@ -1168,8 +1416,28 @@ export default function SubCategoryWorkspace() {
         documentKey={documentKey}
         initialHolderId={formHolder}
         recordId={editingId}
-        onCreated={() => { loadList(); loadSummary(); }}
+        onCreated={() => {
+          invalidateLinkedRecords({ moduleKey, documentKey });
+          loadList();
+          loadSummary();
+          setInventoryRefresh((n) => n + 1);
+        }}
       />
+
+      {/* "Add item to this locker" — the item form, starting in that locker. */}
+      {isLockers && (
+        <CategoryRecordForm
+          open={Boolean(itemFormLocker)}
+          onClose={() => setItemFormLocker(null)}
+          moduleKey={LOCKER_ITEMS.moduleKey}
+          documentKey={LOCKER_ITEMS.documentKey}
+          initialValues={itemFormLocker ? { locker_ref: itemFormLocker } : null}
+          onCreated={() => {
+            invalidateLinkedRecords(LOCKER_ITEMS);
+            setInventoryRefresh((n) => n + 1);
+          }}
+        />
+      )}
     </PageContainer>
   );
 }

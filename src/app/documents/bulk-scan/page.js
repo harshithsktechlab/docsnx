@@ -23,6 +23,7 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Progress } from '@/components/ui/progress';
 import { cn } from '@/lib/utils';
@@ -32,7 +33,6 @@ import {
   MAX_SCAN_BYTES,
   MAX_SCAN_FILES,
   UPLOAD_ACCEPT_ATTRIBUTE,
-  UPLOAD_ACCEPT_LABEL,
   isAcceptedUpload,
   scanBatchError,
   scanBytesError,
@@ -41,11 +41,19 @@ import {
 } from '@/lib/records/uploadTypes';
 import { prepareUploadBatch } from '@/lib/records/fileSnapshot';
 import { postUpload } from '@/lib/records/uploadRequest';
+import SavingProgress, { useInlineProgressFor } from '@/components/SavingProgress';
+import {
+  startSaveJob, useSaveJob, getActiveJob, takeFinishedJob, dismissSaveJob,
+} from '@/lib/saveProgress';
+import { decideBulkResume } from '@/lib/records/bulkSaveResume';
+import { fileUnitsOf } from '@/lib/records/scanFileUnits';
 import { AI_ERROR_CODES, aiErrorMessageFor } from '@/lib/aiErrors';
 import HolderSelect, { unmatchedHolderError } from '@/app/components/HolderSelect';
-import { holderForWrite } from '@/lib/records/holderScope';
+import { holdersForWrite } from '@/lib/records/holderScope';
 import { listSentence } from '@/lib/records/fieldValidation';
 import CategorySelect from '@/app/components/CategorySelect';
+import { TITLE_KEY } from '@/app/components/CategoryFieldInputs';
+import { subCategoryTitle } from '@/lib/records/autoTitle';
 import { clientGetMe, clientCan } from '@/lib/clientAuth';
 import { DEFAULT_MODULE_COLOR, MODULE_COLORS } from '@/lib/documentCategories';
 import { usePermittedCategories } from '@/lib/usePermittedCategories';
@@ -62,8 +70,15 @@ import ScanRecordFields, {
 import DuplicateResolveDialog from '@/components/records/DuplicateResolveDialog';
 import PageContainer from '@/app/components/PageContainer';
 import { useWorkspaceApi, withCompany } from '@/lib/net/useWorkspaceApi';
-import { belongsToWorkspace } from '@/lib/documentCategories';
+import { acceptsCustomLabel, belongsToWorkspace } from '@/lib/documentCategories';
+import OthersLabelInput from '@/app/components/OthersLabelInput';
+import ScanOwnerSelect, { ClientCategorySelect } from '@/app/components/clients/ScanOwnerSelect';
+import ClientFormDialog from '@/app/components/clients/ClientFormDialog';
+import { mapPairForOwner, noteMessage } from '@/lib/clients/ownerCategory';
+import { sourceKeyOf } from '@/lib/clientCategories';
 import { utilityNavPath } from '@/lib/moduleRegistry';
+import { takePendingFiles, pendingFileCount, onPendingFiles } from '@/lib/pendingUpload';
+import { takeEmailImport, importStem } from '@/lib/emailImportHandoff';
 import { chunkBySavePages } from '@/lib/records/saveChunks';
 
 
@@ -203,6 +218,16 @@ export default function BulkScanPage() {
   const [comparing, setComparing] = useState(null);
   const [proposedRecords, setProposedRecords] = useState([]);
   /**
+   * Client Documents (src/lib/clients/scanOwners.ts). `null` for a company that
+   * keeps none — and then none of the owner controls below render and the grid is
+   * exactly what it was. Otherwise `{ enabled, categoryNames }` from the scan, and
+   * `clientList` is the clients a row's owner picker offers (grown by "Add client").
+   */
+  const [clientOwners, setClientOwners] = useState(null);
+  const [clientList, setClientList] = useState([]);
+  /** The row an "Add client" dialog is open for: `{ rIdx, type, prefill }`. */
+  const [addClientFor, setAddClientFor] = useState(null);
+  /**
    * The field specs the scan response carried, keyed "moduleKey/documentKey".
    *
    * Seeds `useSpecCache` below so the grid renders every row's real fields with
@@ -231,6 +256,66 @@ export default function BulkScanPage() {
    * nothing has ever shown which records did not make it.
    */
   const [saveResults, setSaveResults] = useState([]);
+  /**
+   * ── THE SAVE OUTLIVES THIS PAGE ─────────────────────────────────────────
+   * Leaving mid-save does not stop it (the requests are already out), but this
+   * component's state dies with it. Progress therefore lives in
+   * src/lib/saveProgress.ts: the save feeds a job there, and a page opened
+   * while it runs (or after it ended unseen) picks the job up — see the resume
+   * effect below.
+   *
+   * `mountedRef` is read by the save's closure, which can outlive this
+   * instance: still mounted → the grid and toasts report the outcome, so the
+   * job is dropped; gone → the job is the report.
+   */
+  const [saveJobId, setSaveJobId] = useState(null);
+  const saveJob = useSaveJob(saveJobId);
+  const mountedRef = useRef(true);
+  const resumedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  useInlineProgressFor('bulk', status === 'saving');
+
+  // ── Opened while a save is running, or after one ended unseen ─────────────
+  useEffect(() => {
+    const decision = decideBulkResume(getActiveJob('bulk'), getActiveJob('bulk') ? null : takeFinishedJob('bulk'));
+    if (decision.action === 'none') return;
+    if (decision.action === 'follow') {
+      resumedRef.current = true;
+      setSaveJobId(decision.job.id);
+      setStatus('saving');
+      return;
+    }
+    if (decision.action === 'complete') {
+      setSaveResults(decision.results);
+      setStatus('completed');
+    } else if (decision.tone === 'error') {
+      toast.error(decision.message, { duration: 12000 });
+    } else {
+      toast.success(decision.message);
+    }
+    dismissSaveJob(decision.job.id);
+  }, []);
+
+  // The save this instance is following belongs to an earlier instance of the
+  // page (it was left mid-save), whose closure can no longer update this one's
+  // state — so the end of it is picked up here.
+  useEffect(() => {
+    if (!resumedRef.current || !saveJob || saveJob.state === 'running') return;
+    resumedRef.current = false;
+    if (saveJob.state === 'done' && saveJob.results) {
+      setSaveResults(saveJob.results);
+      setStatus('completed');
+    } else {
+      // The earlier instance's closure already toasted how it went; this one
+      // only has to get out of the saving screen.
+      setStatus('upload');
+    }
+    takeFinishedJob('bulk');
+    dismissSaveJob(saveJob.id);
+  }, [saveJob]);
 
   /**
    * ╔══════════════════════════════════════════════════════════════════════════╗
@@ -338,6 +423,10 @@ export default function BulkScanPage() {
    * this the review screen would clear a record the save then refuses.
    */
   const recordAllowed = (record) => {
+    // A client document is permission-checked against its client module and its
+    // ticked subcategory by the save route; the scan categories this grid asks
+    // about are the company's own, and say nothing about it.
+    if (record?.ownerSel && record.ownerSel !== 'own') return true;
     if (!allowedCategories) return true;
     if (!allowedCategories.has(record?.category)) return false;
     // `todo` and `emergency_contact` own no sub-category to check.
@@ -375,7 +464,9 @@ export default function BulkScanPage() {
    */
   useEffect(() => {
     for (const record of proposedRecords) {
-      const { moduleKey, documentKey } = record?.extractedData || {};
+      // A client category's form IS its source category's, and the client routes
+      // need a client in the URL — so the spec is asked for by the SOURCE pair.
+      const { moduleKey, documentKey } = sourceKeyOf(record?.extractedData || {});
       if (moduleKey && documentKey) requestSpec(moduleKey, documentKey);
     }
   }, [proposedRecords, requestSpec]);
@@ -388,8 +479,7 @@ export default function BulkScanPage() {
    * is about to ask for it on this same commit.
    */
   const documentSpec = (extracted) => {
-    const moduleKey = extracted?.moduleKey;
-    const documentKey = extracted?.documentKey;
+    const { moduleKey, documentKey } = sourceKeyOf(extracted || {});
     const { fields, loading } = specFor(moduleKey, documentKey);
     return { spec: fields, loading: loading || (!fields && !!moduleKey && !!documentKey) };
   };
@@ -401,10 +491,18 @@ export default function BulkScanPage() {
   );
 
   /**
-   * The holder this row will actually be saved with. `''` means nobody has
-   * answered for it yet.
+   * The members this row will be saved with, as `<HolderSelect multiple>`
+   * holds them: `null` while nobody has answered, `[]` All members, else ids.
+   * The reviewer's own choice (`holderIds`) outranks the scan's match
+   * (`holderId`, set server-side).
    */
-  const rowHolder = (record) => record?.holderId ?? '';
+  const rowHolders = (record) => {
+    if (Array.isArray(record?.holderIds)) return record.holderIds;
+    if (!record?.holderId) return null;
+    return record.holderId === 'all' ? [] : [record.holderId];
+  };
+  /** Has anyone answered who this row belongs to? */
+  const rowHolder = (record) => rowHolders(record) != null;
 
   /**
    * The `holderId` a row puts on the wire.
@@ -418,8 +516,13 @@ export default function BulkScanPage() {
    *   · a uuid — that member.
    */
   const rowHolderForWrite = (record) => {
-    const holder = holderForWrite(companyId, rowHolder(record));
-    return holder === undefined ? undefined : (holder || null);
+    const { holderId, holderIds } = holdersForWrite(companyId, rowHolders(record));
+    return {
+      holderId: holderId === undefined ? undefined : (holderId || null),
+      // Every member, in the household (drizzle/0066). Overrides the grid's
+      // own field when spread over a row.
+      holderIds,
+    };
   };
 
   /**
@@ -437,8 +540,25 @@ export default function BulkScanPage() {
     // stays '' however long the reviewer looks at the grid. Counting those made
     // Save permanently disabled — "N records need attention" over a grid with
     // no row marked, and no way past it.
-    () => (companyId ? [] : proposedRecords.filter((r) => !rowHolder(r))),
+    //
+    // One exception: a row whose scanned name is neither the company's nor a
+    // member's (`needsOwner`, reported by that row's picker) has no default, so
+    // its answer is owed — the same as a household row.
+    () => proposedRecords.filter((r) => (companyId ? r.needsOwner : true) && !rowHolder(r)),
     [proposedRecords, companyId],
+  );
+
+  /**
+   * Rows whose OWNER nobody has answered: a document the scan could not place, or
+   * one pointed at a kind of client with no client chosen. Like an unassigned
+   * holder, saving one is filing someone's papers under nobody in particular.
+   */
+  const ownerUnresolvedRecords = useMemo(
+    () => (clientOwners
+      ? proposedRecords.filter((r) => r.ownerProposal
+        && (!r.ownerConfirmed || (r.ownerSel !== 'own' && !r.clientId)))
+      : []),
+    [proposedRecords, clientOwners],
   );
 
   /**
@@ -447,8 +567,8 @@ export default function BulkScanPage() {
    * record to fix, and a button offering to save "3 of 2" is a bug report.
    */
   const needAttention = useMemo(
-    () => [...new Set([...blockedRecords, ...unassignedRecords])],
-    [blockedRecords, unassignedRecords],
+    () => [...new Set([...blockedRecords, ...unassignedRecords, ...ownerUnresolvedRecords])],
+    [blockedRecords, unassignedRecords, ownerUnresolvedRecords],
   );
 
   /** Why the save is off, naming both reasons when both apply. */
@@ -460,8 +580,11 @@ export default function BulkScanPage() {
     if (unassignedRecords.length > 0) {
       reasons.push('Some records have no "Belongs to" — pick who each one belongs to.');
     }
+    if (ownerUnresolvedRecords.length > 0) {
+      reasons.push('Some documents have no owner yet — choose this company or a client for each.');
+    }
     return reasons.join(' ') || undefined;
-  }, [blockedRecords, unassignedRecords]);
+  }, [blockedRecords, unassignedRecords, ownerUnresolvedRecords]);
 
   // Ref
   const fileInputRef = useRef(null);
@@ -512,8 +635,7 @@ export default function BulkScanPage() {
     const refused = newFiles.filter((f) => !isAcceptedUpload(f));
     if (refused.length > 0) {
       toast.error(
-        `${refused.map((f) => f.name).join(', ')} — cannot be scanned. `
-        + `Accepted: ${UPLOAD_ACCEPT_LABEL}.`,
+        `${refused.map((f) => f.name || 'A file')} — cannot be scanned: no name or type.`,
       );
     }
     if (accepted.length === 0) return;
@@ -599,6 +721,83 @@ export default function BulkScanPage() {
     if (budget.accepted.length === 0) return;
     setFiles((prev) => [...prev, ...budget.accepted]);
   };
+
+  // Several files picked with the one Upload button — on another page, or with
+  // this one already open — arrive here. Rebuilt every render so it reads the
+  // current step: only the file-selection step can take them, and mid-review
+  // they are refused out loud rather than kept for a surprise later.
+  const receivePendingRef = useRef(null);
+  receivePendingRef.current = () => {
+    // A single file is on its way to the Document Manager's form — not ours.
+    if (pendingFileCount() < 2) return;
+    const picked = takePendingFiles();
+    if (status !== 'upload') {
+      toast.error('Finish or leave this scan first, then add more documents.');
+      return;
+    }
+    addFiles(picked);
+  };
+  useEffect(() => {
+    receivePendingRef.current();
+    return onPendingFiles(() => receivePendingRef.current());
+  }, []);
+
+  /**
+   * ── ATTACHMENTS FROM THE EMAIL REVIEW LIST ────────────────────────────────
+   * `/email-sync` downloads the ones the person ticked and leaves them in
+   * `emailImportHandoff`; they enter here exactly as if they had been dropped on
+   * the page, so the usual scan, category review and save all apply unchanged.
+   * The candidate ids are remembered so a successful save can mark them imported
+   * (below). Read-and-clear, so StrictMode's second mount finds nothing.
+   */
+  const emailImportRef = useRef([]);
+  /**
+   * Power Scan left these PDFs out because they are password-protected. For an
+   * attachment that came from email, move it to the list's "add manually" part
+   * (so it is not offered again) and make sure it is not later marked imported.
+   */
+  const reportLockedFromEmail = (names) => {
+    if (!Array.isArray(names) || names.length === 0) return;
+    const locked = new Set(names.map((n) => importStem(n)));
+    const hit = emailImportRef.current.filter((i) => locked.has(importStem(i.name)));
+    if (!hit.length) return;
+    emailImportRef.current = emailImportRef.current.filter((i) => !locked.has(importStem(i.name)));
+    fetch('/api/email-sync/failed', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: hit.map((i) => i.id) }),
+    }).then(() => window.dispatchEvent(new Event('docsnx:email-sync-changed'))).catch(() => {});
+  };
+  useEffect(() => {
+    const handed = takeEmailImport();
+    if (!handed || handed.length === 0) return;
+    emailImportRef.current = handed.map((h) => ({ id: h.id, name: h.file.name }));
+    addFiles(handed.map((h) => h.file));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * Once something from the batch is saved, tell the email list those
+   * attachments are done so they stop being offered. Only files still in the
+   * batch count — one the person removed before scanning stays on the list.
+   * Matched by name stem because a photo may have been re-encoded (.heic → .jpg).
+   */
+  useEffect(() => {
+    if (status !== 'completed') return;
+    const items = emailImportRef.current;
+    if (!items.length || !saveResults.some((r) => r.success)) return;
+    const present = new Set(filesRef.current.map((f) => importStem(f.name)));
+    const ids = items.filter((i) => present.has(importStem(i.name))).map((i) => i.id);
+    emailImportRef.current = [];
+    if (!ids.length) return;
+    fetch('/api/email-sync/imported', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    }).then(() => window.dispatchEvent(new Event('docsnx:email-sync-changed'))).catch(() => {});
+  }, [status, saveResults]);
 
   const removeFile = (index) => {
     setFiles(prev => prev.filter((_, i) => i !== index));
@@ -720,13 +919,32 @@ export default function BulkScanPage() {
           const records = (json.proposedRecords || []).map(r => ({
             ...r,
             fileIndices: r.fileIndices || [],
+            // Owner state, for a company that keeps client documents. A row the
+            // scan could not place is NOT confirmed — its picker reads "Choose
+            // owner…" and Save waits for an answer. See ScanOwnerSelect.
+            ...(r.ownerProposal ? {
+              ownerSel: r.ownerProposal.owner,
+              ownerConfirmed: !r.ownerProposal.attention,
+            } : {}),
           }));
           setProposedRecords(records);
+          setClientOwners(json.clientOwners
+            ? { enabled: json.clientOwners.enabled, categoryNames: json.clientOwners.categoryNames }
+            : null);
+          setClientList(json.clientOwners?.clients || []);
           // Every sub-category this batch landed in, already resolved server-side
           // with the operator's Field Configuration applied. See useSpecCache.
           setScanFieldSpecs(json.fieldSpecs || null);
           setRecordErrors({});
           setStatus('verification');
+          if (Array.isArray(json.lockedFiles) && json.lockedFiles.length > 0) {
+            toast.warning(
+              `${json.lockedFiles.join(', ')} ${json.lockedFiles.length === 1 ? 'is a password-protected PDF and was' : 'are password-protected PDFs and were'} `
+              + 'left out of this scan. Add them from the Document Manager, which asks for the password.',
+              { duration: 15000 },
+            );
+            reportLockedFromEmail(json.lockedFiles);
+          }
           return;
         }
 
@@ -757,6 +975,18 @@ export default function BulkScanPage() {
 
       // `files` deliberately survives this, so Retry costs no re-selection —
       // which on a phone means not walking back through the gallery picker.
+      const lockedNames = outcome.json?.lockedFiles;
+      if (Array.isArray(lockedNames) && lockedNames.length > 0) {
+        // Nothing in the batch could be read. Retrying the same files would fail
+        // the same way, so take the locked ones off the list rather than offer
+        // a Retry that cannot work.
+        const gone = new Set(lockedNames.map((n) => importStem(n)));
+        setFiles((prev) => prev.filter((f) => !gone.has(importStem(f.name))));
+        reportLockedFromEmail(lockedNames);
+        toast.error(scanErrorMessage(outcome), { duration: 15000 });
+        setStatus('upload');
+        return;
+      }
       toast.error(scanErrorMessage(outcome), {
         duration: 10000,
         action: { label: 'Retry', onClick: () => startScan() },
@@ -791,26 +1021,28 @@ export default function BulkScanPage() {
   };
 
   /**
+   * Drop a record, and with it the pages it held.
+   *
+   * This used to hand the deleted record's pages to the FIRST record in the
+   * list. That is how a Certificate of Incorporation ended up listed under a
+   * PAN card: the member deleted the extra row, and its file was quietly filed
+   * on row one, where nothing offered to take it back out. A deleted record now
+   * takes its files with it and says so.
+   *
    * @param {number} index
-   * @param {{rescueFiles?: boolean}} options  `false` when the row is dropped
-   *   as a DUPLICATE: its pages are a copy of something already on file, and
-   *   handing them to the first record would file them there instead.
    */
-  const deleteRecord = (index, { rescueFiles = true } = {}) => {
-    const recordToDelete = proposedRecords[index];
-    // Re-assign files of this deleted record back to the first record, if exists
-    const filesToRescue = rescueFiles ? (recordToDelete.fileIndices || []) : [];
-    
-    setProposedRecords(prev => {
-      const filtered = prev.filter((_, i) => i !== index);
-      if (filtered.length > 0 && filesToRescue.length > 0) {
-        filtered[0] = {
-          ...filtered[0],
-          fileIndices: [...new Set([...filtered[0].fileIndices, ...filesToRescue])],
-        };
-      }
-      return filtered;
-    });
+  const deleteRecord = (index) => {
+    // Documents, not pages: a five-page PDF is one file that will not be saved.
+    const dropped = fileUnitsOf(proposedRecords[index]?.fileIndices, uploadedFiles).length;
+    if (dropped > 0) {
+      toast.message(
+        dropped === 1
+          ? 'Record removed. Its file will not be saved.'
+          : `Record removed. Its ${dropped} files will not be saved.`,
+      );
+    }
+
+    setProposedRecords(prev => prev.filter((_, i) => i !== index));
     // Keyed by position, so every row after the removed one moves up by one.
     // Left alone, a field error would land on the neighbour below.
     setRecordErrors(prev => {
@@ -836,6 +1068,108 @@ export default function BulkScanPage() {
       const { _issue, replaceId, keepBoth, ...rest } = updated[index];
       updated[index] = { ...rest, ...answer };
       return updated;
+    });
+  };
+
+  /**
+   * The owner of one row was chosen (or confirmed): this company, or a client.
+   *
+   * Re-files the row under the category THAT owner's documents live under, using
+   * the same `mapPairForOwner` the server used for its proposal — starting from the
+   * row's SOURCE pair (what the document IS, whoever it belongs to), so changing
+   * the owner back and forth never compounds. A client row loses its "Belongs to":
+   * the client is who it belongs to.
+   *
+   * The values typed into the row are kept when the form behind the new category
+   * is the same one (a GST certificate is the same form for the company and for a
+   * company client) and reset to the title when it is not, for the reason the
+   * category picker's own change handler gives.
+   */
+  const applyOwner = (rIdx, { owner, clientId }) => {
+    if (!clientOwners) return;
+    const enabledSets = {
+      individual: new Set(clientOwners.enabled?.individual || []),
+      company: new Set(clientOwners.enabled?.company || []),
+    };
+    setProposedRecords((prev) => {
+      const rec = prev[rIdx];
+      if (!rec) return prev;
+      const source = rec.sourcePair || {
+        moduleKey: rec.extractedData?.moduleKey, documentKey: rec.extractedData?.documentKey,
+      };
+      const { pair, note } = mapPairForOwner(source, owner, enabledSets);
+      const own = owner === 'own';
+      const row = own
+        ? (addableRows || []).find((c) => c.moduleKey === pair.moduleKey && c.documentKey === pair.documentKey)
+        : null;
+      const categoryName = own
+        ? (row?.documentName || '')
+        : (clientOwners.categoryNames?.[`${pair.moduleKey}/${pair.documentKey}`] || '');
+
+      const before = sourceKeyOf(rec.extractedData || {});
+      const after = sourceKeyOf(pair);
+      const sameForm = before.moduleKey === after.moduleKey && before.documentKey === after.documentKey;
+
+      const next = {
+        ...withoutIssue(rec),
+        sourcePair: source,
+        ownerSel: owner,
+        ownerConfirmed: true,
+        clientId: own ? undefined : clientId,
+        clientType: own ? undefined : owner,
+        ownerProposal: {
+          ...rec.ownerProposal,
+          pairNote: note,
+          noteText: noteMessage(note, rec.ownerProposal?.sourceName || rec.extractedData?.categoryName || 'This document type', owner),
+        },
+        category: own ? (scanCategoryForKey(pair) || rec.category) : rec.category,
+        extractedData: {
+          ...rec.extractedData,
+          moduleKey: pair.moduleKey,
+          documentKey: pair.documentKey,
+          categoryId: row?.id || '',
+          categoryName,
+          customSubcategory: '',
+          ...(sameForm ? {} : {
+            fields: rec.title ? { [TITLE_KEY]: rec.title } : {},
+          }),
+        },
+      };
+      if (!own) {
+        // The client is who it belongs to.
+        next.holderIds = undefined;
+        next.holderId = undefined;
+        next.holderMatchedFromScan = false;
+        next.needsOwner = false;
+      }
+      return prev.map((r, i) => (i === rIdx ? next : r));
+    });
+  };
+
+  /** A client row's document type was changed to another of the ticked ones. */
+  const setClientCategory = (rIdx, picked) => {
+    setProposedRecords((prev) => {
+      const rec = prev[rIdx];
+      if (!rec) return prev;
+      const before = sourceKeyOf(rec.extractedData || {});
+      const after = sourceKeyOf(picked);
+      const sameForm = before.moduleKey === after.moduleKey && before.documentKey === after.documentKey;
+      return prev.map((r, i) => (i === rIdx ? {
+        ...withoutIssue(rec),
+        // What the document IS follows the choice, so a later change of owner
+        // starts from it. A catch-all has no source of its own to remember.
+        sourcePair: sourceKeyOf(picked),
+        ownerProposal: { ...rec.ownerProposal, noteText: '' },
+        extractedData: {
+          ...rec.extractedData,
+          moduleKey: picked.moduleKey,
+          documentKey: picked.documentKey,
+          categoryId: '',
+          categoryName: picked.documentName || '',
+          customSubcategory: '',
+          ...(sameForm ? {} : { fields: rec.title ? { [TITLE_KEY]: rec.title } : {} }),
+        },
+      } : r));
     });
   };
 
@@ -867,6 +1201,8 @@ export default function BulkScanPage() {
         ...updated[recordIndex].extractedData,
         fields: { ...current, [key]: value },
       };
+      // The title field and the row's heading are one value shown twice.
+      if (key === TITLE_KEY) updated[recordIndex].title = value;
       return updated;
     });
     // Editing a field clears what Save said about it. An error still showing
@@ -997,7 +1333,30 @@ export default function BulkScanPage() {
     return { ok: true, results };
   };
 
+  /**
+   * Ends a tracked save. Still here → the grid and toasts already said how it
+   * went, so the job is dropped; gone (the page was left mid-save) → the job
+   * carries the outcome for the floating card and for the next visit.
+   */
+  const endSaveJob = (job, { ok, message, results }) => {
+    if (mountedRef.current) job.discard();
+    else if (ok) job.succeed({ summary: message, results });
+    else job.fail(message);
+  };
+
   const handleSave = async () => {
+    const ctx = { job: null, outcome: null };
+    try {
+      await saveBatch(ctx);
+    } finally {
+      // Every way out of the save ends its job, so a bar is never left running.
+      if (ctx.job) {
+        endSaveJob(ctx.job, ctx.outcome ?? { ok: false, message: 'The save did not finish. Check Documents before saving again.' });
+      }
+    }
+  };
+
+  const saveBatch = async (ctx) => {
     // The button is disabled in this state; this catches the path where a
     // permission changed under a screen that has been open a while.
     if (blockedRecords.length > 0) {
@@ -1006,6 +1365,10 @@ export default function BulkScanPage() {
     }
     if (unassignedRecords.length > 0) {
       toast.error('Some records have no "Belongs to" — pick who each one belongs to.');
+      return;
+    }
+    if (ownerUnresolvedRecords.length > 0) {
+      toast.error('Some documents have no owner yet — choose this company or a client for each.');
       return;
     }
 
@@ -1067,13 +1430,13 @@ export default function BulkScanPage() {
 
     // Snapshot of what is being saved. The grid is hidden while this runs, so
     // the rows cannot change underneath it, and every index below is into it.
-    const payload = proposedRecords.map(({ _issue, ...r }) => ({
+    const payload = proposedRecords.map(({ _issue, needsOwner, ...r }) => ({
       ...r,
       // `undefined` in a company workspace, which `JSON.stringify` drops —
       // the omission `holderFrom` reads as "not sent", so `resolveHolder`
       // takes the module default rather than reading a null as an explicit
       // "All members". See src/lib/records/holderScope.
-      holderId: rowHolderForWrite(r),
+      ...rowHolderForWrite(r),
     }));
     const post = (body) => api('/api/ai/scan/save', {
       timeoutMs: 180_000,
@@ -1094,7 +1457,17 @@ export default function BulkScanPage() {
      * See src/lib/records/scanBatch.ts.
      */
     setStatus('saving');
-    setLoaderText('Checking every record before saving...');
+    ctx.job = startSaveJob({
+      kind: 'bulk',
+      title: `Saving ${payload.length} record${payload.length === 1 ? '' : 's'}`,
+    });
+    setSaveJobId(ctx.job.id);
+    // The sentence under the bar and the step counter, kept in one place.
+    const say = (text, done = 0, total = 0) => {
+      setLoaderText(text);
+      ctx.job.setStep(done, total, text);
+    };
+    say('Checking every record before saving...');
     try {
       const { res, json } = await post({ mode: 'check', records: payload, files: uploadedFiles });
       if (!res.ok || !json?.success) {
@@ -1118,12 +1491,12 @@ export default function BulkScanPage() {
       return;
     }
 
-    setLoaderText('Saving records to Google Drive...');
+    say('Saving records to Google Drive...');
     let outcome;
     try {
       outcome = await postRecordsInChunks(
         payload,
-        (done, total) => setLoaderText(`Saving records to Google Drive... ${done} of ${total}`),
+        (done, total) => say(`Saving records to Google Drive... ${done} of ${total}`, done, total),
         { atomic: true },
       );
     } catch (err) {
@@ -1145,12 +1518,20 @@ export default function BulkScanPage() {
       post({ mode: 'finalize', files: uploadedFiles }).catch(() => {});
       setSaveResults(results);
       setStatus('completed');
-      toast.success(`Saved all ${results.length} record${results.length === 1 ? '' : 's'}`);
+      const savedMessage = `Saved all ${results.length} record${results.length === 1 ? '' : 's'}`;
+      ctx.outcome = { ok: true, message: savedMessage, results };
+      toast.success(savedMessage);
       return;
     }
 
     // ── Undo the part that landed ─────────────────────────────────────────
-    setLoaderText('A record could not be saved. Undoing the rest of the batch...');
+    say('A record could not be saved. Undoing the rest of the batch...');
+    ctx.outcome = {
+      ok: false,
+      message: failure
+        ? `Nothing was saved. '${failure.title || 'A record'}' could not be saved${failure.error ? `: ${failure.error}` : ''}.`
+        : `${outcome.error || 'The batch could not be saved.'} Check Documents before saving again.`,
+    };
     const tokens = results.filter((r) => r.success && r.rollbackToken).map((r) => r.rollbackToken);
     let undoFailed = 0;
     if (tokens.length > 0) {
@@ -1203,7 +1584,11 @@ export default function BulkScanPage() {
     setProposedRecords(payload.map((row, i) => {
       // `payload` carries the holder as it goes on the wire. The grid's own
       // value is kept, so the picker does not change under the member.
-      const clean = { ...withoutIssue(row), holderId: proposedRecords[i]?.holderId };
+      const clean = {
+        ...withoutIssue(row),
+        holderId: proposedRecords[i]?.holderId,
+        holderIds: proposedRecords[i]?.holderIds,
+      };
       const r = byIndex.get(i);
       if (!r || r.ok) return clean;
       flagged += 1;
@@ -1253,26 +1638,47 @@ export default function BulkScanPage() {
     if (resolved.length === 0) return;
 
     setStatus('saving');
-    setLoaderText(keepBoth
+    const dupJob = startSaveJob({
+      kind: 'bulk',
+      title: keepBoth
+        ? `Saving ${resolved.length} record${resolved.length === 1 ? '' : 's'} as copies`
+        : `Updating ${resolved.length} existing record${resolved.length === 1 ? '' : 's'}`,
+    });
+    setSaveJobId(dupJob.id);
+    const dupSay = (text, done = 0, total = 0) => {
+      setLoaderText(text);
+      dupJob.setStep(done, total, text);
+    };
+    dupSay(keepBoth
       ? `Saving ${resolved.length} record${resolved.length === 1 ? '' : 's'} as separate copies...`
       : `Updating ${resolved.length} existing record${resolved.length === 1 ? '' : 's'}...`);
+    // What the job reports if this page has been left by the time it ends.
+    let dupOutcome = { ok: false, message: 'The update did not finish. Check Documents before trying again.' };
 
     try {
       const outcome = await postRecordsInChunks(
         resolved.map((r) => ({
           ...proposedRecords[r.index],
-          holderId: rowHolderForWrite(proposedRecords[r.index]),
+          ...rowHolderForWrite(proposedRecords[r.index]),
           // One or the other, never both: `replaceId` names the record to
           // write onto, and `createRecord` refuses a keep-both answer that
           // arrives with one.
           ...(keepBoth ? { keepBoth: true } : { replaceId: r.existingId }),
         })),
-        (done, total) => setLoaderText(
+        (done, total) => dupSay(
           keepBoth
             ? `Saving ${total} record${total === 1 ? '' : 's'} as separate copies... ${done} of ${total}`
             : `Updating ${total} existing record${total === 1 ? '' : 's'}... ${done} of ${total}`,
+          done,
+          total,
         ),
       );
+      if (outcome.ok) {
+        const n = outcome.results.filter((r) => r.success).length;
+        dupOutcome = { ok: true, message: `${n} record${n === 1 ? '' : 's'} saved.` };
+      } else {
+        dupOutcome = { ok: false, message: outcome.error || 'Some records could not be saved. Check Documents.' };
+      }
 
       if (!outcome.ok && outcome.error) toast.error(outcome.error);
 
@@ -1319,6 +1725,8 @@ export default function BulkScanPage() {
       console.error('[bulk-scan] duplicate resolve threw', err);
       toast.error('Something went wrong updating those records. Check Documents before trying again.');
       setStatus('completed');
+    } finally {
+      endSaveJob(dupJob, dupOutcome);
     }
   };
 
@@ -1517,7 +1925,20 @@ export default function BulkScanPage() {
       )}
 
       {/* STEP 2: Scanning / Processing Loader */}
-      {(status === 'scanning' || status === 'saving') && (
+      {status === 'saving' && (
+        <Card className="glass-card static py-12 flex flex-col items-center justify-center text-center min-h-[320px]">
+          <CardContent className="flex w-full flex-col items-center justify-center">
+            {/* The real bar and the rotating reassurance. `saveJob` is null for
+                a moment between the status flip and the job's first render, so
+                the plain loader text covers that gap. */}
+            {saveJob
+              ? <SavingProgress job={saveJob} title="Saving Records" />
+              : <p className="text-sm text-muted-foreground">{loaderText}</p>}
+          </CardContent>
+        </Card>
+      )}
+
+      {status === 'scanning' && (
         <Card className="glass-card static py-12 flex flex-col items-center justify-center text-center min-h-[320px]">
           <CardContent className="flex flex-col items-center justify-center">
             <div className="relative mb-6">
@@ -1525,16 +1946,14 @@ export default function BulkScanPage() {
               <Sparkles size={20} className="text-accent absolute top-0.5 right-0.5 animate-pulse" />
             </div>
             <h3 className="text-lg font-bold text-foreground mb-2">
-              {status === 'scanning' ? 'Scanning Documents' : 'Saving Records'}
+              Scanning Documents
             </h3>
             <p className="text-sm text-muted-foreground max-w-md">
               {loaderText}
             </p>
-            {status === 'scanning' && (
-              <div className="w-64 mt-6">
-                <Progress value={45} className="h-1.5 animate-pulse" />
-              </div>
-            )}
+            <div className="w-64 mt-6">
+              <Progress value={45} className="h-1.5 animate-pulse" />
+            </div>
           </CardContent>
         </Card>
       )}
@@ -1671,7 +2090,7 @@ export default function BulkScanPage() {
                                 </Button>
                               )}
                               <Button size="sm" variant="outline" className="h-7 gap-1.5 px-2 text-xs"
-                                onClick={() => deleteRecord(rIdx, { rescueFiles: false })}>
+                                onClick={() => deleteRecord(rIdx)}>
                                 <Trash2 size={13} /> Don&apos;t save this one
                               </Button>
                             </span>
@@ -1710,7 +2129,18 @@ export default function BulkScanPage() {
                               const val = e.target.value;
                               setProposedRecords(prev => {
                                 const updated = [...prev];
-                                updated[rIdx] = { ...withoutIssue(updated[rIdx]), title: val };
+                                const rec = withoutIssue(updated[rIdx]);
+                                // `fields.document_title` too: it is what the
+                                // save names the record from, so an edit here
+                                // that left it behind was quietly discarded.
+                                updated[rIdx] = {
+                                  ...rec,
+                                  title: val,
+                                  extractedData: {
+                                    ...rec.extractedData,
+                                    fields: { ...(rec.extractedData?.fields || {}), [TITLE_KEY]: val },
+                                  },
+                                };
                                 return updated;
                               });
                             }}
@@ -1720,11 +2150,42 @@ export default function BulkScanPage() {
                       </div>
 
                       <div className="flex items-center gap-3 self-end sm:self-auto">
+                        {/* WHOSE document — only in a company that keeps client
+                            documents. A client row has no "Belongs to": the
+                            client is who it belongs to. */}
+                        {clientOwners && record.ownerProposal && (
+                          <div className="w-52">
+                            <ScanOwnerSelect
+                              id={`owner-${rIdx}`}
+                              record={record}
+                              clients={clientList}
+                              enabled={clientOwners.enabled}
+                              disabled={status === 'saving'}
+                              onChoose={(sel) => applyOwner(rIdx, sel)}
+                              onAddClient={(type) => {
+                                const read = record.ownerProposal?.read || {};
+                                const ids = read.ids || {};
+                                setAddClientFor({
+                                  rIdx,
+                                  type,
+                                  prefill: {
+                                    displayName: read.name || '',
+                                    details: type === 'company'
+                                      ? { panNumber: ids.pan, gstNumber: ids.gstin, registrationNumber: ids.cin, tanNumber: ids.tan }
+                                      : { panNumber: ids.pan },
+                                  },
+                                });
+                              }}
+                            />
+                          </div>
+                        )}
+                        {!(clientOwners && record.ownerSel && record.ownerSel !== 'own') && (
                         <div className="w-44">
                           <HolderSelect
                             id={`holder-${rIdx}`}
                             label=""
-                            value={rowHolder(record)}
+                            multiple
+                            value={rowHolders(record)}
                             required
                             compact
                             // Red on the rows the scan could not place, naming
@@ -1741,6 +2202,13 @@ export default function BulkScanPage() {
                             // adopt the member as soon as they are added, which
                             // is the point of adding them mid-batch.
                             suggestedName={rowHolder(record) ? '' : (record.holderNameFromScan || '')}
+                            // Company workspace: this row's scanned name is
+                            // nobody here, so the picker has no default.
+                            onNeedsChoiceChange={(needs) => setProposedRecords((prev) => (
+                              prev[rIdx] && Boolean(prev[rIdx].needsOwner) !== needs
+                                ? prev.map((r, i) => (i === rIdx ? { ...r, needsOwner: needs } : r))
+                                : prev
+                            ))}
                             onChange={(val) => setProposedRecords(prev => {
                               const updated = [...prev];
                               // Choosing by hand outranks the scan's match, and
@@ -1748,7 +2216,8 @@ export default function BulkScanPage() {
                               // skipping this row afterwards.
                               updated[rIdx] = {
                                 ...withoutIssue(updated[rIdx]),
-                                holderId: val,
+                                holderIds: val,
+                                holderId: undefined,
                                 holderMatchedFromScan: false,
                               };
                               return updated;
@@ -1760,6 +2229,7 @@ export default function BulkScanPage() {
                             </p>
                           )}
                         </div>
+                        )}
                         {/* The 17-option vault-category select that used to sit
                             here is gone. Since the master document table became
                             the module list, <CategorySelect> below IS the module
@@ -1826,6 +2296,16 @@ export default function BulkScanPage() {
                               the current value (CategorySelect keeps an
                               out-of-list value for display) and the warning
                               above says to change it. */}
+                          {clientOwners && record.ownerSel && record.ownerSel !== 'own' ? (
+                            <ClientCategorySelect
+                              id={`client-category-${rIdx}`}
+                              record={record}
+                              enabled={clientOwners.enabled}
+                              names={clientOwners.categoryNames}
+                              disabled={status === 'saving'}
+                              onChange={(picked) => setClientCategory(rIdx, picked)}
+                            />
+                          ) : (
                           <CategorySelect
                             id={`category-${rIdx}`}
                             label="Category"
@@ -1842,13 +2322,28 @@ export default function BulkScanPage() {
                               // no spec to render from.
                               updateRecordField(rIdx, 'moduleKey', picked?.moduleKey || '');
                               updateRecordField(rIdx, 'documentKey', picked?.documentKey || '');
+                              // A label belongs to the "Other" it was given under; it does not follow a re-file.
+                              updateRecordField(rIdx, 'customSubcategory', '');
                               // The values below are keyed by the OLD category's
                               // field keys. Kept, they would be posted as fields
                               // the new category does not declare — dropped by
                               // `buildTaxonomyRecord` at best, and misleading on
                               // screen either way, since the inputs that showed
                               // them are about to be replaced.
-                              updateRecordField(rIdx, 'fields', {});
+                              //
+                              // Except the title, which is the record's name
+                              // whatever it is filed under. One the scan made
+                              // from the old sub-category follows the new one;
+                              // one the reviewer typed is kept as it is.
+                              const holder = record.holderName || '';
+                              const detail = extractedData.titleDetail || '';
+                              const wasAuto = !String(record.title || '').trim()
+                                || record.title === subCategoryTitle(extractedData.categoryName, holder, detail);
+                              const nextTitle = wasAuto
+                                ? (subCategoryTitle(picked?.documentName, holder, detail) || record.title || '')
+                                : record.title;
+                              updateRecordField(rIdx, 'fields', nextTitle ? { [TITLE_KEY]: nextTitle } : {});
+                              updateRecordField(rIdx, 'categoryName', picked?.documentName || '');
                               // The record moves to whichever page owns the new
                               // category. Kept in step here purely so the
                               // permission warning and the module icon on this
@@ -1863,12 +2358,27 @@ export default function BulkScanPage() {
                                 const { replaceId, keepBoth, ...rest } = withoutIssue(updated[rIdx]);
                                 updated[rIdx] = {
                                   ...rest,
+                                  title: nextTitle,
                                   category: scanCategoryForKey(picked) || updated[rIdx].category,
+                                  // What the document IS follows the choice, so a
+                                  // later change of owner starts from it.
+                                  ...(updated[rIdx].ownerProposal && picked?.moduleKey
+                                    ? { sourcePair: { moduleKey: picked.moduleKey, documentKey: picked.documentKey } }
+                                    : {}),
                                 };
                                 return updated;
                               });
                             }}
                           />
+                          )}
+                          {acceptsCustomLabel(extractedData) && (
+                            <OthersLabelInput
+                              id={`label-${rIdx}`}
+                              value={extractedData.customSubcategory || ''}
+                              onChange={(v) => updateRecordField(rIdx, 'customSubcategory', v)}
+                              disabled={status === 'saving'}
+                            />
+                          )}
                           <ScanRecordFields
                             {...documentSpec(extractedData)}
                             values={extractedData.fields}
@@ -1880,41 +2390,37 @@ export default function BulkScanPage() {
                       )}
                     </div>
 
-                    {/* Grouped Files List — read-only.
-                        The per-file "Group to" select is gone: with one record
-                        it reassigned a page to the record it was already in,
-                        and the grouping it re-did is the scan's own job. A
-                        mis-grouped batch is corrected by deleting the record
-                        here, which returns its pages to the first record. */}
-                    <div className="mt-2 bg-muted/20 border border-border/40 p-4 rounded-xl flex flex-col gap-2.5">
-                      <span className="text-xs font-bold text-muted-foreground flex items-center gap-1.5">
-                        Associated Pages / Files <Badge variant="secondary" className="px-1.5 py-0 h-4 text-xs">{fileIndices.length}</Badge>
-                      </span>
-
-                      {fileIndices.length === 0 ? (
-                        <p className="text-xs text-faint italic py-1">
-                          No files linked to this record. It will be saved as details only, with no document attached.
-                        </p>
-                      ) : (
-                        <div className="flex flex-col gap-2 mt-1">
-                          {fileIndices.map((fileIdx) => {
-                            const fileMeta = uploadedFiles[fileIdx];
-                            if (!fileMeta) return null;
-                            return (
-                              <div
-                                key={fileIdx}
-                                className="flex items-center gap-2 p-2 bg-card border border-border/20 rounded-lg text-xs"
-                              >
-                                <span className="flex items-center gap-2 font-semibold text-foreground truncate">
-                                  <FolderDot size={14} className="text-primary/70 flex-shrink-0" />
-                                  <span className="truncate">{fileMeta.fileName}</span>
-                                </span>
-                              </div>
-                            );
-                          })}
+                    {/* The documents this record was made from — just names.
+                        One line per uploaded FILE (a five-page PDF is one line,
+                        "5 pages", never five images). There is no Move / Remove
+                        here: the category and sub-category above already decide
+                        where a record belongs, and the record's own delete
+                        button drops it with its files. */}
+                    {(() => {
+                      const units = fileUnitsOf(fileIndices, uploadedFiles);
+                      if (units.length === 0) {
+                        return (
+                          <p className="mt-2 px-1 text-xs text-faint italic">
+                            No files linked to this record. It will be saved as details only, with no document attached.
+                          </p>
+                        );
+                      }
+                      return (
+                        <div className="mt-2 flex flex-col gap-1 px-1">
+                          {units.map((unit) => (
+                            <p key={unit.key} className="flex items-center gap-2 text-xs text-muted-foreground">
+                              <FolderDot size={14} className="text-primary/70 shrink-0" />
+                              <span className="truncate font-medium text-foreground/80">{unit.label}</span>
+                              {unit.pageCount > 1 && (
+                                <Badge variant="secondary" className="px-1.5 py-0 h-4 text-[10px] shrink-0">
+                                  {unit.pageCount} pages
+                                </Badge>
+                              )}
+                            </p>
+                          ))}
                         </div>
-                      )}
-                    </div>
+                      );
+                    })()}
 
                   </CardContent>
                 </Card>
@@ -2175,6 +2681,25 @@ export default function BulkScanPage() {
         </Card>
         );
       })()}
+
+      {/* "Add client" from a row's owner picker, pre-filled from what the scan
+          read. The new client becomes that row's owner at once. */}
+      {clientOwners && (
+        <ClientFormDialog
+          open={Boolean(addClientFor)}
+          onOpenChange={(open) => { if (!open) setAddClientFor(null); }}
+          type={addClientFor?.type || 'individual'}
+          prefill={addClientFor?.prefill || null}
+          onSaved={(client) => {
+            if (!client) return;
+            setClientList((prev) => (prev.some((c) => c.id === client.id)
+              ? prev
+              : [...prev, { id: client.id, clientType: client.clientType, displayName: client.displayName }]));
+            if (addClientFor) applyOwner(addClientFor.rIdx, { owner: client.clientType, clientId: client.id });
+            setAddClientFor(null);
+          }}
+        />
+      )}
 
     </PageContainer>
   );

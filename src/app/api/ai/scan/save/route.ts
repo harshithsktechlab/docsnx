@@ -36,6 +36,7 @@
  *   · `mode: 'finalize'`: releases the pages once the whole batch has landed.
  */
 import { NextResponse } from 'next/server';
+import { normalizeHolderIds } from '@/lib/records/holderIds';
 import { and, eq } from 'drizzle-orm';
 import { db, withTenant } from '@/lib/db';
 import { documents, todos, emergencyContacts } from '@/db/schema';
@@ -45,7 +46,7 @@ import { autoUpdateProfile } from '@/lib/profileUpdater';
 import { writeAudit, ACTIONS } from '@/lib/audit';
 import { auditSentence, categoryPhrase, recordAction } from '@/lib/auditActions';
 import { resolveCategory } from '@/lib/documentCategoryResolver';
-import { usesVault } from '@/lib/vault/vaultMode';
+import { usesVaultFor } from '@/lib/vault/vaultMode';
 import {
   assertHolderInTenant,
   canAnyInScope,
@@ -73,9 +74,11 @@ import {
   verifyRollbackToken,
   type BatchCandidate,
 } from '@/lib/records/scanBatch';
-import { isRecordScope, scopeForCategory } from '@/lib/records/registry';
+import { homeScopeForModule, isRecordScope, scopeForCategory } from '@/lib/records/registry';
+import { contextForClient } from '@/lib/clients/clientScope';
 import { vaultErrorResponse } from '@/lib/vault/vaultErrors';
 import { storageLimitResponse } from '@/lib/uploadErrors';
+import { scratchPagesForRecord } from '@/lib/records/scanWholePdf';
 import {
   discardScratchPages,
   scratchPagesState,
@@ -89,9 +92,11 @@ import {
 } from '@/lib/records/scanCategoryModule';
 import type { RecordContext } from '@/lib/records/handler';
 import type { ResolvedCategory } from '@/lib/documentCategoryResolver';
-import { belongsToWorkspace, categoryLabel } from '@/lib/documentCategories';
+import { belongsToWorkspace, categoryLabel, isClientModule } from '@/lib/documentCategories';
 import { resolveUtilityCompany } from '@/lib/records/companyScope';
 import { serverError } from '@/lib/routeError';
+import { readCustomSubcategory } from '@/lib/records/customSubcategory';
+import { linkAiUsage } from '@/lib/aiUsageLink';
 
 /**
  * A bulk commit is minutes of Drive round trips, not milliseconds of SQL, and
@@ -141,7 +146,10 @@ export async function POST(req: Request) {
     // `discardScratchPages` confines every path to a scan scratch directory,
     // the same guard every read of these paths goes through.
     if (body?.mode === 'finalize') {
-      const paths = Array.isArray(files) ? files.map((f: any) => f?.filePath) : [];
+      // The pages AND the original PDF a whole-PDF record was stored from.
+      const paths = Array.isArray(files)
+        ? files.flatMap((f: any) => [f?.filePath, f?.sourcePath])
+        : [];
       discardScratchPages(paths);
       return NextResponse.json({ success: true });
     }
@@ -213,7 +221,13 @@ export async function POST(req: Request) {
         },
       );
       if (!resolved) return { scope: '', resolved: null };
-      return { scope: scopeForCategory(resolved) ?? '', resolved };
+      // A client category (src/lib/clientCategories.ts) is not one of the seeded
+      // pairs `scopeForCategory` knows, but it IS a real, active row — that is
+      // what `resolveOnce` just proved — and its module has a home scope.
+      const scope = scopeForCategory(resolved)
+        ?? (isClientModule(resolved.moduleKey) ? homeScopeForModule(resolved.moduleKey) : undefined)
+        ?? '';
+      return { scope, resolved };
     }));
 
     // Asked once per distinct destination, for the same reason the categories
@@ -241,14 +255,22 @@ export async function POST(req: Request) {
      * same question 40 times for an answer that cannot change mid-request.
      */
     const contextCache = new Map<string, RecordContext>();
-    const contextForScope = async (scope: string): Promise<RecordContext> => {
+    const contextForScope = async (scope: string, clientId?: unknown): Promise<RecordContext> => {
       if (!contextCache.has(scope)) {
         // The company is what seals each record under the right AAD and sets
         // its `company_id`. Omitted, a company's whole scan would be written
         // into the household — rendering perfectly and telling no one.
         contextCache.set(scope, await recordContextFor(user, scope, 'add', companyId));
       }
-      return contextCache.get(scope)!;
+      const base = contextCache.get(scope)!;
+      // A client document names its CLIENT, per record. Proven here (the body is
+      // no more trusted for it than the URL is for a company), and the keys are
+      // narrowed to what the company has ticked for that client type. A client
+      // named on anything that is not a client document is refused rather than
+      // ignored, so a stale grid cannot file under the wrong owner in silence.
+      if (isClientModule(scope)) return contextForClient(user, base, clientId);
+      if (clientId) throw new Error('Only client documents can name a client.');
+      return base;
     };
 
     if (body?.mode === 'check') {
@@ -277,7 +299,7 @@ export async function POST(req: Request) {
     for (const [index, record] of records.entries()) {
       try {
         const {
-          title, fileIndices, extractedData, holderId, isGlobal, assigneeId,
+          title, fileIndices, extractedData, holderId, holderIds, isGlobal, assigneeId,
           // Set only on a re-submit, by the review screen, after the user chose
           // to update the record this one duplicates.
           replaceId,
@@ -286,6 +308,9 @@ export async function POST(req: Request) {
           // because a batch of re-scanned paperwork can want a different answer
           // for each page of it.
           keepBoth,
+          // The pass-2 usage row(s) /api/ai/scan returned on this record. A
+          // hint only — linkAiUsage scopes the write to this tenant itself.
+          aiUsageIds,
         } = record;
 
         const { scope: mod, resolved } = placements[index];
@@ -346,7 +371,7 @@ export async function POST(req: Request) {
             task: extracted.task || title || 'Scanned Task',
             dueDate: extracted.dueDate ? new Date(extracted.dueDate) : null,
             status: extracted.status || 'PENDING',
-            assigneeId: assigneeId || holderId || null,
+            assigneeId: assigneeId || holderId || (Array.isArray(holderIds) ? holderIds[0] : null) || null,
             creatorId: user.id,
             pushNotification: false,
           }).returning();
@@ -358,6 +383,7 @@ export async function POST(req: Request) {
             }),
             req, entityType: 'todos', entityId: created.id,
           });
+          await linkAiUsage(user.tenantId, aiUsageIds, { todoId: created.id });
           results.push({
             index, title: created.task, success: true, id: created.id, category,
             ...tokenFor('todo', mod, created.id),
@@ -383,6 +409,7 @@ export async function POST(req: Request) {
             }),
             req, entityType: 'emergency_contacts', entityId: created.id,
           });
+          await linkAiUsage(user.tenantId, aiUsageIds, { contactId: created.id });
           results.push({
             index, title: created.name, success: true, id: created.id, category,
             ...tokenFor('contact', mod, created.id),
@@ -395,8 +422,8 @@ export async function POST(req: Request) {
         }
 
         // ── Every record module, one path ─────────────────────────────────
-        if (recordFiles.length > 0 && !usesVault(user.tenant)) {
-          throw new Error('Google Drive must be connected before scanned files can be stored.');
+        if (recordFiles.length > 0 && !await usesVaultFor(user.tenant, companyId)) {
+          throw new Error('A storage drive (Google Drive or OneDrive) must be connected before scanned files can be stored.');
         }
 
         const created = await createRecord(
@@ -409,20 +436,30 @@ export async function POST(req: Request) {
           // inside `ctx.keys` by construction, and a record re-filed across
           // scopes is written — and permission-checked — in the scope it was
           // moved to.
-          await contextForScope(mod),
+          await contextForScope(mod, record.clientId),
           {
             title: titleFor(extracted, title, mod),
+            // The member's label for a row left under Others (0068), typed on
+            // the review grid. Clipped and dropped off a catch-all by createRecord.
+            customSubcategory: readCustomSubcategory(extracted.customSubcategory),
             // Resolved above, once per distinct category for the whole batch.
             categoryId: resolved!.id,
             holderId: holderId ?? null,
+            // Every member the row's picker named (drizzle/0066); validated in
+            // the pre-check below and again inside createRecord.
+            holderIds: Array.isArray(holderIds) ? normalizeHolderIds(holderIds) : undefined,
             isGlobal: isGlobal === undefined ? undefined : Boolean(isGlobal),
             // The scanner already split these into pages at review time; the
             // upload service reads them back rather than splitting again, which
             // would renumber what the user has just regrouped.
-            scratchPages: recordFiles.map((f: any) => ({
-              filePath: f.filePath, mimeType: f.mimeType, pageNumber: f.pageNumber,
-            })),
+            // One complete PDF when the record is all of one PDF, else every page
+            // image — see scratchPagesForRecord.
+            scratchPages: scratchPagesForRecord(recordFiles),
             sourceFileName: recordFiles[0]?.originalName || recordFiles[0]?.fileName || null,
+            // The scan's keywords, for the keyword index — hashed, never kept.
+            contentText: typeof extracted.searchText === 'string'
+              ? extracted.searchText.slice(0, 20_000)
+              : null,
             /**
              * ── ONE VOCABULARY NOW ──────────────────────────────────────
              *
@@ -498,7 +535,9 @@ export async function POST(req: Request) {
         // must not reach it. (`category` is a `biz_*` string in a company and
         // matches nothing inside, so this is belt and braces — but the guard is
         // what says the exemption is deliberate.)
-        if (!companyId) await autoUpdateProfile(user.id, category, created as any);
+        // `created` is the projection, which never carries sealed values (the
+        // PAN / Aadhaar number), so the extracted body rides along as metadata.
+        if (!companyId) await autoUpdateProfile(user.id, category, { ...created, metadata: extracted } as any);
         await writeAudit({
           tenantId: user.tenantId,
           userId: user.id,
@@ -530,6 +569,7 @@ export async function POST(req: Request) {
           entityId: created.id,
         });
 
+        await linkAiUsage(user.tenantId, aiUsageIds, { documentId: created.id });
         results.push({
           index,
           title: created.title, success: true, id: created.id, category,
@@ -629,7 +669,7 @@ async function checkBatch({
   files: any[];
   placements: Array<{ scope: string; resolved: ResolvedCategory | null }>;
   allowedScopes: Set<string>;
-  contextForScope: (scope: string) => Promise<RecordContext>;
+  contextForScope: (scope: string, clientId?: unknown) => Promise<RecordContext>;
 }) {
   const out: any[] = [];
   const candidates: Array<BatchCandidate | null> = [];
@@ -640,7 +680,7 @@ async function checkBatch({
       candidates.push(null);
     };
     try {
-      const { title, fileIndices, extractedData, holderId, replaceId, keepBoth } = record ?? {};
+      const { title, fileIndices, extractedData, holderId, holderIds, replaceId, keepBoth } = record ?? {};
       const { scope: mod, resolved } = placements[index];
 
       if (!mod) { fail({ error: 'Could not resolve a document category — pick one for this record.' }); continue; }
@@ -657,24 +697,39 @@ async function checkBatch({
         continue;
       }
       // The sentinels mean "no particular member" and name nobody to look up.
-      if (typeof holderId === 'string' && holderId && holderId !== 'all' && holderId !== 'none') {
+      // A row may name several members (drizzle/0066); each is checked.
+      let named: string[];
+      try {
+        named = Array.isArray(holderIds)
+          ? normalizeHolderIds(holderIds) ?? []
+          : (typeof holderId === 'string' && holderId && holderId !== 'all' && holderId !== 'none'
+            ? [holderId] : []);
+      } catch (error) {
+        if (!(error instanceof InvalidHolderError)) throw error;
+        fail({ error: 'Pick who this record belongs to again.' });
+        continue;
+      }
+      let holderProblem: string | null = null;
+      for (const memberId of named) {
         try {
-          await assertHolderInTenant(user, holderId);
+          await assertHolderInTenant(user, memberId);
         } catch (error) {
           if (!(error instanceof InvalidHolderError)) throw error;
-          fail({ error: 'The member this record belongs to is no longer in your account — pick someone else.' });
-          continue;
+          holderProblem = 'The user this record belongs to is no longer in your account — pick someone else.';
+          break;
         }
         // The holder must be a member of THIS workspace — the same list the
         // row's picker offered. See src/lib/records/workspaceMembers.ts.
-        if (!await isWorkspaceMember(user.tenantId, holderId, companyId ?? null)) {
-          fail({
-            error: companyId
-              ? 'That member does not work on this company — pick one of its members, or the company itself.'
-              : 'That member is not part of your household — pick someone else.',
-          });
-          continue;
+        if (!await isWorkspaceMember(user.tenantId, memberId, companyId ?? null)) {
+          holderProblem = companyId
+            ? 'That user does not work on this company — pick one of its users, or the company itself.'
+            : 'That user is not part of your personal account — pick someone else.';
+          break;
         }
+      }
+      if (holderProblem) {
+        fail({ error: holderProblem });
+        continue;
       }
 
       // Tasks and contacts own no category, no pages and no duplicate rule.
@@ -688,7 +743,7 @@ async function checkBatch({
         continue;
       }
 
-      const ctx = await contextForScope(mod);
+      const ctx = await contextForScope(mod, record?.clientId);
       const categoryKey = canonicalCategory({
         moduleKey: resolved.moduleKey, documentKey: resolved.documentKey,
       });
@@ -701,8 +756,8 @@ async function checkBatch({
       }
 
       const recordFiles = (fileIndices || []).map((i: number) => files?.[i]).filter(Boolean);
-      if (recordFiles.length > 0 && !usesVault(user.tenant)) {
-        fail({ error: 'Google Drive must be connected before scanned files can be stored.' });
+      if (recordFiles.length > 0 && !await usesVaultFor(user.tenant, companyId)) {
+        fail({ error: 'A storage drive (Google Drive or OneDrive) must be connected before scanned files can be stored.' });
         continue;
       }
 
@@ -715,9 +770,8 @@ async function checkBatch({
         continue;
       }
 
-      const scratchPages = recordFiles.map((f: any) => ({
-        filePath: f.filePath, mimeType: f.mimeType, pageNumber: f.pageNumber,
-      }));
+      // The same choice the write makes, so the check and the save agree.
+      const scratchPages = scratchPagesForRecord(recordFiles);
       const pagesState = scratchPages.length > 0 ? scratchPagesState(scratchPages) : 'readable';
       const expired = () => fail({
         error: 'The scanned pages for this record are no longer on the server — scan the file again.',

@@ -30,7 +30,7 @@
 import { NextResponse } from 'next/server';
 import { db, withTenant } from '@/lib/db';
 import {
-  documents, passwords, todos, emergencyContacts, companies, companyProfiles,
+  documents, passwords, todos, companies, companyProfiles,
   profiles, users, tenants, auditLogs,
 } from '@/db/schema';
 import { eq, and, desc, count, isNull } from 'drizzle-orm';
@@ -43,6 +43,7 @@ import { keysForWorkspace } from '@/lib/documentCategories';
 import { mirrorsOf } from '@/lib/categoryMirrors';
 import { scopeForCategory } from '@/lib/records/registry';
 import { serverError } from '@/lib/routeError';
+import { personalWorkspaceName } from '@/lib/workspaceName';
 import { todoVisibilityCondition } from '@/lib/todoNotify';
 import { allFilled, type SetupFacts } from '@/lib/setupChecklist';
 
@@ -214,7 +215,7 @@ export async function GET(req: Request) {
      */
     const todoVisibility = todoVisibilityCondition(user);
 
-    const [passwordCount, todoCount, contactCount] = await withTenant(user.tenantId, async (tx) => Promise.all([
+    const [passwordCount, todoCount] = await withTenant(user.tenantId, async (tx) => Promise.all([
       await hasPermission(user, 'passwords', 'view')
         ? tx.$count(passwords, and(
           eq(passwords.tenantId, user.tenantId),
@@ -234,21 +235,16 @@ export async function GET(req: Request) {
           ...(todoVisibility ? [todoVisibility] : []),
         ))
         : 0,
-      await hasPermission(user, 'emergency_contacts', 'view')
-        ? tx.$count(emergencyContacts, and(
-          eq(emergencyContacts.tenantId, user.tenantId),
-          inCompanyOf(emergencyContacts.companyId, companyId),
-        ))
-        : 0,
     ]));
 
     const tenant = await db.query.tenants.findFirst({
       where: eq(tenants.id, user.tenantId),
-      // `googleDriveEnabled` joins `name` for the setup checklist below. Two
-      // columns off a row this route already reads — not a second query, and
+      // `googleDriveEnabled` joins `name` for the setup checklist below, and the
+      // account type and personal name pick the personal side's label. Columns
+      // off a row this route already reads — not a second query, and
       // deliberately NOT `columns` omitted: the row carries `apiKey` and the
       // Drive OAuth tokens, and this payload is sent to every member.
-      columns: { name: true, googleDriveEnabled: true },
+      columns: { name: true, personalWorkspaceName: true, accountType: true, googleDriveEnabled: true },
     });
 
     /**
@@ -382,9 +378,19 @@ export async function GET(req: Request) {
       tenantName: tenant?.name || 'My Workspace',
       /** Which account this payload describes, for the header and for tests. */
       companyId,
+      /**
+       * Whether the header may offer a rename, and which name it would change:
+       * the company's own, a combo account's personal side (`personalName`), or
+       * the account's single name. Admin-only here as in the routes it calls —
+       * those remain the real gate.
+       */
+      canRename: user.role === 'TENANT_ADMIN',
+      renameKind: companyId
+        ? 'company'
+        : (tenant?.accountType === 'both' ? 'personal' : 'account'),
       workspaceName: companyId
         ? (company?.name || 'Company')
-        : (tenant?.name || 'My Workspace'),
+        : personalWorkspaceName(tenant),
       stats: {
         /**
          * ── THE DOCUMENTS TILE COUNTS THE WHOLE WORKSPACE ──────────────────
@@ -417,11 +423,10 @@ export async function GET(req: Request) {
         // opened a page with records on it.
         medical: byTaxonomyModule.get('health_medical') ?? 0,
         passwords: Number(passwordCount),
-        // The two the company dashboard cards read. Personal has them too —
-        // they cost one `$count` each and the household has the same tasks and
-        // contacts — but its card row is unchanged and simply ignores them.
+        // The company dashboard's To-Dos card reads this. Personal has it too —
+        // it costs one `$count` and the household has the same tasks — but its
+        // card row is unchanged and simply ignores it.
         todos: Number(todoCount),
-        contacts: Number(contactCount),
         vehicles: byTaxonomyModule.get('vehicle') ?? 0,
         investments: byModule.get('investments') ?? 0,
         bankInvestments: byTaxonomyModule.get('bank_investments') ?? 0,

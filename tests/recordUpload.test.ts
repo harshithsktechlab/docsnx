@@ -337,3 +337,76 @@ describe('sourceHashFor', () => {
     expect(await sourceHashFor({ file: null, scratchPages: [] })).toBeNull();
   });
 });
+
+/**
+ * ╔══════════════════════════════════════════════════════════════════════════╗
+ * ║   A SCANNED DOCUMENT IS SAVED COMPLETE, OR NOT AT ALL                    ║
+ * ╚══════════════════════════════════════════════════════════════════════════╝
+ */
+describe('a scanned PDF stored whole', () => {
+  const pdfBytes = '%PDF-1.4 the whole original';
+
+  it('is ONE page, application/pdf, and the file the member uploaded', async () => {
+    const original = join(scratchDir, 'original_1_Report.pdf');
+    writeFileSync(original, Buffer.from(pdfBytes));
+
+    const out = await uploadRecords({
+      scope: 'documents', user: USER,
+      files: [{
+        file: { name: 'Report.pdf', type: 'application/pdf', size: 0, arrayBuffer: async () => new ArrayBuffer(0) } as unknown as File,
+        scratchPages: [{ filePath: original, mimeType: 'application/pdf', pageNumber: 1, whole: true }],
+      }],
+    });
+
+    expect(out[0].pageCount).toBe(1);
+    expect(out[0].mimeType).toBe('application/pdf');
+    expect(out[0].fileName).toBe('Report.pdf');
+    expect(out[0].fileSize).toBe(Buffer.from(pdfBytes).length);
+    expect(storeDocumentFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('is identified by its own bytes, so the Document Manager upload of the same PDF matches', async () => {
+    const original = join(scratchDir, 'original_1_Report.pdf');
+    writeFileSync(original, Buffer.from(pdfBytes));
+
+    const scanned = await sourceHashFor({
+      scratchPages: [{ filePath: original, pageNumber: 1, whole: true }],
+    });
+    const uploaded = await sourceHashFor({
+      file: { arrayBuffer: async () => Uint8Array.from(Buffer.from(pdfBytes)).buffer },
+    });
+    // An ordinary one-page scratch image still folds its ordinal in.
+    const asImage = await sourceHashFor({
+      scratchPages: [{ filePath: original, pageNumber: 1 }],
+    });
+
+    expect(scanned).toBe(uploaded);
+    expect(asImage).not.toBe(uploaded);
+  });
+});
+
+describe('a scanned record is never saved short', () => {
+  it('refuses to seal when one of its pages can no longer be read', async () => {
+    // It used to skip the page and file a three-page document for a five-page
+    // scan, with a page count that merely described the loss.
+    const pages = scratchPages(5);
+    rmSync(pages[2].filePath);
+
+    await expect(uploadRecords({
+      scope: 'documents', user: USER,
+      files: [{ file: fakeFile('Passport.pdf'), scratchPages: pages }],
+    })).rejects.toMatchObject({ code: 'SCAN_PAGES_EXPIRED' });
+
+    expect(storeDocumentFile).not.toHaveBeenCalled();
+    expect(upsertRecord).not.toHaveBeenCalled();
+  });
+
+  it('still seals every page when all of them are there', async () => {
+    const pages = scratchPages(5);
+    const out = await uploadRecords({
+      scope: 'documents', user: USER,
+      files: [{ file: fakeFile('Passport.pdf'), scratchPages: pages }],
+    });
+    expect(out[0].pageCount).toBe(5);
+  });
+});

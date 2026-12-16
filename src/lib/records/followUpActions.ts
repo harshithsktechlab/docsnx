@@ -109,6 +109,11 @@ const SUB_CATEGORY_ACTIONS: Record<string, RenewalAction> = {
     cta: 'Pay Premium',
     how: 'Pay the premium instalment and file the receipt.',
   },
+  // The employer pays and renews; the household's job is to fetch the new card.
+  'insurance/corporate_health_insurance': {
+    cta: 'Get New Card',
+    how: 'Get the new policy year\'s e-card from your HR team and upload it.',
+  },
   'vehicle/puc_certificate': {
     cta: 'Renew PUC',
     how: 'Get the emissions test done and upload the new PUC certificate.',
@@ -120,6 +125,13 @@ const SUB_CATEGORY_ACTIONS: Record<string, RenewalAction> = {
   'rentals_subscriptions/subscription_receipts': {
     cta: 'Renew Subscription',
     how: 'Renew or cancel the subscription before it auto-charges.',
+  },
+  // A bill is not renewed: its dates are the last day to exchange or return
+  // the goods, and the warranty end — both are "check before it lapses".
+  'warranty_amc/purchase_bills': {
+    cta: 'Check Purchase',
+    overdueCta: 'Review Purchase',
+    how: 'Exchange or return the item, or claim the warranty, before the window closes.',
   },
   'bank_investments/loan_agreements': {
     cta: 'Review Loan',

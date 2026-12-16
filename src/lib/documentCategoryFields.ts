@@ -60,6 +60,8 @@ import {
   DOCUMENT_CATEGORY_SEED,
   UNCATEGORIZED,
   isBusinessModule,
+  isCatchAll,
+  isModuleOther,
 } from './documentCategories';
 import {
   ALERT_DAYS_BY_KEY,
@@ -69,6 +71,8 @@ import {
   MIN_ALERT_DAYS,
   raisesReminder,
 } from './records/reminderPolicy';
+import { PREMIUM_FREQUENCY_OPTIONS } from './records/premiumFrequency';
+import { sourceKeyOf } from './clientCategories';
 
 /**
  * Mirrors document_category_fields.data_type.
@@ -95,13 +99,39 @@ import {
 export type FieldDataType =
   | 'text' | 'longtext' | 'number' | 'currency' | 'date' | 'boolean'
   | 'select' | 'multiselect'
-  | 'email' | 'phone' | 'url' | 'time';
+  | 'email' | 'phone' | 'url' | 'time'
+  | 'member' | 'record_link';
 
 export const FIELD_DATA_TYPES: readonly FieldDataType[] = [
   'text', 'longtext', 'number', 'currency', 'date', 'boolean',
   'select', 'multiselect',
   'email', 'phone', 'url', 'time',
+  'member', 'record_link',
 ];
+
+/**
+ * The types whose value POINTS at something in the workspace rather than
+ * stating a fact (0069).
+ *
+ *   member       a workspace member (`member:<uuid>`) or, for someone outside
+ *                the app, a typed name — see src/lib/records/fieldRefs.ts.
+ *   record_link  another record's id, in the category named by `linkTarget`.
+ *
+ * A document cannot print either — a jeweller's invoice does not know the
+ * member's id — so neither is ever asked of a scan (see `printed`), and the
+ * catch-all union downgrades both to `text` (see `unionOfEveryCategory`).
+ */
+export const REFERENCE_DATA_TYPES: readonly FieldDataType[] = ['member', 'record_link'];
+
+export function isReferenceDataType(dataType: string | undefined | null): boolean {
+  return dataType === 'member' || dataType === 'record_link';
+}
+
+/** The category a `record_link` field points into. */
+export interface FieldLinkTarget {
+  readonly moduleKey: string;
+  readonly documentKey: string;
+}
 
 /** The types that need `options`, and are meaningless without them. */
 export const CHOICE_DATA_TYPES: readonly FieldDataType[] = ['select', 'multiselect'];
@@ -258,6 +288,26 @@ export interface FieldSpec {
    * is just a field.
    */
   readonly isCustom?: boolean;
+  /**
+   * The catch-all carries this field ONLY so it stays sealed — it came from
+   * `unionOfEveryCategory`, not from anything the catch-all declares itself.
+   *
+   * Stamped by `specificFieldsFor` on the Others categories alone. It changes
+   * nothing about storage or sealing: the key stays in the spec allowlist and
+   * in the encryption policy. It only keeps the field OFF the form (`formFields`
+   * drops it unless the record already holds a value for it) and out of a
+   * scan's ask-list (`ocrFieldKeys`), so an unclassified document gets a short
+   * form instead of every field of every category.
+   */
+  readonly isInherited?: boolean;
+  /**
+   * Where a `record_link` field points. Meaningless on any other type.
+   *
+   * Declared by the dictionary only — an operator cannot aim a link at a new
+   * category from /admin/document-fields, because the server-side check
+   * (src/lib/records/fieldRefsServer.ts) and the picker both read it from here.
+   */
+  readonly linkTarget?: FieldLinkTarget;
 }
 
 /**
@@ -351,10 +401,12 @@ export const FIELD_FORMATS: Readonly<Record<string, FieldValidation>> = {
     message: 'Enter a valid email address',
   },
   registration_number: {
-    // Vehicles and companies share this key across two modules; the loose rule
-    // is the price of that, and the strict per-state format is not knowable.
-    pattern: '^[A-Za-z0-9][A-Za-z0-9 -]{3,24}$',
-    message: 'Enter the number as printed on the document',
+    // Vehicles, companies and civil certificates share this key across modules;
+    // the loose rule is the price of that, and the strict per-issuer format is
+    // not knowable. Registrars routinely print separators ("365/2021",
+    // "123(A)/2019"), so "/ . ( ) _" are allowed alongside space and hyphen.
+    pattern: '^[A-Za-z0-9][A-Za-z0-9 /.\\-()_]{2,39}$',
+    message: 'Enter the number as printed on the document (letters, digits and / - . ( ) allowed)',
   },
   // ── Dates that cannot be in the future ──
   date_of_birth: { notFuture: true, message: 'A date of birth cannot be in the future' },
@@ -713,6 +765,10 @@ export function dedupeIdentifierFields(
   // and the Documents Manager funnels its one generic "ID / Document Number"
   // into a single one of them (`resolveFieldKey`, records/fieldMap.ts). Its
   // records are compared against each other, which is what was wanted.
+  //
+  // The HOUSEHOLD catch-all only. `biz_other` is a business category, and no
+  // business category decides duplicates (tests/businessDocumentManager.test.ts):
+  // the rule runs, finds every inherited identifier optional, and leaves it none.
   if (categoryKey.moduleKey === UNCATEGORIZED.moduleKey
     && categoryKey.documentKey === UNCATEGORIZED.documentKey) {
     return identifierFields(specs);
@@ -798,6 +854,13 @@ export const NEVER_PRINTED_KEYS: readonly string[] = [
   'holder_name', 'custom_fields', 'notes', 'inventory_list', ALERT_DAYS_FIELD_KEY,
   // credentials the user knows
   'cvv', 'card_number', 'card_expiry', 'net_banking_username', 'login_username', 'cards',
+  // references into the workspace (0069) — a page cannot state a member id or
+  // which locker an item sits in. `printed` also refuses any `member` /
+  // `record_link` field by type, for the ones an operator adds.
+  'locker_ref', 'gifted_by', 'gifted_to',
+  // a locker item's latest withdrawal / deposit — the user's own log, which
+  // no bill or photo of the item states.
+  'locker_movement', 'movement_date', 'movement_by', 'movement_reason',
 ];
 
 const NEVER_PRINTED: ReadonlySet<string> = new Set(NEVER_PRINTED_KEYS);
@@ -809,8 +872,11 @@ const NEVER_PRINTED: ReadonlySet<string> = new Set(NEVER_PRINTED_KEYS);
  * answer means it, and a stored spec row an operator edited is authoritative.
  * Otherwise the key decides, so the classification lives in one place.
  */
-function printed(spec: { fieldKey: string; isPrinted?: boolean }): boolean {
+function printed(spec: { fieldKey: string; isPrinted?: boolean; dataType?: string }): boolean {
   if (spec.isPrinted !== undefined) return spec.isPrinted;
+  // A page cannot state a member id or a record id; asked for one, a model
+  // invents one.
+  if (isReferenceDataType(spec.dataType)) return false;
   return !NEVER_PRINTED.has(spec.fieldKey);
 }
 
@@ -824,7 +890,7 @@ function printed(spec: { fieldKey: string; isPrinted?: boolean }): boolean {
  */
 function withPrinted(spec: FieldSpec): FieldSpec {
   if (spec.isPrinted !== undefined) return spec;
-  return NEVER_PRINTED.has(spec.fieldKey) ? { ...spec, isPrinted: false } : spec;
+  return printed(spec) ? spec : { ...spec, isPrinted: false };
 }
 
 /**
@@ -859,10 +925,12 @@ function withAlertDays(spec: FieldSpec): FieldSpec {
  * hold either the compiled dictionary entry or a stored `fields` row.
  */
 export function ocrFieldKeys(
-  specs: readonly { fieldKey: string; isPrinted?: boolean }[],
+  specs: readonly { fieldKey: string; isPrinted?: boolean; dataType?: string; isInherited?: boolean }[],
 ): readonly string[] {
   return specs
-    .filter((spec) => spec.fieldKey && printed(spec))
+    // A field the catch-all only inherits for sealing is not one an
+    // unclassified scan should ask for — see FieldSpec.isInherited.
+    .filter((spec) => spec.fieldKey && printed(spec) && !spec.isInherited)
     .map((spec) => spec.fieldKey);
 }
 
@@ -1016,6 +1084,102 @@ export const BASELINE_OPEN_KEYS: readonly string[] = ['custom_fields'];
  */
 const PERIOD_FIELD: FieldSpec = { fieldKey: 'period', fieldLabel: 'Period / Year', dataType: 'text', isPii: false };
 
+/**
+ * The three premium fields shared by Life and Term policies.
+ *
+ * `premium_frequency` is a choice, not text, so the scan answers in one
+ * vocabulary — the options and the house abbreviations ("Yly", "Hly", "SSS")
+ * that fold onto them live in src/lib/records/premiumFrequency.ts. Together with
+ * `last_premium_paid_date` it fills `renewal_due_date` when the document does
+ * not print a next-due date (src/lib/records/derivedDates.ts).
+ *
+ * The last payment is history, not a deadline: `isReminder: false`.
+ */
+const PREMIUM_FREQUENCY_FIELD: FieldSpec = {
+  fieldKey: 'premium_frequency', fieldLabel: 'Premium Frequency', dataType: 'select', isPii: false,
+  options: PREMIUM_FREQUENCY_OPTIONS,
+};
+const LAST_PREMIUM_PAID_FIELD: FieldSpec = {
+  fieldKey: 'last_premium_paid_date', fieldLabel: 'Date of Last Payment', dataType: 'date', isPii: false,
+  isReminder: false,
+  validation: { notFuture: true, message: 'A payment date cannot be in the future' },
+};
+const POLICY_STATUS_FIELD: FieldSpec = {
+  fieldKey: 'policy_status', fieldLabel: 'Policy Status', dataType: 'select', isPii: false,
+  options: [
+    { value: 'in_force', label: 'In Force' },
+    { value: 'lapsed', label: 'Lapsed' },
+    { value: 'paid_up', label: 'Paid-up' },
+    { value: 'matured', label: 'Matured' },
+    { value: 'surrendered', label: 'Surrendered' },
+  ],
+};
+
+/**
+ * The journey a ticket is for — shared by every travel ticket category, personal
+ * and business (0065), so a PNR is sealed and formatted the same wherever it is
+ * typed. Only the reference and the operator are relabelled per mode.
+ *
+ * `booking_reference` identifies the booking but is OPTIONAL, deliberately: an
+ * outbound and a return leg often share one PNR, and a required identifier would
+ * make the second ticket overwrite the first (see `dedupeIdentifierFields`).
+ * `travel_date` is the field a ticket cannot be saved without, and it raises a
+ * reminder ahead of the trip.
+ */
+function journeyFields(referenceLabel: string, operatorLabel: string): FieldSpec[] {
+  return [
+    { fieldKey: 'booking_reference', fieldLabel: referenceLabel, dataType: 'text', isPii: true, isIdentifier: true },
+    { fieldKey: 'operator_name', fieldLabel: operatorLabel, dataType: 'text', isPii: false },
+    { fieldKey: 'service_number', fieldLabel: 'Flight / Train / Bus No.', dataType: 'text', isPii: false },
+    { fieldKey: 'from_place', fieldLabel: 'From', dataType: 'text', isPii: false },
+    { fieldKey: 'to_place', fieldLabel: 'To', dataType: 'text', isPii: false },
+    { fieldKey: 'travel_date', fieldLabel: 'Travel Date', dataType: 'date', isPii: false, isRequired: true, isReminder: true },
+    { fieldKey: 'travel_class', fieldLabel: 'Class', dataType: 'text', isPii: false },
+    { fieldKey: 'passenger_names', fieldLabel: 'Passengers', dataType: 'longtext', isPii: true },
+    { fieldKey: 'booked_via', fieldLabel: 'Booked Via', dataType: 'text', isPii: false },
+    { fieldKey: 'amount_paid', fieldLabel: 'Amount Paid', dataType: 'currency', isPii: true },
+  ];
+}
+
+/** A stay — check-in is the date it cannot be saved without. */
+const HOTEL_BOOKING_FIELDS: readonly FieldSpec[] = [
+  { fieldKey: 'booking_reference', fieldLabel: 'Booking ID', dataType: 'text', isPii: true, isIdentifier: true },
+  { fieldKey: 'operator_name', fieldLabel: 'Hotel / Property', dataType: 'text', isPii: false },
+  { fieldKey: 'property_address', fieldLabel: 'Property Address', dataType: 'longtext', isPii: true },
+  { fieldKey: 'check_in_date', fieldLabel: 'Check-in Date', dataType: 'date', isPii: false, isRequired: true, isReminder: true },
+  { fieldKey: 'check_out_date', fieldLabel: 'Check-out Date', dataType: 'date', isPii: false },
+  { fieldKey: 'passenger_names', fieldLabel: 'Guests', dataType: 'longtext', isPii: true },
+  { fieldKey: 'booked_via', fieldLabel: 'Booked Via', dataType: 'text', isPii: false },
+  { fieldKey: 'amount_paid', fieldLabel: 'Amount Paid', dataType: 'currency', isPii: true },
+];
+
+/** A cab or self-drive rental — a pickup rather than a departure. */
+const CAB_RENTAL_FIELDS: readonly FieldSpec[] = [
+  { fieldKey: 'booking_reference', fieldLabel: 'Booking ID', dataType: 'text', isPii: true, isIdentifier: true },
+  { fieldKey: 'operator_name', fieldLabel: 'Provider', dataType: 'text', isPii: false },
+  { fieldKey: 'from_place', fieldLabel: 'Pickup', dataType: 'text', isPii: false },
+  { fieldKey: 'to_place', fieldLabel: 'Drop', dataType: 'text', isPii: false },
+  { fieldKey: 'travel_date', fieldLabel: 'Pickup Date', dataType: 'date', isPii: false, isRequired: true, isReminder: true },
+  { fieldKey: 'return_date', fieldLabel: 'Return Date', dataType: 'date', isPii: false },
+  { fieldKey: 'booked_via', fieldLabel: 'Booked Via', dataType: 'text', isPii: false },
+  { fieldKey: 'amount_paid', fieldLabel: 'Amount Paid', dataType: 'currency', isPii: true },
+];
+
+/**
+ * The catch-all's OWN fields — personal `other` and business `biz_other` alike.
+ *
+ * Generic enough to fit anything that could not be placed: the baseline adds
+ * the title, issue date and notes around them. None identifies the record: two
+ * unrelated unclassified documents sharing a reference number must not
+ * overwrite each other (see `dedupeIdentifierFields`).
+ */
+const CATCH_ALL_FIELDS: readonly FieldSpec[] = [
+  { fieldKey: 'issuer_name', fieldLabel: 'Issued By / Vendor', dataType: 'text', isPii: false },
+  { fieldKey: 'reference_number', fieldLabel: 'Reference / Bill No.', dataType: 'text', isPii: true, isIdentifier: false },
+  { fieldKey: 'amount', fieldLabel: 'Amount', dataType: 'currency', isPii: true },
+  { fieldKey: 'expiry_date', fieldLabel: 'Expiry / Due Date', dataType: 'date', isPii: false },
+];
+
 const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly FieldSpec[]>>>> = {
   // ── Identity ──
   identity: {
@@ -1137,7 +1301,7 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
     ],
 
     demat_trading_documents: [
-      { fieldKey: 'demat_account_number', fieldLabel: 'Demat Account Number', dataType: 'text', isPii: true, isRequired: true },
+      { fieldKey: 'demat_account_number', fieldLabel: 'Demat Account Number', dataType: 'text', isPii: true },
       { fieldKey: 'depository', fieldLabel: 'Depository', dataType: 'text', isPii: false },
       { fieldKey: 'depository_participant', fieldLabel: 'Depository Participant', dataType: 'text', isPii: false },
       { fieldKey: 'broker_name', fieldLabel: 'Broker Name', dataType: 'text', isPii: false },
@@ -1207,7 +1371,218 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
       { fieldKey: 'branch_name', fieldLabel: 'Branch Name', dataType: 'text', isPii: false },
       { fieldKey: 'annual_rent', fieldLabel: 'Annual Rent', dataType: 'currency', isPii: true },
       { fieldKey: 'agreement_date', fieldLabel: 'Agreement Date', dataType: 'date', isPii: false },
-      { fieldKey: 'inventory_list', fieldLabel: 'Inventory List', dataType: 'longtext', isPii: true },
+      // Kept under its own key — renaming it orphans what is already stored —
+      // but each item now has a record of its own under `locker_items` (0070),
+      // so this is for whatever is not worth itemising.
+      { fieldKey: 'inventory_list', fieldLabel: 'Other Contents (free text)', dataType: 'longtext', isPii: true },
+      // 0070: the locker details the agreement scan never asked for.
+      { fieldKey: 'branch_address', fieldLabel: 'Branch Address / Location', dataType: 'longtext', isPii: false },
+      { fieldKey: 'ifsc_code', fieldLabel: 'IFSC Code', dataType: 'text', isPii: true },
+      {
+        fieldKey: 'locker_size', fieldLabel: 'Locker Size', dataType: 'select', isPii: false,
+        options: [
+          { value: 'small', label: 'Small' },
+          { value: 'medium', label: 'Medium' },
+          { value: 'large', label: 'Large' },
+          { value: 'extra_large', label: 'Extra Large' },
+        ],
+      },
+      { fieldKey: 'key_number', fieldLabel: 'Key Number', dataType: 'text', isPii: true },
+      { fieldKey: 'joint_holders', fieldLabel: 'Joint Holders', dataType: 'text', isPii: true },
+      { fieldKey: 'nominee_name', fieldLabel: 'Nominee Name', dataType: 'text', isPii: true },
+      { fieldKey: 'rent_due_date', fieldLabel: 'Rent Due Date', dataType: 'date', isPii: false, isReminder: true },
+      { fieldKey: 'agreement_expiry_date', fieldLabel: 'Agreement Expiry Date', dataType: 'date', isPii: false, isReminder: true },
+      { fieldKey: 'branch_contact_phone', fieldLabel: 'Branch Contact Phone', dataType: 'phone', isPii: false },
+      {
+        fieldKey: 'last_visited_date', fieldLabel: 'Last Visited', dataType: 'date', isPii: false,
+        validation: { notFuture: true, message: 'A visit date cannot be in the future' },
+      },
+    ],
+
+    // 0070. One record per thing kept in a locker. Its owner is the holder
+    // picker, its name `document_title`, its comments `notes`, and its photos
+    // are attachments beside the invoice (src/lib/records/recordAttachments.ts).
+    // Weights are OPEN so the locker page can total them from a list read;
+    // money, the invoice number and the two gift parties are sealed.
+    locker_items: [
+      {
+        fieldKey: 'locker_ref', fieldLabel: 'Locker', dataType: 'record_link', isPii: false,
+        linkTarget: { moduleKey: 'bank_investments', documentKey: 'bank_locker_agreement' },
+      },
+      {
+        fieldKey: 'item_type', fieldLabel: 'Item Type', dataType: 'select', isPii: false, isRequired: true,
+        options: [
+          { value: 'gold_jewellery', label: 'Gold Jewellery' },
+          { value: 'silver', label: 'Silver' },
+          { value: 'diamond', label: 'Diamond Jewellery' },
+          { value: 'platinum', label: 'Platinum' },
+          { value: 'coins_bars', label: 'Coins / Bars' },
+          { value: 'watch', label: 'Watch' },
+          { value: 'documents', label: 'Documents' },
+          { value: 'other', label: 'Other' },
+        ],
+      },
+      {
+        fieldKey: 'metal_purity', fieldLabel: 'Purity', dataType: 'select', isPii: false,
+        options: [
+          { value: '24k', label: '24K' },
+          { value: '22k', label: '22K' },
+          { value: '18k', label: '18K' },
+          { value: '14k', label: '14K' },
+          { value: '925_silver', label: '925 Silver' },
+          { value: 'other', label: 'Other' },
+        ],
+      },
+      { fieldKey: 'quantity', fieldLabel: 'Quantity (pieces)', dataType: 'number', isPii: false, validation: { min: 1 } },
+      { fieldKey: 'gross_weight_grams', fieldLabel: 'Gross Weight (g)', dataType: 'number', isPii: false, validation: { min: 0 } },
+      { fieldKey: 'net_weight_grams', fieldLabel: 'Net Weight (g)', dataType: 'number', isPii: false, validation: { min: 0 } },
+      { fieldKey: 'hallmark_huid', fieldLabel: 'Hallmark / HUID', dataType: 'text', isPii: false },
+      {
+        fieldKey: 'acquisition_type', fieldLabel: 'How Acquired', dataType: 'select', isPii: false,
+        options: [
+          { value: 'purchased', label: 'Purchased' },
+          { value: 'gifted', label: 'Gifted' },
+          { value: 'inherited', label: 'Inherited' },
+          { value: 'other', label: 'Other' },
+        ],
+      },
+      { fieldKey: 'purchased_from', fieldLabel: 'Purchased From (Jeweller / Shop)', dataType: 'text', isPii: false },
+      {
+        fieldKey: 'purchase_date', fieldLabel: 'Purchase Date', dataType: 'date', isPii: false,
+        validation: { notFuture: true, message: 'A purchase date cannot be in the future' },
+      },
+      // Not an identifier here: one bill often covers a set — a necklace and
+      // its earrings — and an identifying invoice number would make the second
+      // item overwrite the first.
+      { fieldKey: 'invoice_number', fieldLabel: 'Invoice / Bill Number', dataType: 'text', isPii: true, isIdentifier: false },
+      { fieldKey: 'purchase_price', fieldLabel: 'Purchase Price', dataType: 'currency', isPii: true, validation: { min: 0 } },
+      { fieldKey: 'gifted_by', fieldLabel: 'Gifted By', dataType: 'member', isPii: true },
+      { fieldKey: 'gifted_to', fieldLabel: 'Gifted To', dataType: 'member', isPii: true },
+      { fieldKey: 'occasion', fieldLabel: 'Occasion', dataType: 'text', isPii: false },
+      {
+        fieldKey: 'gift_date', fieldLabel: 'Gift Date', dataType: 'date', isPii: false,
+        validation: { notFuture: true, message: 'A gift date cannot be in the future' },
+      },
+      { fieldKey: 'current_value', fieldLabel: 'Current Value', dataType: 'currency', isPii: true, validation: { min: 0 } },
+      {
+        fieldKey: 'valuation_date', fieldLabel: 'Valuation Date', dataType: 'date', isPii: false,
+        validation: { notFuture: true, message: 'A valuation date cannot be in the future' },
+      },
+      // Where the item is right now: the last time it left or went back into
+      // the locker, who did it and why. Latest movement only — a new one
+      // overwrites it. The status is OPEN so the locker panel can flag it.
+      {
+        fieldKey: 'locker_movement', fieldLabel: 'Withdrawn / Deposited', dataType: 'select', isPii: false,
+        options: [
+          { value: 'deposited', label: 'Deposited (in locker)' },
+          { value: 'withdrawn', label: 'Withdrawn (taken out)' },
+        ],
+      },
+      {
+        fieldKey: 'movement_date', fieldLabel: 'Withdrawn / Deposited On', dataType: 'date', isPii: false,
+        validation: { notFuture: true, message: 'A withdrawal or deposit date cannot be in the future' },
+      },
+      { fieldKey: 'movement_by', fieldLabel: 'Withdrawn / Deposited By', dataType: 'member', isPii: true },
+      { fieldKey: 'movement_reason', fieldLabel: 'Reason', dataType: 'longtext', isPii: false },
+    ],
+
+    // 0074. One record per purchase of gold, silver or diamonds held as an
+    // investment — a jeweller's or bullion dealer's bill, a coin or bar,
+    // digital gold, an SGB. Option values for type and purity match
+    // `locker_items` where they overlap. Weights and rates are OPEN so a list
+    // read can total them; money, the bill number and the diamond certificate
+    // are sealed. The bill number is not an identifier: one bill often covers
+    // several items. The item's name is the baseline `document_title`.
+    precious_metals_purchases: [
+      {
+        fieldKey: 'metal_type', fieldLabel: 'Asset Type', dataType: 'select', isPii: false, isRequired: true,
+        options: [
+          { value: 'gold', label: 'Gold' },
+          { value: 'silver', label: 'Silver' },
+          { value: 'diamond', label: 'Diamond' },
+          { value: 'platinum', label: 'Platinum' },
+          { value: 'other', label: 'Other' },
+        ],
+      },
+      {
+        fieldKey: 'item_form', fieldLabel: 'Form', dataType: 'select', isPii: false, isRequired: true,
+        options: [
+          { value: 'jewellery', label: 'Jewellery' },
+          { value: 'coin', label: 'Coin' },
+          { value: 'bar_biscuit', label: 'Bar / Biscuit' },
+          { value: 'loose_stone', label: 'Loose Stone' },
+          { value: 'digital_gold', label: 'Digital Gold' },
+          { value: 'sgb', label: 'Sovereign Gold Bond' },
+          { value: 'gold_etf', label: 'Gold ETF / Fund' },
+          { value: 'other', label: 'Other' },
+        ],
+      },
+      {
+        fieldKey: 'metal_purity', fieldLabel: 'Purity', dataType: 'select', isPii: false,
+        options: [
+          { value: '24k', label: '24K' },
+          { value: '22k', label: '22K' },
+          { value: '18k', label: '18K' },
+          { value: '14k', label: '14K' },
+          { value: '999_silver', label: '999 Silver' },
+          { value: '925_silver', label: '925 Silver' },
+          { value: 'other', label: 'Other' },
+        ],
+      },
+      { fieldKey: 'quantity', fieldLabel: 'Quantity (pieces)', dataType: 'number', isPii: false, validation: { min: 1 } },
+      { fieldKey: 'gross_weight_grams', fieldLabel: 'Gross Weight (g)', dataType: 'number', isPii: false, validation: { min: 0 } },
+      { fieldKey: 'net_weight_grams', fieldLabel: 'Net Weight (g)', dataType: 'number', isPii: false, validation: { min: 0 } },
+      { fieldKey: 'diamond_carat', fieldLabel: 'Diamond Weight (ct)', dataType: 'number', isPii: false, validation: { min: 0 } },
+      {
+        fieldKey: 'diamond_clarity', fieldLabel: 'Diamond Clarity', dataType: 'select', isPii: false,
+        options: [
+          { value: 'fl_if', label: 'FL / IF' },
+          { value: 'vvs', label: 'VVS1 / VVS2' },
+          { value: 'vs', label: 'VS1 / VS2' },
+          { value: 'si', label: 'SI1 / SI2' },
+          { value: 'i', label: 'I1 / I2 / I3' },
+        ],
+      },
+      { fieldKey: 'diamond_color', fieldLabel: 'Diamond Colour Grade', dataType: 'text', isPii: false },
+      { fieldKey: 'diamond_certificate_no', fieldLabel: 'Diamond Certificate No. (GIA / IGI)', dataType: 'text', isPii: true, isIdentifier: false },
+      { fieldKey: 'hallmark_huid', fieldLabel: 'Hallmark / HUID', dataType: 'text', isPii: false },
+      { fieldKey: 'rate_per_gram', fieldLabel: 'Rate per Gram (at purchase)', dataType: 'currency', isPii: false, validation: { min: 0 } },
+      { fieldKey: 'making_charges', fieldLabel: 'Making Charges', dataType: 'currency', isPii: true, validation: { min: 0 } },
+      { fieldKey: 'gst_amount', fieldLabel: 'GST Amount', dataType: 'currency', isPii: true, validation: { min: 0 } },
+      { fieldKey: 'purchase_price', fieldLabel: 'Total Purchase Price', dataType: 'currency', isPii: true, isRequired: true, validation: { min: 0 } },
+      { fieldKey: 'purchased_from', fieldLabel: 'Purchased From (Jeweller / Platform)', dataType: 'text', isPii: false },
+      {
+        fieldKey: 'purchase_date', fieldLabel: 'Purchase Date', dataType: 'date', isPii: false, isRequired: true,
+        validation: { notFuture: true, message: 'A purchase date cannot be in the future' },
+      },
+      { fieldKey: 'invoice_number', fieldLabel: 'Invoice / Bill Number', dataType: 'text', isPii: true, isIdentifier: false },
+      {
+        fieldKey: 'payment_mode', fieldLabel: 'Payment Mode', dataType: 'select', isPii: false,
+        options: [
+          { value: 'cash', label: 'Cash' },
+          { value: 'card', label: 'Card' },
+          { value: 'upi', label: 'UPI' },
+          { value: 'bank_transfer', label: 'Bank Transfer' },
+          { value: 'cheque', label: 'Cheque' },
+          { value: 'old_gold_exchange', label: 'Old Gold Exchange' },
+          { value: 'other', label: 'Other' },
+        ],
+      },
+      {
+        fieldKey: 'storage_location', fieldLabel: 'Kept At', dataType: 'select', isPii: false,
+        options: [
+          { value: 'home', label: 'Home' },
+          { value: 'bank_locker', label: 'Bank Locker' },
+          { value: 'jeweller', label: 'With Jeweller' },
+          { value: 'demat_digital', label: 'Demat / Digital' },
+          { value: 'other', label: 'Other' },
+        ],
+      },
+      { fieldKey: 'current_value', fieldLabel: 'Current Value', dataType: 'currency', isPii: true, validation: { min: 0 } },
+      {
+        fieldKey: 'valuation_date', fieldLabel: 'Valuation Date', dataType: 'date', isPii: false,
+        validation: { notFuture: true, message: 'A valuation date cannot be in the future' },
+      },
     ],
   },
 
@@ -1219,10 +1594,14 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
       { fieldKey: 'plan_name', fieldLabel: 'Plan Name', dataType: 'text', isPii: false },
       { fieldKey: 'sum_assured', fieldLabel: 'Sum Assured', dataType: 'currency', isPii: true },
       { fieldKey: 'premium_amount', fieldLabel: 'Premium Amount', dataType: 'currency', isPii: true },
-      { fieldKey: 'premium_frequency', fieldLabel: 'Premium Frequency', dataType: 'text', isPii: false },
+      PREMIUM_FREQUENCY_FIELD,
+      LAST_PREMIUM_PAID_FIELD,
+      POLICY_STATUS_FIELD,
       { fieldKey: 'nominee_name', fieldLabel: 'Nominee Name', dataType: 'text', isPii: true },
       { fieldKey: 'policy_term_years', fieldLabel: 'Policy Term (Years)', dataType: 'number', isPii: false },
       { fieldKey: 'maturity_date', fieldLabel: 'Maturity Date', dataType: 'date', isPii: false },
+      // Filled from last payment + frequency when the document does not print
+      // it — see src/lib/records/derivedDates.ts.
       { fieldKey: 'renewal_due_date', fieldLabel: 'Renewal Due Date', dataType: 'date', isPii: false, isRequired: true },
     ],
 
@@ -1235,6 +1614,36 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
       { fieldKey: 'premium_amount', fieldLabel: 'Premium Amount', dataType: 'currency', isPii: true },
       { fieldKey: 'member_names', fieldLabel: 'Covered Members', dataType: 'longtext', isPii: true },
       { fieldKey: 'renewal_due_date', fieldLabel: 'Renewal Due Date', dataType: 'date', isPii: false, isRequired: true },
+    ],
+
+    // An employer's group mediclaim. One record per e-card file: the shared
+    // facts once, and a row per insured person in `covered_members`.
+    corporate_health_insurance: [
+      { fieldKey: 'employer_name', fieldLabel: 'Policy Holder (Employer)', dataType: 'text', isPii: false, isRequired: true },
+      { fieldKey: 'insurer_name', fieldLabel: 'Insurance Company', dataType: 'text', isPii: false },
+      { fieldKey: 'tpa_provider_name', fieldLabel: 'TPA Name', dataType: 'text', isPii: false },
+      { fieldKey: 'tpa_contact', fieldLabel: 'TPA / Claim Contact', dataType: 'text', isPii: true },
+      // Optional and not an identifier: one group policy number is shared by
+      // every employee's card, and by each family's.
+      { fieldKey: 'policy_number', fieldLabel: 'Policy Number', dataType: 'text', isPii: true, isIdentifier: false },
+      { fieldKey: 'employee_id', fieldLabel: 'Employee Code', dataType: 'text', isPii: true, isIdentifier: false },
+      { fieldKey: 'primary_insured_name', fieldLabel: 'Primary Insured', dataType: 'text', isPii: true, isRequired: true },
+      // JSON text, drawn as rows — see src/lib/records/coveredMembers.ts.
+      { fieldKey: 'covered_members', fieldLabel: 'Covered Members', dataType: 'longtext', isPii: true },
+      {
+        fieldKey: 'group_cover_type', fieldLabel: 'Cover Type', dataType: 'select', isPii: false,
+        options: [
+          { value: 'employee_only', label: 'Employee only' },
+          { value: 'family_floater', label: 'Family floater' },
+          { value: 'individual_per_member', label: 'Individual sum per member' },
+        ],
+      },
+      { fieldKey: 'sum_insured', fieldLabel: 'Sum Insured', dataType: 'currency', isPii: true },
+      { fieldKey: 'room_rent_limit', fieldLabel: 'Room Rent Limit', dataType: 'text', isPii: false },
+      { fieldKey: 'co_pay', fieldLabel: 'Co-pay', dataType: 'text', isPii: false },
+      { fieldKey: 'maternity_limit', fieldLabel: 'Maternity Cover Limit', dataType: 'currency', isPii: true },
+      { fieldKey: 'valid_from', fieldLabel: 'Valid From', dataType: 'date', isPii: false },
+      { fieldKey: 'valid_to', fieldLabel: 'Valid Until', dataType: 'date', isPii: false, isRequired: true },
     ],
 
     vehicle_policies: [
@@ -1263,6 +1672,9 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
       { fieldKey: 'insurer_name', fieldLabel: 'Insurer Name', dataType: 'text', isPii: false },
       { fieldKey: 'sum_assured', fieldLabel: 'Sum Assured', dataType: 'currency', isPii: true },
       { fieldKey: 'premium_amount', fieldLabel: 'Premium Amount', dataType: 'currency', isPii: true },
+      PREMIUM_FREQUENCY_FIELD,
+      LAST_PREMIUM_PAID_FIELD,
+      POLICY_STATUS_FIELD,
       { fieldKey: 'policy_term_years', fieldLabel: 'Policy Term (Years)', dataType: 'number', isPii: false },
       { fieldKey: 'nominee_name', fieldLabel: 'Nominee Name', dataType: 'text', isPii: true },
       { fieldKey: 'renewal_due_date', fieldLabel: 'Renewal Due Date', dataType: 'date', isPii: false, isRequired: true },
@@ -1358,7 +1770,7 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
   // ── Education ──
   education: {
     marksheets_certificates: [
-      { fieldKey: 'roll_number', fieldLabel: 'Roll Number', dataType: 'text', isPii: true, isRequired: true },
+      { fieldKey: 'roll_number', fieldLabel: 'Roll Number', dataType: 'text', isPii: true },
       { fieldKey: 'student_name', fieldLabel: 'Student Name', dataType: 'text', isPii: true },
       { fieldKey: 'board_university', fieldLabel: 'Board / University', dataType: 'text', isPii: false },
       { fieldKey: 'institution_name', fieldLabel: 'Institution Name', dataType: 'text', isPii: false },
@@ -1403,6 +1815,8 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
       { fieldKey: 'patient_name', fieldLabel: 'Patient Name', dataType: 'text', isPii: true, isRequired: true },
       { fieldKey: 'diagnosis', fieldLabel: 'Diagnosis', dataType: 'longtext', isPii: true },
       { fieldKey: 'prescription_text', fieldLabel: 'Prescription', dataType: 'longtext', isPii: true },
+      // Read into the member's profile when it is still blank (profileUpdater).
+      { fieldKey: 'blood_group', fieldLabel: 'Blood Group', dataType: 'text', isPii: true },
       { fieldKey: 'doctor_name', fieldLabel: 'Doctor Name', dataType: 'text', isPii: false },
       { fieldKey: 'hospital_name', fieldLabel: 'Hospital / Clinic', dataType: 'text', isPii: false },
       { fieldKey: 'visit_date', fieldLabel: 'Visit Date', dataType: 'date', isPii: false, isRequired: true },
@@ -1420,6 +1834,8 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
     checkup_reports: [
       { fieldKey: 'patient_name', fieldLabel: 'Patient Name', dataType: 'text', isPii: true, isRequired: true },
       { fieldKey: 'test_results', fieldLabel: 'Test Results', dataType: 'longtext', isPii: true },
+      // Read into the member's profile when it is still blank (profileUpdater).
+      { fieldKey: 'blood_group', fieldLabel: 'Blood Group', dataType: 'text', isPii: true },
       { fieldKey: 'lab_name', fieldLabel: 'Laboratory', dataType: 'text', isPii: false },
       { fieldKey: 'referring_doctor', fieldLabel: 'Referring Doctor', dataType: 'text', isPii: false },
       { fieldKey: 'report_date', fieldLabel: 'Report Date', dataType: 'date', isPii: false, isRequired: true },
@@ -1429,6 +1845,8 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
       { fieldKey: 'patient_name', fieldLabel: 'Patient Name', dataType: 'text', isPii: true, isRequired: true },
       { fieldKey: 'diagnosis', fieldLabel: 'Diagnosis', dataType: 'longtext', isPii: true },
       { fieldKey: 'treatment_summary', fieldLabel: 'Treatment Summary', dataType: 'longtext', isPii: true },
+      // Read into the member's profile when it is still blank (profileUpdater).
+      { fieldKey: 'blood_group', fieldLabel: 'Blood Group', dataType: 'text', isPii: true },
       { fieldKey: 'hospital_name', fieldLabel: 'Hospital', dataType: 'text', isPii: false },
       { fieldKey: 'admission_date', fieldLabel: 'Admission Date', dataType: 'date', isPii: false, isRequired: true },
       { fieldKey: 'discharge_date', fieldLabel: 'Discharge Date', dataType: 'date', isPii: false },
@@ -1511,6 +1929,18 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
       { fieldKey: 'pf_balance', fieldLabel: 'PF Balance', dataType: 'currency', isPii: true },
       // The UAN passbook / yearly statement covers one FY.
       PERIOD_FIELD,
+    ],
+
+    // No isIdentifier: a person keeps several versions of a resume, and none
+    // of these fields identifies one — a shared name must not make a newer CV
+    // overwrite an older one as a "duplicate".
+    resume_cv: [
+      { fieldKey: 'candidate_name', fieldLabel: 'Candidate Name', dataType: 'text', isPii: true, isRequired: true },
+      { fieldKey: 'current_designation', fieldLabel: 'Current Designation', dataType: 'text', isPii: false },
+      { fieldKey: 'current_employer', fieldLabel: 'Current Employer', dataType: 'text', isPii: false },
+      { fieldKey: 'total_experience', fieldLabel: 'Total Experience', dataType: 'text', isPii: false },
+      { fieldKey: 'highest_qualification', fieldLabel: 'Highest Qualification', dataType: 'text', isPii: false },
+      { fieldKey: 'skills', fieldLabel: 'Key Skills', dataType: 'text', isPii: false },
     ],
   },
 
@@ -1621,6 +2051,35 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
       { fieldKey: 'valid_to', fieldLabel: 'Valid To', dataType: 'date', isPii: false, isRequired: true },
       { fieldKey: 'support_contact', fieldLabel: 'Support Contact', dataType: 'text', isPii: true },
     ],
+
+    /**
+     * A shop's bill or tax invoice for something bought (0073) — until then a
+     * retail invoice had no home and landed in Others.
+     *
+     * Nothing identifies the record: a GSTIN is the SELLER's and repeats on
+     * every bill from that store, and bill numbers repeat across stores, so
+     * either as an identifier would make one bill overwrite another. The bill
+     * date is the one field it cannot be saved without — every bill prints it.
+     * Two dates raise a follow-up — the exchange window closes in days, the
+     * warranty in a year or more.
+     */
+    purchase_bills: [
+      { fieldKey: 'dealer_name', fieldLabel: 'Store / Seller', dataType: 'text', isPii: false },
+      { fieldKey: 'invoice_number', fieldLabel: 'Bill / Invoice Number', dataType: 'text', isPii: true, isIdentifier: false },
+      { fieldKey: 'issue_date', fieldLabel: 'Bill Date', dataType: 'date', isPii: false, isRequired: true },
+      { fieldKey: 'product_name', fieldLabel: 'Items Purchased', dataType: 'text', isPii: false },
+      { fieldKey: 'total_amount', fieldLabel: 'Bill Amount', dataType: 'currency', isPii: true },
+      { fieldKey: 'payment_mode', fieldLabel: 'Payment Mode', dataType: 'text', isPii: false },
+      { fieldKey: 'gstin', fieldLabel: 'Seller GSTIN', dataType: 'text', isPii: true, isIdentifier: false },
+      { fieldKey: 'exchange_until', fieldLabel: 'Exchange / Return By', dataType: 'date', isPii: false, isReminder: true, alertDaysBefore: 3 },
+      { fieldKey: 'warranty_expiry', fieldLabel: 'Warranty Valid Till', dataType: 'date', isPii: false },
+      // The PERIODS a bill's terms print ("exchange within 15 days", "warranty
+      // period is 12 months"). A bill rarely prints the end dates themselves,
+      // so autofill computes the two dates above from these and the bill date
+      // — see src/lib/records/derivedDates.ts.
+      { fieldKey: 'exchange_days', fieldLabel: 'Exchange Window (Days)', dataType: 'number', isPii: false },
+      { fieldKey: 'warranty_months', fieldLabel: 'Warranty (Months)', dataType: 'number', isPii: false },
+    ],
   },
 
   // ── Rentals & Subscriptions ──
@@ -1643,6 +2102,24 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
       { fieldKey: 'billing_cycle', fieldLabel: 'Billing Cycle', dataType: 'text', isPii: false },
       { fieldKey: 'amount_paid', fieldLabel: 'Amount Paid', dataType: 'currency', isPii: true },
       { fieldKey: 'renewal_due_date', fieldLabel: 'Renewal Due Date', dataType: 'date', isPii: false, isRequired: true },
+    ],
+  },
+
+  // ── Travel & Tickets (0065) ──
+  travel: {
+    flight_tickets: journeyFields('PNR / Booking Reference', 'Airline'),
+    train_tickets: journeyFields('PNR Number', 'Railway / Operator'),
+    bus_tickets: journeyFields('Ticket / PNR Number', 'Bus Operator'),
+    hotel_bookings: HOTEL_BOOKING_FIELDS,
+    cab_car_rentals: CAB_RENTAL_FIELDS,
+    event_tickets: [
+      { fieldKey: 'booking_reference', fieldLabel: 'Booking ID', dataType: 'text', isPii: true, isIdentifier: true },
+      { fieldKey: 'event_name', fieldLabel: 'Event / Movie', dataType: 'text', isPii: false },
+      { fieldKey: 'venue', fieldLabel: 'Venue', dataType: 'text', isPii: false },
+      { fieldKey: 'event_date', fieldLabel: 'Event Date', dataType: 'date', isPii: false, isRequired: true, isReminder: true },
+      { fieldKey: 'seat_details', fieldLabel: 'Seats', dataType: 'text', isPii: false },
+      { fieldKey: 'booked_via', fieldLabel: 'Booked Via', dataType: 'text', isPii: false },
+      { fieldKey: 'amount_paid', fieldLabel: 'Amount Paid', dataType: 'currency', isPii: true },
     ],
   },
 
@@ -1728,8 +2205,16 @@ const CATEGORY_FIELDS: Readonly<Record<string, Readonly<Record<string, readonly 
   },
 
   // ── Others ──
+  // A SHORT form for whatever could not be placed: who issued it, its number,
+  // an amount and a date worth a reminder. Anything else goes in Notes or a
+  // custom field. `specificFieldsFor` still adds the sealed union of every
+  // category's fields behind these, marked `isInherited` so the form hides them.
   other: {
-    uncategorized: [],
+    uncategorized: CATCH_ALL_FIELDS,
+  },
+  // The company's catch-all (0067). Same shape as `other`.
+  biz_other: {
+    uncategorized: CATCH_ALL_FIELDS,
   },
 
 };
@@ -1781,20 +2266,32 @@ function mergeFields(specific: readonly FieldSpec[]): FieldSpec[] {
  * keys a record actually carries, so naming a field the record does not have is
  * simply skipped. Sealing too much is free; sealing too little is a leak.
  */
+/**
+ * One field as the catch-all inherits it.
+ *
+ * A reference type is downgraded to `text`: the Others form must not grow a
+ * locker picker or a member picker for a key it only carries so the key stays
+ * sealed. Choice lists go with it — the union's job is the sealing policy, not
+ * the form.
+ */
+function unionField(f: FieldSpec): FieldSpec {
+  if (!isReferenceDataType(f.dataType)) return { ...f, isRequired: false };
+  const { linkTarget: _target, ...rest } = f;
+  return { ...rest, dataType: 'text', isRequired: false };
+}
+
 function unionOfEveryCategory(): FieldSpec[] {
   const seen = new Set<string>();
   const out: FieldSpec[] = [];
   for (const [moduleKey, categories] of Object.entries(CATEGORY_FIELDS)) {
     for (const [documentKey, fields] of Object.entries(categories)) {
-      if (moduleKey === UNCATEGORIZED.moduleKey && documentKey === UNCATEGORIZED.documentKey) {
-        continue;
-      }
+      if (isCatchAll({ moduleKey, documentKey })) continue;
       for (const f of fields) {
         if (seen.has(f.fieldKey)) continue;
         seen.add(f.fieldKey);
         // `isRequired` cannot survive the union — a field mandatory for one kind
         // of document is not mandatory for an unclassified one.
-        out.push({ ...f, isRequired: false });
+        out.push(unionField(f));
       }
     }
   }
@@ -1818,6 +2315,33 @@ function unionOfEveryCategory(): FieldSpec[] {
       if (seen.has(f.fieldKey)) continue;
       seen.add(f.fieldKey);
       out.push({ ...f, isRequired: false });
+    }
+  }
+  return out;
+}
+
+/**
+ * Every field ONE module's categories declare — the sealing policy for that
+ * module's own "Other" (0084), by the same fail-closed reasoning as
+ * `unionOfEveryCategory`, scoped to what is known: the module. An Insurance
+ * record nobody could place still carries a policy number, and it is sealed.
+ */
+function unionOfModule(moduleKey: string): FieldSpec[] {
+  const seen = new Set<string>();
+  const out: FieldSpec[] = [];
+  const sets: (readonly FieldSpec[])[] = Object.values(CATEGORY_FIELDS[moduleKey] ?? {});
+  if (isBusinessModule(moduleKey)) {
+    sets.push(
+      BUSINESS_MODULE_DEFAULTS[moduleKey] ?? BUSINESS_COMMON,
+      ...Object.values(BUSINESS_CATEGORY_FIELDS[moduleKey] ?? {}),
+    );
+    if (PERIODIC_BUSINESS_CATEGORIES[moduleKey]?.length) sets.push([PERIOD_FIELD]);
+  }
+  for (const fields of sets) {
+    for (const f of fields) {
+      if (seen.has(f.fieldKey)) continue;
+      seen.add(f.fieldKey);
+      out.push(unionField(f));
     }
   }
   return out;
@@ -1937,6 +2461,15 @@ export const PERIODIC_BUSINESS_CATEGORIES: Readonly<Record<string, readonly stri
   biz_operations: ['asset_registers', 'utility_bills'],
 };
 
+/**
+ * Module-default fields a specific business category does NOT carry. A CV has no
+ * validity window, so asking when it is "valid from / until" is a question with
+ * no answer (and `valid_to` would raise a follow-up for it).
+ */
+const BUSINESS_FIELD_EXCLUSIONS: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> = {
+  biz_hr: { resumes_cvs: ['valid_from', 'valid_to'] },
+};
+
 const BUSINESS_MODULE_DEFAULTS: Readonly<Record<string, readonly FieldSpec[]>> = {
   biz_tax: BUSINESS_FINANCIAL,
   biz_finance: BUSINESS_FINANCIAL,
@@ -1992,6 +2525,11 @@ const BUSINESS_MODULE_DEFAULTS: Readonly<Record<string, readonly FieldSpec[]>> =
  * twelve GST returns of one year each keep their own row. Making one of them
  * `isRequired` would reinstate exactly the failure BUSINESS_COMMON warns about.
  */
+/** A spec with nothing required — see "WHY EVERY ONE OF THESE IS OPTIONAL". */
+function optional(fields: readonly FieldSpec[]): FieldSpec[] {
+  return fields.map((f) => ({ ...f, isRequired: false }));
+}
+
 const BUSINESS_CATEGORY_FIELDS: Readonly<
   Record<string, Readonly<Record<string, readonly FieldSpec[]>>>
 > = {
@@ -2188,6 +2726,25 @@ const BUSINESS_CATEGORY_FIELDS: Readonly<
     pf_esi_employee_records: [
       { fieldKey: 'uan_number', fieldLabel: 'UAN', dataType: 'text', isPii: true, isIdentifier: true },
     ],
+    // Not identified by a number — a CV has none. `candidate_name` is the
+    // employee or applicant. The Document Date (date of the CV) is OPTIONAL here,
+    // unlike the module default, and there is no Valid From / Valid Until
+    // (BUSINESS_FIELD_EXCLUSIONS).
+    resumes_cvs: [
+      // A CV has no number of its own; the employee ID (or the requisition /
+      // application reference) is the closest thing. Optional like every
+      // business identifier, so it never makes two CVs duplicates.
+      { fieldKey: 'reference_number', fieldLabel: 'Employee ID / Application Ref.', dataType: 'text', isPii: true, isIdentifier: true },
+      { fieldKey: 'candidate_name', fieldLabel: 'Candidate / Employee Name', dataType: 'text', isPii: true },
+      { fieldKey: 'current_designation', fieldLabel: 'Current Designation', dataType: 'text', isPii: false },
+      { fieldKey: 'total_experience', fieldLabel: 'Total Experience', dataType: 'text', isPii: false },
+      { fieldKey: 'highest_qualification', fieldLabel: 'Highest Qualification', dataType: 'text', isPii: false },
+      { fieldKey: 'skills', fieldLabel: 'Key Skills', dataType: 'text', isPii: false },
+      // Redeclared (own fields win a key collision) to drop `isRequired`; Issued By
+      // is restated ahead of it to keep the module default's field order.
+      { fieldKey: 'issuing_authority', fieldLabel: 'Issued By', dataType: 'text', isPii: false },
+      { fieldKey: 'issue_date', fieldLabel: 'Document Date', dataType: 'date', isPii: false },
+    ],
   },
 
   biz_ip: {
@@ -2259,21 +2816,6 @@ const BUSINESS_CATEGORY_FIELDS: Readonly<
     ],
   },
 
-  biz_sales: {
-    customer_contracts_slas: [
-      { fieldKey: 'contract_number', fieldLabel: 'Contract Number', dataType: 'text', isPii: true, isIdentifier: true },
-    ],
-    marketing_collateral_approvals: [
-      { fieldKey: 'reference_number', fieldLabel: 'Approval Reference Number', dataType: 'text', isPii: true, isIdentifier: true },
-    ],
-    sales_agreements: [
-      { fieldKey: 'agreement_number', fieldLabel: 'Agreement Number', dataType: 'text', isPii: true, isIdentifier: true },
-    ],
-    warranty_documents: [
-      { fieldKey: 'serial_number', fieldLabel: 'Product Serial Number', dataType: 'text', isPii: true, isIdentifier: true },
-    ],
-  },
-
   biz_operations: {
     asset_registers: [
       { fieldKey: 'reference_number', fieldLabel: 'Register Reference Number', dataType: 'text', isPii: true, isIdentifier: true },
@@ -2286,6 +2828,24 @@ const BUSINESS_CATEGORY_FIELDS: Readonly<
     ],
     utility_bills: [
       { fieldKey: 'consumer_number', fieldLabel: 'Consumer Number', dataType: 'text', isPii: true, isIdentifier: true },
+    ],
+  },
+
+  // 0065. The same journey fields as the personal `travel` module, every one of
+  // them optional per the rule above — the module default's Document Date is
+  // what a business ticket is required to carry.
+  biz_travel: {
+    flight_tickets: optional(journeyFields('PNR / Booking Reference', 'Airline')),
+    train_tickets: optional(journeyFields('PNR Number', 'Railway / Operator')),
+    bus_tickets: optional(journeyFields('Ticket / PNR Number', 'Bus Operator')),
+    hotel_bookings: optional(HOTEL_BOOKING_FIELDS),
+    cab_car_rentals: optional(CAB_RENTAL_FIELDS),
+    travel_expense_claims: [
+      { fieldKey: 'claim_number', fieldLabel: 'Claim Number', dataType: 'text', isPii: true, isIdentifier: true },
+      { fieldKey: 'employee_name', fieldLabel: 'Employee', dataType: 'text', isPii: true },
+      { fieldKey: 'trip_purpose', fieldLabel: 'Trip Purpose', dataType: 'text', isPii: false },
+      { fieldKey: 'claim_date', fieldLabel: 'Claim Date', dataType: 'date', isPii: false },
+      { fieldKey: 'claim_amount', fieldLabel: 'Claim Amount', dataType: 'currency', isPii: true },
     ],
   },
 };
@@ -2360,8 +2920,21 @@ const RETIRED_UNION_FIELDS: readonly FieldSpec[] = [
 ];
 
 function specificFieldsFor(moduleKey: string, documentKey: string): readonly FieldSpec[] {
+  // A module's own "Other": the catch-all's short form, then that module's
+  // fields sealed behind it as `isInherited` — the same shape as below, over
+  // one module rather than all of them.
+  if (isModuleOther({ moduleKey, documentKey })) {
+    const ownKeys = new Set(CATCH_ALL_FIELDS.map((f) => f.fieldKey));
+    const baselineKeys = new Set([...BASELINE_LEADING, ...BASELINE_TRAILING].map((f) => f.fieldKey));
+    return [
+      ...CATCH_ALL_FIELDS,
+      ...unionOfModule(moduleKey)
+        .filter((f) => !ownKeys.has(f.fieldKey) && !baselineKeys.has(f.fieldKey))
+        .map((f) => ({ ...f, isInherited: true })),
+    ];
+  }
   const own = CATEGORY_FIELDS[moduleKey]?.[documentKey] ?? [];
-  if (moduleKey !== UNCATEGORIZED.moduleKey || documentKey !== UNCATEGORIZED.documentKey) {
+  if (!isCatchAll({ moduleKey, documentKey })) {
     /**
      * A business category is its OWN number laid over its MODULE's default.
      *
@@ -2383,7 +2956,11 @@ function specificFieldsFor(moduleKey: string, documentKey: string): readonly Fie
         ? own
         : BUSINESS_CATEGORY_FIELDS[moduleKey]?.[documentKey] ?? [];
       const specificKeys = new Set(specific.map((f) => f.fieldKey));
-      const merged = [...specific, ...moduleDefault.filter((f) => !specificKeys.has(f.fieldKey))];
+      const excluded = BUSINESS_FIELD_EXCLUSIONS[moduleKey]?.[documentKey] ?? [];
+      const merged = [
+        ...specific,
+        ...moduleDefault.filter((f) => !specificKeys.has(f.fieldKey) && !excluded.includes(f.fieldKey)),
+      ];
       if (!PERIODIC_BUSINESS_CATEGORIES[moduleKey]?.includes(documentKey) || specificKeys.has('period')) {
         return merged;
       }
@@ -2395,9 +2972,18 @@ function specificFieldsFor(moduleKey: string, documentKey: string): readonly Fie
     return own;
   }
   // The catch-all keeps its own fields FIRST — they are the ones a bulk scan
-  // actually extracts — then inherits everything else, sealed.
+  // actually extracts and the only ones its form shows — then inherits
+  // everything else, sealed but marked `isInherited` so the form leaves them off.
+  // Baseline keys are never marked: `mergeFields` adds them around this list,
+  // and they must stay on the form like they do for every other category.
   const ownKeys = new Set(own.map((f) => f.fieldKey));
-  return [...own, ...unionOfEveryCategory().filter((f) => !ownKeys.has(f.fieldKey))];
+  const baselineKeys = new Set([...BASELINE_LEADING, ...BASELINE_TRAILING].map((f) => f.fieldKey));
+  return [
+    ...own,
+    ...unionOfEveryCategory()
+      .filter((f) => !ownKeys.has(f.fieldKey) && !baselineKeys.has(f.fieldKey))
+      .map((f) => ({ ...f, isInherited: true })),
+  ];
 }
 
 export const DOCUMENT_CATEGORY_FIELD_SEED: readonly SeedFieldRow[] =
@@ -2622,7 +3208,10 @@ export const parseFieldCsv = parseEncryptedFields;
  * a deploy; use this for seeding, tests, and as the fallback when no row exists.
  */
 export function encryptedFieldsFor(key: CategoryKey): string[] {
-  return [...(POLICY_BY_KEY.get(key.moduleKey)?.get(key.documentKey)?.encryptedFields ?? [])];
+  // A client category (src/lib/clientCategories.ts) is sealed exactly like the
+  // personal / business category it derives from.
+  const src = sourceKeyOf(key);
+  return [...(POLICY_BY_KEY.get(src.moduleKey)?.get(src.documentKey)?.encryptedFields ?? [])];
 }
 
 /**
@@ -2655,7 +3244,9 @@ const FIELDS_BY_KEY: ReadonlyMap<string, ReadonlyMap<string, readonly FieldSpec[
  * is how a value ends up under a name the policy does not seal.
  */
 export function fieldsFor(key: CategoryKey): readonly FieldSpec[] {
-  return FIELDS_BY_KEY.get(key.moduleKey)?.get(key.documentKey) ?? [];
+  // A client category's form is its source category's form.
+  const src = sourceKeyOf(key);
+  return FIELDS_BY_KEY.get(src.moduleKey)?.get(src.documentKey) ?? [];
 }
 
 /** The bare key names of `fieldsFor`, as a Set for membership tests. */

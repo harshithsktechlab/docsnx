@@ -99,8 +99,40 @@ export function getGoogleOAuthClient(req?: Request) {
 /** Internal paths a connect flow is allowed to return to. */
 const RETURN_TO_ALLOWLIST = ['/settings', '/onboarding', '/backup', '/billing', '/dashboard'];
 
+/**
+ * Record sections a tenant can be saving into when the "Connect Google Drive"
+ * prompt fires (see DriveConnectPrompt). Drive is optional at sign-up, so the
+ * first save of anything can be what sends the admin to Google, and they must
+ * land back on that same screen. Sub-paths are allowed (`/documents/bulk-scan`,
+ * `/business/<company>/...`) but only as plain lowercase segments — no dots,
+ * no `//`, no query — so this can never become an open redirect.
+ */
+const RETURN_TO_SECTIONS = [
+  'documents', 'passwords', 'bank-info', 'important-contacts', 'investments',
+  'invoices', 'lic-mediclaim', 'loans-debt', 'medical', 'rentals',
+  'tax-compliance', 'todos', 'trading', 'utility-bills', 'vehicles', 'warranty',
+  'wills-estate', 'employment-payroll', 'follow-up', 'business', 'modules',
+];
+const RETURN_TO_SECTION_PATH = new RegExp(
+  `^/(?:${RETURN_TO_SECTIONS.join('|')})(?:/[a-z0-9_-]+)*$`,
+  'i',
+);
+
+/**
+ * Settings (and the other account pages) are opened per workspace with
+ * `?company=<id>`; the shell reads it to keep the chip and rail on that company.
+ * Dropping it sent a Business admin who connected Drive/OneDrive/mail from
+ * Settings back to the PERSONAL dashboard, so exactly that one parameter, with a
+ * plain id value, is allowed after an allow-listed path. Nothing else is.
+ */
+const RETURN_TO_COMPANY_QUERY = /^(\/[a-z]+)\?company=([A-Za-z0-9_-]{1,64})$/;
+
 export function sanitizeReturnTo(returnTo: string | null | undefined): string {
-  return returnTo && RETURN_TO_ALLOWLIST.includes(returnTo) ? returnTo : '/dashboard';
+  if (!returnTo) return '/dashboard';
+  if (RETURN_TO_ALLOWLIST.includes(returnTo)) return returnTo;
+  const withCompany = RETURN_TO_COMPANY_QUERY.exec(returnTo);
+  if (withCompany && RETURN_TO_ALLOWLIST.includes(withCompany[1])) return returnTo;
+  return RETURN_TO_SECTION_PATH.test(returnTo) ? returnTo : '/dashboard';
 }
 
 export interface GoogleOAuthState {
@@ -314,6 +346,18 @@ export function getTenantDriveClient(
   tenantId: string,
   rawTokens: any
 ): { drive: Drive; oauth2Client: ReturnType<typeof getGoogleOAuthClient> } | null {
+  return buildDriveClient(rawTokens, (credentials) => persistDriveTokens(tenantId, credentials));
+}
+
+/**
+ * The same client for ANY stored grant. `persist` is where refreshed
+ * credentials are written back: the tenant row for the original grant, a
+ * `storage_connections` row for a company's own drive.
+ */
+export function buildDriveClient(
+  rawTokens: any,
+  persist: (credentials: any) => Promise<void>
+): { drive: Drive; oauth2Client: ReturnType<typeof getGoogleOAuthClient> } | null {
   let credentials = parseDriveTokens(rawTokens);
   if (!credentials) return null;
 
@@ -324,7 +368,7 @@ export function getTenantDriveClient(
     // Google omits `refresh_token` on a refresh, so merge rather than replace —
     // otherwise the first refresh would destroy the only long-lived credential.
     credentials = { ...credentials, ...fresh };
-    void persistDriveTokens(tenantId, credentials);
+    void persist(credentials);
   });
 
   return { drive: google.drive({ version: 'v3', auth: oauth2Client }), oauth2Client };
@@ -400,7 +444,9 @@ async function persistFolderId(tenantId: string, folderId: string): Promise<void
 export async function ensureDriveFolder(
   drive: Drive,
   tenantId: string,
-  cachedFolderId?: string | null
+  cachedFolderId?: string | null,
+  /** Where a newly resolved root id is cached. Defaults to the tenant row. */
+  persist: (folderId: string) => Promise<void> = (id) => persistFolderId(tenantId, id)
 ): Promise<string> {
   if (cachedFolderId) {
     try {
@@ -487,7 +533,7 @@ export async function ensureDriveFolder(
     throw new Error(`Could not create the ${DRIVE_FOLDER_NAME} folder in Google Drive.`);
   }
 
-  await persistFolderId(tenantId, folderId);
+  await persist(folderId);
   return folderId;
 }
 
@@ -1072,4 +1118,70 @@ export async function findFilesByAppProperty(
   } while (pageToken);
 
   return files;
+}
+
+/* ------------------------------------------------------------------ *
+ * Lookups that never create (erasure)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Walks a folder path WITHOUT creating anything, returning null if any segment
+ * is missing.
+ *
+ * `ensureFolderPath` is the usual way to resolve one of these and is exactly
+ * wrong here, for the same reason `accountErasure.ts` refuses `ensureDriveFolder`:
+ * its last resort is `files.create`, so during an erasure it would create a fresh
+ * empty folder in the Drive of someone who just asked us to delete one — and then
+ * delete that, reporting success while the real subtree stayed put.
+ */
+export async function findFolderPath(
+  drive: any,
+  rootId: string,
+  segments: readonly string[],
+): Promise<string | null> {
+  let parentId = rootId;
+  for (const segment of segments) {
+    try {
+      const { data } = await drive.files.list({
+        q: `mimeType='${FOLDER_MIME_TYPE}' and name='${escapeDriveQueryValue(segment)}' `
+          + `and '${parentId}' in parents and trashed=false`,
+        fields: 'files(id)',
+        spaces: 'drive',
+        pageSize: 1,
+      });
+      const found = data?.files?.[0]?.id;
+      if (!found) return null;
+      parentId = found;
+    } catch {
+      return null;
+    }
+  }
+  return parentId;
+}
+
+/** The tenant's /DocsNX_Data folder, found not created. Mirrors accountErasure. */
+export async function findVaultRoot(
+  drive: any,
+  cachedFolderId: string | null | undefined,
+): Promise<string | null> {
+  if (cachedFolderId) {
+    try {
+      const { data } = await drive.files.get({ fileId: cachedFolderId, fields: 'id, trashed' });
+      if (data?.id) return data.id;
+    } catch {
+      // Gone, trashed for good, or a dead grant — fall through to the search.
+    }
+  }
+  try {
+    const { data } = await drive.files.list({
+      q: `mimeType='${FOLDER_MIME_TYPE}' and name='${escapeDriveQueryValue(DRIVE_FOLDER_NAME)}' `
+        + 'and trashed=false',
+      fields: 'files(id)',
+      spaces: 'drive',
+      pageSize: 1,
+    });
+    return data?.files?.[0]?.id ?? null;
+  } catch {
+    return null;
+  }
 }

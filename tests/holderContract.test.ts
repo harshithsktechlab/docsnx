@@ -79,7 +79,7 @@ describe('every module route reads the holder', () => {
       it(`${mod}/${file} passes holderFrom into createRecord`, () => {
         // The failure being prevented is a route that reads the holder off the
         // request ITSELF — `formData.get('holderId') || null`, which collapses
-        // "not sent" into "All members" and loses the module default. So either
+        // "not sent" into "All users" and loses the module default. So either
         // form counts: passed inline (what fourteen routes do), or bound to a
         // `holderId` const first, which /api/documents needs because it also
         // validates the holder against the tenant before writing.
@@ -118,7 +118,8 @@ describe('no add surface asks for a holder it renders no control for', () => {
   for (const path of SURFACES) {
     it(`${path} gates the holder on holderRequired()`, () => {
       const src = read(path);
-      expect(src).toMatch(/holderRequired\(companyId\) && !holderId/);
+      // `holderIds == null` is the multi-member picker's "untouched" (drizzle/0066).
+      expect(src).toMatch(/holderRequired\(companyId\) && holderIds == null/);
     });
 
     it(`${path} omits the holder rather than sending '' for a company`, () => {
@@ -126,16 +127,33 @@ describe('no add surface asks for a holder it renders no control for', () => {
       // cannot express "send nothing" — and sending '' sets is_global on a
       // record that belongs to the company, not to the household.
       const src = read(path);
-      expect(src).toMatch(/holderForWrite\(companyId,/);
+      // `holdersForWrite` is `holderForWrite` for the multi-member picker: in a
+      // company it applies the same single-holder rules and omits the key.
+      expect(src).toMatch(/holdersForWrite\(companyId,/);
       expect(src).not.toMatch(/holderPayload\(/);
     });
   }
 
-  it('the Power Scan grid does not count business rows as unassigned', () => {
+  it('the Power Scan grid counts a business row as unassigned only when its scanned name is nobody here', () => {
     const src = read('src/app/documents/bulk-scan/page.js');
-    expect(src).toMatch(/companyId \? \[\] : proposedRecords\.filter/);
+    // Business rows default to the company, so only a row flagged `needsOwner`
+    // (its picker reported a scanned name that is neither the company's nor a
+    // member's) is owed an answer; household rows are always owed one.
+    expect(src).toMatch(/companyId \? r\.needsOwner : true\) && !rowHolder\(r\)/);
+    expect(src).toMatch(/onNeedsChoiceChange=/);
     expect(src).not.toMatch(/holderPayload\(/);
   });
+
+  for (const path of [
+    'src/app/documents/page.js',
+    'src/app/components/CategoryRecordForm.jsx',
+  ]) {
+    it(`${path} refuses to save a business record whose scanned owner is unanswered`, () => {
+      const src = read(path);
+      expect(src).toMatch(/companyId && holderNeedsChoice && holderIds == null/);
+      expect(src).toMatch(/onNeedsChoiceChange=\{setHolderNeedsChoice\}/);
+    });
+  }
 });
 
 describe('is_global is derived, never posted', () => {
@@ -187,7 +205,8 @@ describe('the handler write path', () => {
   it('validates the holder against the caller\'s tenant before writing', () => {
     // Only /api/documents checked this; the other fourteen took the id from the
     // request body and persisted it, so a uuid from another tenant would stick.
-    expect(handler).toMatch(/if \(holderId\) \{\s*await assertHolderInTenant\(user, holderId\)/);
+    // Every member of the set (drizzle/0066), not just the primary.
+    expect(handler).toMatch(/for \(const id of holderIds\) \{\s*await assertHolderInTenant\(user, id\)/);
     const assert_ = handler.slice(handler.indexOf('async function assertHolderInTenant'));
     expect(assert_).toMatch(/eq\(users\.tenantId, user\.tenantId\)/);
   });
@@ -197,7 +216,7 @@ describe('the handler write path', () => {
     // company record, or a business-only employee's onto a household one — the
     // pickers offer neither, but a request is not the picker. Unconditional:
     // a `companyId &&` guard here once left the household side unchecked.
-    expect(handler).toMatch(/if \(!await isWorkspaceMember\(user\.tenantId, holderId, companyId \?\? null\)\)/);
+    expect(handler).toMatch(/if \(!await isWorkspaceMember\(user\.tenantId, id, companyId \?\? null\)\)/);
     expect(handler).not.toMatch(/companyId && !await isWorkspaceMember/);
   });
 
@@ -219,7 +238,7 @@ describe('the Holder column names whoever the record belongs to', () => {
    * A business record belongs to the COMPANY and to nobody else: `holder_id` is
    * null on every one of them by design (records/holderScope.ts), and
    * `is_global` is false because the write omits the holder rather than sending
-   * an explicit "All members". So all three member answers came up empty and
+   * an explicit "All users". So all three member answers came up empty and
    * the Document Manager rendered '-' in the Holder column — directly below an
    * upload form that had just said "Belongs to: <company>".
    */
@@ -251,7 +270,7 @@ describe('the Holder column names whoever the record belongs to', () => {
   it('leaves the personal answers exactly as they were', () => {
     expect(holderDisplayName({ holder: { name: 'Priya' } }, meta())).toBe('Priya');
     expect(holderDisplayName({}, meta({ holder_name: 'Arjun' }))).toBe('Arjun');
-    expect(holderDisplayName({ isGlobal: true }, meta())).toBe('All members');
+    expect(holderDisplayName({ isGlobal: true }, meta())).toBe('All users');
     expect(holderDisplayName({}, meta())).toBeNull();
   });
 
@@ -277,8 +296,8 @@ describe('bulk scan sends a holder', () => {
     // never populated it, so every scanned record landed with holder_id NULL.
     // Via `rowHolderForWrite`, which is `holderForWrite` plus the row lookup —
     // the grid is the one surface whose answer is per row rather than per form.
-    expect(page).toMatch(/holderId: rowHolderForWrite\(/);
-    expect(page).toMatch(/holderForWrite\(companyId, rowHolder\(record\)\)/);
+    expect(page).toMatch(/\.\.\.rowHolderForWrite\(/);
+    expect(page).toMatch(/holdersForWrite\(companyId, rowHolders\(record\)\)/);
   });
 
   it('takes each row\'s holder from that row alone', () => {
@@ -352,7 +371,7 @@ describe('the picker is reachable by every role', () => {
  * ╚══════════════════════════════════════════════════════════════════════════╝
  *
  * Category and sub-category have always arrived pre-selected from a scan.
- * "Belongs to" did not — it sat on a silent "All members" default, so a
+ * "Belongs to" did not — it sat on a silent "All users" default, so a
  * document belonging to one person was filed against the whole household
  * whenever nobody thought to touch the picker, indistinguishably from a
  * deliberate choice.
@@ -377,16 +396,17 @@ describe('the scan fills "Belongs to" in, or the form refuses', () => {
     expect(missing).toEqual([]);
   });
 
-  it('no add form opens on a silent "All members" default', () => {
+  it('no add form opens on a silent "All users" default', () => {
     // `useState(ALL_MEMBERS)` is exactly the default this replaced. The EDIT
     // pickers are a different question — a stored null genuinely means the
     // all members there — so only the add state is pinned.
     const docs = read('src/app/documents/page.js');
-    expect(docs).toMatch(/const \[holderId, setHolderId\] = useState\(''\)/);
+    expect(docs).toMatch(/const \[holderIds, setHolderIds\] = useState\(null\)/);
     // The scan grid has no batch default to open on at all: a row is answered
     // by its own picker, or it reads as unanswered and blocks the save.
     const scan = read('src/app/documents/bulk-scan/page.js');
-    expect(scan).toMatch(/const rowHolder = \(record\) => record\?\.holderId \?\? '';/);
+    expect(scan).toMatch(/if \(!record\?\.holderId\) return null;/);
+    expect(scan).toMatch(/const rowHolder = \(record\) => rowHolders\(record\) != null;/);
   });
 
   it('names the person it could not place, from one shared wording', () => {

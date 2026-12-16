@@ -49,7 +49,12 @@ vi.mock('@/lib/mailer', () => ({ sendVerificationOtpEmail }));
 const sendVerificationOtpWhatsApp = vi.fn(
   async (_to: string | null, _name: string | null, _otp: string) => ({ success: true }),
 );
-vi.mock('@/lib/whatsapp', () => ({ sendVerificationOtpWhatsApp }));
+/** Whether WhatsApp can deliver — decides a member's channel. On by default. */
+let whatsappOn = true;
+vi.mock('@/lib/whatsapp', () => ({
+  sendVerificationOtpWhatsApp,
+  isWhatsAppEnabled: async () => whatsappOn,
+}));
 
 // Only `writeAudit` touches the database. The action vocabulary and the
 // sentence builder are pure, so the REAL ones run here — a stubbed ACTIONS
@@ -450,7 +455,7 @@ describe('resend-otp answers the same way for everyone', () => {
 
   it('still answers 200 when the WhatsApp bridge THROWS for a member', async () => {
     foundUser = account();
-    sendVerificationOtpWhatsApp.mockRejectedValue(new Error('Evolution API 401') as never);
+    sendVerificationOtpWhatsApp.mockRejectedValue(new Error('WhatsApp API 401') as never);
 
     const res = await resendOtp(post('/api/auth/resend-otp', { identifier: 'asha@example.test' }));
 
@@ -467,7 +472,7 @@ describe('resend-otp answers the same way for everyone', () => {
       emailVerificationOtpExpiry: new Date(Date.now() - 1000),
       phoneVerificationOtpExpiry: new Date(Date.now() - 1000),
     });
-    sendVerificationOtpWhatsApp.mockRejectedValue(new Error('Evolution API 401') as never);
+    sendVerificationOtpWhatsApp.mockRejectedValue(new Error('WhatsApp API 401') as never);
 
     const res = await resendOtp(post('/api/auth/resend-otp', { identifier: 'asha@example.test' }));
 

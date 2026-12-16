@@ -15,6 +15,8 @@ import { z } from 'zod';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { flushTenant } from '@/lib/vault/storeCache';
 import { serverError } from '@/lib/routeError';
+import { sharesGoogleAccount } from '@/lib/storageDrives/manage';
+import { requireTrialNotEnded } from '@/lib/planGate';
 
 export const dynamic = 'force-dynamic';
 
@@ -41,6 +43,9 @@ async function requireTenantAdmin(req: Request) {
   if (user.role !== 'TENANT_ADMIN') {
     return { user: null, response: NextResponse.json({ error: 'Forbidden' }, { status: 403 }) };
   }
+  // An ended free trial leaves billing only.
+  const trialGate = requireTrialNotEnded(user);
+  if (trialGate) return { user: null, response: trialGate };
   return { user, response: null };
 }
 
@@ -175,7 +180,12 @@ export async function DELETE(req: Request) {
 
     // Best-effort revoke at Google. A failure here must not strand the tenant with
     // credentials they cannot remove, so the local wipe happens either way.
-    const revoked = tenant.googleDriveTokens
+    // Revoking withdraws the whole Google account, so not while a company drive
+    // or a Gmail mailbox may be standing on the same account.
+    const keepGoogleGrant = Boolean(tenant.googleDriveTokens) && await sharesGoogleAccount(tenant, {
+      legacy: true, connectionId: null, accountEmail: tenant.googleAccountEmail ?? null,
+    });
+    const revoked = tenant.googleDriveTokens && !keepGoogleGrant
       ? await revokeDriveTokens(tenant.googleDriveTokens)
       : false;
 

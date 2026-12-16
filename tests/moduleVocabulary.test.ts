@@ -14,6 +14,7 @@
  * property_legal). The scopes must PARTITION the taxonomy — every category owned
  * by exactly one page — or a record is either unreachable or listed twice.
  */
+import { CLIENT_CATEGORY_SEED } from '@/lib/clientCategories';
 import { describe, it, expect } from 'vitest';
 import {
   DOCUMENT_CATEGORY_MODULES,
@@ -35,8 +36,8 @@ const taxonomyModules = DOCUMENT_CATEGORY_MODULES.map((m) => m.moduleKey);
 const taxonomySet = new Set<string>(taxonomyModules);
 
 /**
- * The PERSONAL modules — 13, plus the one catch-all. Written out so a silent
- * addition has to be deliberate.
+ * The PERSONAL modules — 14, plus the one catch-all. Written out so a silent
+ * addition has to be deliberate. `travel` (14) was added by 0065.
  *
  * `business` left this list in 0050. It was a 16-category module for company
  * paperwork sitting inside the personal account; the business account now has
@@ -45,7 +46,7 @@ const taxonomySet = new Set<string>(taxonomyModules);
 const EXPECTED_PERSONAL = [
   'identity', 'bank_investments', 'insurance', 'property_legal', 'education',
   'health_medical', 'employment', 'vehicle', 'civil_government', 'warranty_amc',
-  'rentals_subscriptions', 'utility_bills', 'tax_compliance', 'other',
+  'rentals_subscriptions', 'utility_bills', 'tax_compliance', 'travel', 'other',
 ];
 
 /**
@@ -56,8 +57,18 @@ const EXPECTED_PERSONAL = [
 const EXPECTED_BUSINESS = [
   'biz_registration', 'biz_tax', 'biz_finance', 'biz_banking', 'biz_licenses',
   'biz_compliance', 'biz_contracts', 'biz_hr', 'biz_ip', 'biz_insurance',
-  'biz_governance', 'biz_procurement', 'biz_sales', 'biz_operations',
+  'biz_governance', 'biz_procurement', 'biz_sales', 'biz_operations', 'biz_travel',
+  'biz_other',
 ];
+
+/**
+ * The two CLIENT DOCUMENTS modules (src/lib/clientCategories.ts). Vault modules and
+ * record scopes, but deliberately NOT in DOCUMENT_CATEGORY_MODULES: their
+ * subcategories are derived from the personal / business ones and generated into
+ * `document_categories`, so the compiled taxonomy, the sidebar rail and the
+ * permission matrix do not list them as modules of their own.
+ */
+const EXPECTED_CLIENT_MODULES = ['biz_client_individual', 'biz_client_company'];
 
 const EXPECTED = [...EXPECTED_PERSONAL, ...EXPECTED_BUSINESS];
 
@@ -72,15 +83,15 @@ const EXPECTED = [...EXPECTED_PERSONAL, ...EXPECTED_BUSINESS];
 const EXPECTED_PERSONAL_SCOPES = [
   'documents', 'medical', 'lic_mediclaim', 'bank_info', 'trading', 'investments',
   'loans_debt', 'vehicles', 'tax_compliance', 'wills_estate', 'warranty',
-  'rentals', 'utility_bills', 'employment_payroll',
+  'rentals', 'utility_bills', 'employment_payroll', 'travel',
 ];
 
-const EXPECTED_SCOPES = [...EXPECTED_PERSONAL_SCOPES, ...EXPECTED_BUSINESS];
+const EXPECTED_SCOPES = [...EXPECTED_PERSONAL_SCOPES, ...EXPECTED_BUSINESS, ...EXPECTED_CLIENT_MODULES];
 
 describe('one module vocabulary', () => {
   it('the taxonomy declares exactly the master table plus the catch-all', () => {
     expect(taxonomyModules).toEqual(EXPECTED);
-    expect(taxonomyModules).toHaveLength(28);
+    expect(taxonomyModules).toHaveLength(31);
   });
 
   it('separates the two taxonomies by the biz_ prefix alone', () => {
@@ -97,25 +108,28 @@ describe('one module vocabulary', () => {
     expect(DOCUMENT_CATEGORY_SEED.some((r) => r.moduleKey === 'business')).toBe(false);
   });
 
-  it('numbers the personal modules 1..15 and the business ones 101..114', () => {
-    // The gap at 14 is where the retired `business` module was, and the jump to
+  it('numbers the personal modules 1..15 and the business ones 101..116', () => {
+    // 14 was a gap after `business` retired, until 0065 put `travel` in it. The jump to
     // 101 is deliberate: `sort_order` is derived from `moduleNo`, so letting the
     // two taxonomies share a run would mean renumbering — and therefore
     // re-seeding the sort order of — every row each time either one grows.
     const personal = DOCUMENT_CATEGORY_MODULES
       .filter((m) => !m.moduleKey.startsWith('biz_'))
       .map((m) => m.moduleNo);
-    expect(personal).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15]);
+    expect(personal).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
 
     const business = DOCUMENT_CATEGORY_MODULES
       .filter((m) => m.moduleKey.startsWith('biz_'))
       .map((m) => m.moduleNo);
-    expect(business).toEqual(Array.from({ length: 14 }, (_, i) => 101 + i));
+    expect(business).toEqual(Array.from({ length: 16 }, (_, i) => 101 + i));
   });
 
-  it('is the same set as VAULT_MODULES, apart from the passwords pseudo-module', () => {
-    const vault = new Set(VAULT_MODULES.filter((m) => m !== PASSWORD_MODULE_KEY));
+  it('is the same set as VAULT_MODULES, apart from the passwords pseudo-module and the client modules', () => {
+    const vault = new Set(VAULT_MODULES.filter(
+      (m) => m !== PASSWORD_MODULE_KEY && !EXPECTED_CLIENT_MODULES.includes(m)));
     expect(vault).toEqual(taxonomySet);
+    // ...and the client modules ARE vault modules, or nothing could be filed in them.
+    for (const m of EXPECTED_CLIENT_MODULES) expect(VAULT_MODULES).toContain(m);
   });
 
   it('is a subset of PERMISSION_MODULE_KEYS — a module nobody can be granted is unreachable', () => {
@@ -131,17 +145,24 @@ describe('one module vocabulary', () => {
     expect(PERMISSION_MODULE_KEYS).toContain(UNCATEGORIZED.moduleKey);
   });
 
-  it('keeps `other` out of the sidebar, and business out of the PERSONAL one', () => {
+  it('puts Others last in each rail, and business out of the PERSONAL one', () => {
     // Two separate rails. A tenant on account_type = 'personal' must never see
     // the fourteen company modules appear beside their own, so the split is
     // asserted rather than left to the component that renders it.
-    expect(NAV_MODULES.map((m) => m.key))
-      .toEqual(EXPECTED_PERSONAL.filter((m) => m !== 'other'));
+    //
+    // The catch-alls are IN the rails since 0068 — Others is where an unplaced
+    // document lands, and a member has to be able to find it — and last.
+    expect(NAV_MODULES.map((m) => m.key)).toEqual(EXPECTED_PERSONAL);
+    expect(NAV_MODULES.at(-1)?.key).toBe('other');
     expect(BUSINESS_NAV_MODULES.map((m) => m.key)).toEqual(EXPECTED_BUSINESS);
-    // ...but both are still grantable, or nobody could be given business access.
+    expect(BUSINESS_NAV_MODULES.at(-1)?.key).toBe('biz_other');
+    // ...all still grantable, or nobody could be given business access.
     for (const key of EXPECTED_BUSINESS) {
       expect(PERMISSION_MODULE_KEYS, `${key} is not grantable`).toContain(key);
     }
+    // Named twice in the source (rail + explicit grant), listed once.
+    expect(PERMISSION_MODULE_KEYS.filter((k) => k === 'other')).toHaveLength(1);
+    expect(PERMISSION_MODULE_KEYS.filter((k) => k === 'biz_other')).toHaveLength(1);
   });
 
   it('gives every module a colour and a Drive folder', () => {
@@ -172,8 +193,10 @@ describe('record scopes partition the taxonomy', () => {
     expect(Object.keys(MODULE_CATEGORY).sort()).toEqual([...EXPECTED_SCOPES].sort());
     // The legacy field map covers the PERSONAL scopes only. The business
     // modules never had a pre-taxonomy page, so they post snake_case taxonomy
-    // keys already and there is nothing for it to translate.
-    expect(new Set(MAPPED_MODULES)).toEqual(new Set(EXPECTED_PERSONAL_SCOPES));
+    // keys already and there is nothing for it to translate. Nor did `travel`
+    // (0065), which lives on the same generic page.
+    expect(new Set(MAPPED_MODULES))
+      .toEqual(new Set(EXPECTED_PERSONAL_SCOPES.filter((s) => s !== 'travel')));
   });
 
   it('owns every category exactly once — none orphaned, none owned twice', () => {
@@ -181,15 +204,23 @@ describe('record scopes partition the taxonomy', () => {
     // from any page; one owned by two appears on both, and a write from either
     // lands in the same store under two different legacy vocabularies.
     const owned = RECORD_SCOPE_KEYS.flatMap((s) => scopeCategories(s).map(categoryLabel));
-    const seeded = DOCUMENT_CATEGORY_SEED.map(categoryLabel);
+    // Plus the two client catch-alls: each client scope DECLARES its catch-all and
+    // takes the rest of its (generated) categories at runtime.
+    const seeded = [
+      ...DOCUMENT_CATEGORY_SEED.map(categoryLabel),
+      ...CLIENT_CATEGORY_SEED.filter((r) => r.documentKey === 'uncategorized').map(categoryLabel),
+    ];
 
     expect(new Set(owned).size, 'a category is owned by two scopes').toBe(owned.length);
     expect(owned.sort()).toEqual([...seeded].sort());
-    expect(owned).toHaveLength(151);
+    expect(owned).toHaveLength(204);
   });
 
   it("keeps each scope's primaryModule inside the modules it spans", () => {
     for (const [scope, config] of Object.entries(RECORD_SCOPES)) {
+      // The client scopes span a SET that is generated, not listed: their
+      // categories are attached at runtime by `scopeCategoriesLive`.
+      if (EXPECTED_CLIENT_MODULES.includes(scope)) continue;
       const spanned = new Set(config.categories.map((c) => c.moduleKey));
       expect(spanned.has(config.primaryModule), `${scope} defaults outside its own span`).toBe(true);
     }
@@ -206,11 +237,11 @@ describe('record scopes partition the taxonomy', () => {
 });
 
 describe('the realignment preserved the taxonomy', () => {
-  it('has 151 categories — 67 personal plus 84 business', () => {
-    expect(DOCUMENT_CATEGORY_SEED).toHaveLength(151);
-    expect(DOCUMENT_CATEGORY_ENCRYPTED_FIELDS).toHaveLength(151);
+  it('has 202 categories — 92 personal plus 110 business (106 + the 0067 catch-all)', () => {
+    expect(DOCUMENT_CATEGORY_SEED).toHaveLength(202);
+    expect(DOCUMENT_CATEGORY_ENCRYPTED_FIELDS).toHaveLength(202);
     const business = DOCUMENT_CATEGORY_SEED.filter((r) => r.moduleKey.startsWith('biz_'));
-    expect(business).toHaveLength(84);
+    expect(business).toHaveLength(110);
   });
 
   it('seals far more than the baseline in the one catch-all', () => {
@@ -277,7 +308,8 @@ describe('the realignment preserved the taxonomy', () => {
 
 describe('MODULE_CATEGORY never files a record outside its own scope', () => {
   it('resolves every mapped key to a real seeded category', () => {
-    const seeded = new Set(DOCUMENT_CATEGORY_SEED.map(categoryLabel));
+    // The client catch-alls are generated rows (drizzle/0098), not compiled seed.
+    const seeded = new Set([...DOCUMENT_CATEGORY_SEED, ...CLIENT_CATEGORY_SEED].map(categoryLabel));
     const unknown = allMappedKeys()
       .map(categoryLabel)
       .filter((k) => !seeded.has(k));

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import {
   CreditCard, Crown, Calendar, CheckCircle2, Clock, IndianRupee,
@@ -18,6 +18,9 @@ import { formatDate } from '@/lib/dateHelper';
 import { toast } from 'sonner';
 import UnifiedCheckoutModal from './UnifiedCheckoutModal';
 import PageContainer from '@/app/components/PageContainer';
+import ConnectDialog, { fetchConnectOptions } from '@/app/components/ConnectDialog';
+import { offerFor } from '@/lib/connect/offer';
+import { RETURN_MESSAGES } from '@/lib/emailSync/returnMessages';
 import { apiCall } from '@/lib/net/apiRequest';
 import { resolveCurrentPlan } from './currentPlan';
 import WorkspaceTabs from '@/app/components/WorkspaceTabs';
@@ -47,6 +50,7 @@ export default function BillingPage() {
   const [loadingPayments, setLoadingPayments] = useState(false);
   const [processingPlanId, setProcessingPlanId] = useState(null);
   const [showDrivePrompt, setShowDrivePrompt] = useState(false);
+  const [showConnect, setShowConnect] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [selectedPlanForCheckout, setSelectedPlanForCheckout] = useState(null);
   // Code carried over from the signup form, pre-applied on the checkout that
@@ -62,6 +66,18 @@ export default function BillingPage() {
    * workspace strip the audit and credits pages draw.
    */
   const [billing, setBilling] = useState(null);
+  /**
+   * ── THE FREE TRIAL ───────────────────────────────────────────────────────
+   * From /api/billing/summary (src/lib/trial.ts). While it is unpaid, running
+   * or over, the page reads like a first visit: every plan is on offer,
+   * including the one being tried, and nothing is "current" or "expired".
+   */
+  const trial = billing?.trial ?? null;
+  const onTrial = !!trial && (trial.active || trial.ended);
+  // The plan whose "start trial" confirmation is open.
+  const [trialPlan, setTrialPlan] = useState(null);
+  const [startingTrial, setStartingTrial] = useState(false);
+  const preselected = useRef(false);
   /**
    * The half on screen. `?axis=` wins; without it, a single-account tenant
    * lands on the half they actually hold — a business-only tenant opening a
@@ -177,8 +193,15 @@ export default function BillingPage() {
    */
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    // Gmail may have been approved in the same step.
+    const mail = RETURN_MESSAGES[params.get('email_sync')];
+    if (mail) toast[mail[0]](mail[1], { id: 'billing-mail' });
+    params.delete('email_sync');
     const result = connectResult(params.get('google'));
-    if (!result) return;
+    if (!result) {
+      if (mail) router.replace(params.toString() ? `/billing?${params}` : '/billing');
+      return;
+    }
     if (result.ok) toast.success(result.message, { id: 'billing-drive' });
     else toast.error(result.detail, { id: 'billing-drive', duration: 10000 });
     params.delete('google');
@@ -206,6 +229,19 @@ export default function BillingPage() {
   useEffect(() => {
     if (currentUser) fetchPaymentHistory(activeAxis);
   }, [currentUser, activeAxis, fetchPaymentHistory]);
+
+  // A trial that is over arrives with the tried plan already in the cart. Once:
+  // an admin who removes it to pick another must not get it back.
+  useEffect(() => {
+    if (preselected.current || !billing?.trial?.ended) return;
+    const plan = availablePlans.find((p) => p.id === billing.trial.planId);
+    if (!plan || !isSellable(plan, 'INR')) return;
+    preselected.current = true;
+    setCart((prev) => (Object.keys(prev).length > 0 ? prev : {
+      ...(planCovers(plan.appliesTo, 'personal') ? { personal: plan } : {}),
+      ...(planCovers(plan.appliesTo, 'business') ? { business: plan } : {}),
+    }));
+  }, [billing, availablePlans]);
 
   // Handle autoCheckout once plans are loaded
   useEffect(() => {
@@ -244,7 +280,7 @@ export default function BillingPage() {
    * is empty (and the strip hides itself) for every personal-only tenant — which
    * is most of them, and which is the page exactly as it was before.
    */
-  const axisTabs = billing?.accountType === 'both'
+  const axisTabs = billing?.accountType === 'both' && !onTrial
     ? [
       { key: 'personal', name: axisLabel('personal'), kind: 'personal' },
       { key: 'business', name: axisLabel('business'), kind: 'business' },
@@ -288,8 +324,29 @@ export default function BillingPage() {
    * account) rather than as one more card among the household's plans. A
    * two-half tenant keeps them in each tab exactly as before.
    */
-  const gridPlans = isSingleAccount ? plansForAxis.filter((p) => p.appliesTo !== 'both') : plansForAxis;
-  const comboPlans = isSingleAccount ? sellablePlans.filter((p) => p.appliesTo === 'both') : [];
+  /**
+   * ── A BRAND-NEW ACCOUNT CHOOSES ONE OF THE THREE PLANS ──────────────────
+   *
+   * Signup no longer asks Personal / Business / Combo — this is where that is
+   * answered, and the plan picked decides the account type (see
+   * `widenAccountType`). So an account that has never bought anything sees
+   * every plan, Personal, Business and Personal + Business, side by side in ONE
+   * grid: no per-half sections, no separate "upgrade" block for the combo, and
+   * picking a card replaces the previous pick rather than adding to it.
+   *
+   * `accountType === 'personal'` is the signup default, so it is also what keeps
+   * this off a business-only or two-half tenant that has simply let a plan
+   * lapse. Everyone who has ever subscribed keeps the per-half view below.
+   */
+  // The same test as `neverSubscribed` further down, written out because that
+  // const is declared after this point in the component.
+  const choosePlanMode = !!billing && (onTrial || (
+    !billing.personal?.hasPlan && !billing.business?.hasPlan
+    && billing.accountType === 'personal'));
+  const gridPlans = choosePlanMode
+    ? sellablePlans
+    : isSingleAccount ? plansForAxis.filter((p) => p.appliesTo !== 'both') : plansForAxis;
+  const comboPlans = isSingleAccount && !choosePlanMode ? sellablePlans.filter((p) => p.appliesTo === 'both') : [];
 
   /** The prorated line for one combo card, or null when the full price applies. */
   const offerFor = (plan) => {
@@ -303,7 +360,10 @@ export default function BillingPage() {
   /** Add to the cart, replacing whatever was held for the axes it covers. */
   const addToCart = (plan) => {
     setCart((prev) => {
-      const next = { ...prev };
+      // Choosing among the three plans is one pick, not a basket: a second
+      // card replaces the first, otherwise Personal then Business would be
+      // bought together.
+      const next = choosePlanMode ? {} : { ...prev };
       // A 'both' plan occupies BOTH slots: buying it alongside a separate
       // business plan would pay twice for the same entitlement.
       if (planCovers(plan.appliesTo, 'personal')) next.personal = plan;
@@ -371,11 +431,11 @@ export default function BillingPage() {
    */
   const axisHasPlan = axisState ? axisState.hasPlan : !!currentPlan?.id;
   const neverSubscribed = billing
-    ? !billing.personal?.hasPlan && !billing.business?.hasPlan
+    ? onTrial || (!billing.personal?.hasPlan && !billing.business?.hasPlan)
     : false;
 
-  /** A genuine lapse: there IS a plan, and its term has passed. */
-  const showExpiry = axisHasPlan && planExpired;
+  /** A genuine lapse: there IS a paid plan, and its term has passed. */
+  const showExpiry = !onTrial && axisHasPlan && planExpired;
 
   /**
    * Still read, but only for the HEADER copy — "Choose your plan" is about how
@@ -394,6 +454,47 @@ export default function BillingPage() {
     setSelectedPlanForCheckout(plan ? [plan] : []);
     setInitialDiscountCode(discountCode);
     setIsCheckoutOpen(true);
+  };
+
+  /** Starts the free trial of the plan in the confirmation dialog. */
+  const handleStartTrial = async () => {
+    if (!trialPlan) return;
+    setStartingTrial(true);
+    try {
+      const { res, json } = await apiCall('/api/billing/trial', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planId: trialPlan.id }),
+      });
+      if (!res.ok || !json.success) {
+        toast.error(json.error || 'Could not start your free trial.');
+        fetchBillingSummary();
+        return;
+      }
+      setCart({});
+      const message = `Your ${trial?.days ?? 7}-day free trial of ${json.planName} has started.`;
+      // The same destinations as after a payment — see ./afterPurchase.ts.
+      const next = afterPurchase({
+        tenant: currentUser?.tenant,
+        accountType: billing?.accountType,
+        boughtCombo: false,
+      });
+      if (next.kind === 'onboarding') {
+        setFlash({
+          message: `${message} Now set up your workspace.`,
+          type: 'success',
+          pin: ONBOARDING_PATH,
+          tag: 'trial-started',
+        });
+        router.push(ONBOARDING_PATH);
+        return;
+      }
+      toast.success(message, { id: 'trial-started' });
+      router.push('/dashboard');
+    } finally {
+      setStartingTrial(false);
+      setTrialPlan(null);
+    }
   };
 
   /** Opens checkout for everything selected across both tabs. */
@@ -443,8 +544,10 @@ export default function BillingPage() {
             {isWelcome ? 'Choose your plan' : 'Billing & Subscription'}
           </h1>
           <p className="text-muted-foreground text-sm">
-            {isWelcome
-              ? 'Pick a plan to activate your workspace. You can add extra members and companies at checkout.'
+            {trial?.eligible
+              ? `Try any plan free for ${trial.days} days, or pay now. No payment details are needed for the trial.`
+              : isWelcome
+              ? 'Pick a plan to activate your workspace. You can add extra users and companies at checkout.'
               : 'Manage your plan, upgrade, and view payment history'}
           </p>
         </div>
@@ -466,6 +569,27 @@ export default function BillingPage() {
             Your {currentPlan?.name || 'plan'} expired on {formatDate(currentPlan.expiry)}. Documents,
             records, passwords and AI are locked for everyone in this workspace until you renew.
             Nothing has been deleted &mdash; pick a plan below to unlock it again.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {trial?.active && (
+        <Alert className="animate-fade-in border-primary/40 bg-primary/5">
+          <Clock size={16} />
+          <AlertDescription className="text-xs font-semibold">
+            Free trial of {trial.planName || 'your plan'}: {trial.daysLeft} day{trial.daysLeft === 1 ? '' : 's'} left
+            (ends {formatDate(trial.endsAt)}). Subscribe any time below &mdash; a paid term starts on the day you pay.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {trial?.ended && (
+        <Alert variant="destructive" className="animate-fade-in">
+          <AlertCircle size={16} />
+          <AlertDescription className="text-xs font-semibold">
+            Your free trial of {trial.planName || 'your plan'} ended on {formatDate(trial.endsAt)}. Only billing
+            is available until a plan is paid for, or activated with a promo code at checkout. Nothing has been
+            deleted.
           </AlertDescription>
         </Alert>
       )}
@@ -569,14 +693,14 @@ export default function BillingPage() {
                         room. */}
                     {activeAxis === 'business' ? (
                       <span>
-                        Members per company:{' '}
+                        Users per company:{' '}
                         <span className="font-bold text-foreground">
                           {axisState.members.perCompanyLimit}
                         </span>
                       </span>
                     ) : (
                       <span>
-                        Members:{' '}
+                        Users:{' '}
                         <span className="font-bold text-foreground">
                           {axisState.members.used} / {axisState.members.limit}
                         </span>
@@ -606,7 +730,7 @@ export default function BillingPage() {
                           'font-bold',
                           c.used >= c.limit ? 'text-danger-text' : 'text-foreground',
                         )}>
-                          {c.used} / {c.limit} members
+                          {c.used} / {c.limit} users
                         </span>
                       </span>
                     ))}
@@ -634,7 +758,9 @@ export default function BillingPage() {
         <div className="flex items-center gap-2 mb-4">
           <Sparkles size={18} className="text-primary" />
           <h2 className="text-lg font-extrabold text-foreground">
-            {axisTabs.length > 1 ? `${axisLabel(activeAxis)} plans` : 'Upgrade Your Plan'}
+            {choosePlanMode
+              ? 'Choose your plan'
+              : axisTabs.length > 1 ? `${axisLabel(activeAxis)} plans` : 'Upgrade Your Plan'}
           </h2>
         </div>
 
@@ -656,8 +782,15 @@ export default function BillingPage() {
               // Against THIS axis's plan, not the session's — on the Business
               // tab, `currentPlan` is the household's and would mark the wrong
               // card "Current".
-              const isCurrentPlan = (axisState?.plan?.id ?? currentPlan?.id) === plan.id;
+              // A plan being tried is not yet held: it must stay buyable.
+              const isCurrentPlan = !onTrial && (axisState?.plan?.id ?? currentPlan?.id) === plan.id;
+              const isTrialPlan = onTrial && trial.planId === plan.id;
               const isProcessing = processingPlanId === plan.id;
+              // A monthly price of 0 means "not sold monthly" (same rule as
+              // `priced()` in planCycles.ts), not a free month — the Business
+              // plan carries 0.00 here and read "₹0 / month" above its real
+              // yearly price.
+              const hasMonthlyPrice = Number(plan.price) > 0;
 
               return (
                 <Card
@@ -671,6 +804,7 @@ export default function BillingPage() {
                     <div className="flex items-center justify-between mb-3">
                       <Badge variant={getPlanBadgeVariant(plan)} className="font-bold text-xs">{plan.name}</Badge>
                       {isCurrentPlan && <Badge variant="secondary" className="text-2xs">Current</Badge>}
+                      {isTrialPlan && <Badge variant="secondary" className="text-2xs">Your trial</Badge>}
                     </div>
 
                     <h3 className="text-lg font-extrabold text-foreground mb-1">{plan.name}</h3>
@@ -684,7 +818,7 @@ export default function BillingPage() {
                         So an unconditional line printed "₹NaN / month" directly
                         above the real yearly price.
                       */}
-                      {plan.price !== null && plan.price !== undefined && plan.price !== '' && (
+                      {hasMonthlyPrice && (
                         <div className="flex items-baseline gap-1.5 flex-wrap">
                           <span className="text-2xl font-black text-foreground">{formatPrice(plan.price)}</span>
                           {plan.priceUsd > 0 && (
@@ -698,7 +832,7 @@ export default function BillingPage() {
                           {/* The headline when there is no monthly price above it. */}
                           <span className={cn(
                             'font-bold',
-                            plan.price === null || plan.price === undefined || plan.price === ''
+                            !hasMonthlyPrice
                               ? 'text-2xl font-black text-foreground'
                               : 'text-base text-foreground/80',
                           )}>{formatPrice(plan.priceYearly)}</span>
@@ -733,39 +867,37 @@ export default function BillingPage() {
                           ₹{plan.amcAmount}/year AMC
                         </span>
                       )}
-                      <span className="text-xs text-muted-foreground flex items-center gap-1.5">
-                        <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
-                        Up to {plan.maxMembers} Members
-                      </span>
-                      {/*
-                        The two numbers a business plan is actually sold on, and
-                        the card never showed either — so "3 companies, 10
-                        members each" was invisible at the moment of choosing.
-                        Rendered only when non-zero, which is what keeps a
-                        personal card exactly as it was: `max_companies` and
-                        `max_members_per_company` are 0 on a personal plan.
-
-                        Note the grain: `maxMembersPerCompany` is per company,
-                        not a business-wide pool — a tenant on 3x10 can hold
-                        thirty people and still be refused an eleventh in one
-                        company. Saying "each" is not padding.
-                      */}
+                      {/* A Business-only plan's real member limit is per company
+                          (`maxMembersPerCompany`); its own `maxMembers` is the
+                          admin alone. The card quotes the number people will
+                          actually get, and the separate "in each company" line
+                          is gone. A combined plan has both halves, so it names
+                          each. Display only — enforcement is unchanged. */}
+                      {plan.appliesTo === 'both' && plan.maxMembersPerCompany > 0 ? (
+                        <>
+                          <span className="text-xs text-muted-foreground flex items-center gap-1.5">
+                            <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
+                            Up to {plan.maxMembers} Users for personal
+                          </span>
+                          <span className="text-xs text-muted-foreground flex items-center gap-1.5">
+                            <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
+                            Up to {plan.maxMembersPerCompany} Users for business
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-xs text-muted-foreground flex items-center gap-1.5">
+                          <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
+                          Up to {plan.appliesTo === 'business' && plan.maxMembersPerCompany > 0 ? plan.maxMembersPerCompany : plan.maxMembers} Users
+                        </span>
+                      )}
+                      {/* Rendered only when non-zero: `max_companies` is 0 on a
+                          personal plan. */}
                       {plan.maxCompanies > 0 && (
                         <span className="text-xs text-muted-foreground flex items-center gap-1.5">
                           <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
                           {plan.maxCompanies} {plan.maxCompanies === 1 ? 'Company' : 'Companies'}
                         </span>
                       )}
-                      {plan.maxMembersPerCompany > 0 && (
-                        <span className="text-xs text-muted-foreground flex items-center gap-1.5">
-                          <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
-                          {plan.maxMembersPerCompany} Members in each company
-                        </span>
-                      )}
-                      <span className="text-xs text-muted-foreground flex items-center gap-1.5">
-                        <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
-                        {plan.storageLimitGB} GB Secure Storage
-                      </span>
                       {plan.aiCredits > 0 && (
                         <span className="text-xs text-muted-foreground flex items-center gap-1.5">
                           <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
@@ -818,6 +950,17 @@ export default function BillingPage() {
                         <><ArrowRight size={14} /> Select Plan</>
                       )}
                     </Button>
+
+                    {trial?.eligible && !plan.isDefault && (
+                      <Button
+                        variant="outline"
+                        onClick={() => setTrialPlan(plan)}
+                        disabled={startingTrial}
+                        className="w-full font-bold h-10 text-xs mt-2 border-primary text-primary"
+                      >
+                        <Sparkles size={14} /> Start {trial.days}-day free trial
+                      </Button>
+                    )}
                   </CardContent>
                 </Card>
               );
@@ -900,15 +1043,11 @@ export default function BillingPage() {
                     <div className="flex flex-col gap-1.5 mb-4 flex-1">
                       <span className="text-xs text-muted-foreground flex items-center gap-1.5">
                         <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
-                        Up to {plan.maxMembers} household members
+                        Up to {plan.maxMembers} personal users
                       </span>
                       <span className="text-xs text-muted-foreground flex items-center gap-1.5">
                         <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
-                        {plan.maxCompanies} {plan.maxCompanies === 1 ? 'company' : 'companies'}, {plan.maxMembersPerCompany} members each
-                      </span>
-                      <span className="text-xs text-muted-foreground flex items-center gap-1.5">
-                        <CheckCircle2 size={11} className="text-emerald-500 shrink-0" />
-                        {plan.storageLimitGB} GB Secure Storage
+                        {plan.maxCompanies} {plan.maxCompanies === 1 ? 'company' : 'companies'}, {plan.maxMembersPerCompany} users each
                       </span>
                       {plan.aiCredits > 0 && (
                         <span className="text-xs text-muted-foreground flex items-center gap-1.5">
@@ -982,10 +1121,11 @@ export default function BillingPage() {
                           {formatDate(payment.createdAt)}
                         </td>
                         <td className="px-4 py-3">
-                          <Badge variant="secondary" className="text-xs font-bold">{payment.planName || payment.plan?.name || '—'}</Badge>
+                          <Badge variant="secondary" className="text-xs font-bold">{payment.planName || payment.plan?.name
+                            || ((Array.isArray(payment.addonsPurchased) && payment.addonsPurchased.length > 0) || payment.addonId ? 'Add-on' : '—')}</Badge>
                         </td>
                         <td className="px-4 py-3 text-foreground font-bold">
-                          {formatPrice(payment.amount ? payment.amount / 100 : 0)}
+                          {formatPrice(payment.amount ? Number(payment.amount) : 0)}
                         </td>
                         <td className="px-4 py-3">
                           <code className="bg-muted px-1.5 py-0.5 rounded text-xs font-mono text-muted-foreground">
@@ -996,8 +1136,8 @@ export default function BillingPage() {
                           {getStatusBadge(payment.status)}
                         </td>
                         <td className="px-4 py-3">
-                          {payment.invoiceUrl ? (
-                            <a href={payment.invoiceUrl} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 text-primary hover:underline text-xs font-bold">
+                          {payment.status === 'captured' && (payment.invoiceUrl || Number(payment.amount) > 0) ? (
+                            <a href={`/api/payments/${payment.id}/invoice`} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 text-primary hover:underline text-xs font-bold">
                               <FileText size={12} /> Preview
                             </a>
                           ) : (
@@ -1070,12 +1210,42 @@ export default function BillingPage() {
                 className="flex h-10 items-center gap-2 bg-primary px-5 text-xs font-bold text-primary-foreground hover:bg-primary/90"
               >
                 <CreditCard size={14} />
-                Checkout together
+                Checkout
               </Button>
             </div>
           </div>
         </div>
       )}
+
+      {/* Asked first because it is the account's one trial. */}
+      <Dialog open={trialPlan !== null} onOpenChange={(open) => { if (!open && !startingTrial) setTrialPlan(null); }}>
+        <DialogContent className="sm:max-w-md bg-card border-border/50 shadow-glass">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-xl font-black">
+              <Sparkles className="text-primary" />
+              Start your free trial?
+            </DialogTitle>
+            <DialogDescription className="text-muted-foreground pt-2">
+              You get {trialPlan?.name} free for {trial?.days} days. When it ends, only billing stays available
+              until you pay for a plan. The free trial can be used once, so make sure this is the plan you want
+              to try.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="flex gap-2 sm:justify-start pt-4 mt-2 border-t border-border/30">
+            <Button type="button" variant="outline" disabled={startingTrial} onClick={() => setTrialPlan(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={startingTrial}
+              onClick={handleStartTrial}
+              className="bg-primary hover:bg-primary/90 text-primary-foreground font-bold"
+            >
+              {startingTrial ? <><Loader2 size={14} className="animate-spin" /> Starting...</> : 'Start free trial'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Google Drive Prompt Modal */}
       <Dialog open={showDrivePrompt} onOpenChange={setShowDrivePrompt}>
@@ -1112,8 +1282,14 @@ export default function BillingPage() {
             </Button>
             <Button
               type="button"
-              onClick={() => {
-                window.location.href = '/api/auth/google?returnTo=/billing';
+              onClick={async () => {
+                const options = await fetchConnectOptions(null);
+                if (offerFor('storage', options?.google).mail) {
+                  setShowDrivePrompt(false);
+                  setShowConnect(true);
+                } else {
+                  window.location.href = '/api/auth/google?returnTo=/billing';
+                }
               }}
               className="bg-blue-600 hover:bg-blue-700 text-white font-bold"
             >
@@ -1122,6 +1298,10 @@ export default function BillingPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {showConnect && (
+        <ConnectDialog vendor="google" returnTo="/billing" onClose={() => setShowConnect(false)} />
+      )}
       
       {/*
         The account has two halves now. A former household has no company yet

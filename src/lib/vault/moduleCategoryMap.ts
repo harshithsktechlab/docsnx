@@ -1,3 +1,4 @@
+import { CLIENT_CATEGORY_SEED } from '@/lib/clientCategories';
 import {
   type CategoryKey,
   DOCUMENT_CATEGORY_SEED,
@@ -226,6 +227,9 @@ export const MODULE_CATEGORY: Record<string, ModuleCategoryPolicy> = {
       payslip: k('employment', 'salary_slips'),
       experienceletter: k('employment', 'experience_relieving_letters'),
       relievingletter: k('employment', 'experience_relieving_letters'),
+      resume: k('employment', 'resume_cv'),
+      cv: k('employment', 'resume_cv'),
+      curriculumvitae: k('employment', 'resume_cv'),
     },
     defaultKey: k('employment', 'salary_slips'),
   },
@@ -265,7 +269,18 @@ export const MODULE_CATEGORY: Record<string, ModuleCategoryPolicy> = {
       fd: k('bank_investments', 'fixed_deposit_receipts'),
       fixeddeposit: k('bank_investments', 'fixed_deposit_receipts'),
       mutualfund: k('bank_investments', 'mutual_fund_statements'),
+      // The page's own values (`mutual_funds`, `shares`, `gold_silver`) were
+      // missing here, so they fell through to the FD default.
+      mutualfunds: k('bank_investments', 'mutual_fund_statements'),
       mf: k('bank_investments', 'mutual_fund_statements'),
+      // Same compromise as `stocks` below: demat accounts are the Trading
+      // page's scope, and a record must stay inside the page that wrote it.
+      shares: k('bank_investments', 'mutual_fund_statements'),
+      goldsilver: k('bank_investments', 'precious_metals_purchases'),
+      gold: k('bank_investments', 'precious_metals_purchases'),
+      silver: k('bank_investments', 'precious_metals_purchases'),
+      diamond: k('bank_investments', 'precious_metals_purchases'),
+      preciousmetals: k('bank_investments', 'precious_metals_purchases'),
       stocks: k('bank_investments', 'mutual_fund_statements'),
       equity: k('bank_investments', 'mutual_fund_statements'),
       ppf: k('bank_investments', 'epf_ppf_nps_statements'),
@@ -273,6 +288,13 @@ export const MODULE_CATEGORY: Record<string, ModuleCategoryPolicy> = {
       nps: k('bank_investments', 'epf_ppf_nps_statements'),
     },
     defaultKey: k('bank_investments', 'fixed_deposit_receipts'),
+  },
+
+  // Added with 0065 and built against the generic `/modules` page, so — like
+  // the business scopes below — every write already carries a `categoryId`.
+  travel: {
+    typeToKey: {},
+    defaultKey: k('travel', 'flight_tickets'),
   },
 
   // ── BUSINESS SCOPES ──────────────────────────────────────────────────────
@@ -333,11 +355,31 @@ export const MODULE_CATEGORY: Record<string, ModuleCategoryPolicy> = {
   },
   biz_sales: {
     typeToKey: {},
-    defaultKey: k('biz_sales', 'sales_agreements'),
+    defaultKey: k('biz_sales', 'company_profile'),
   },
   biz_operations: {
     typeToKey: {},
     defaultKey: k('biz_operations', 'property_lease_deeds'),
+  },
+  biz_travel: {
+    typeToKey: {},
+    defaultKey: k('biz_travel', 'flight_tickets'),
+  },
+  // The company's catch-all (0067) — like `documents` above, its default IS
+  // the catch-all, because that is the only thing it holds.
+  biz_other: {
+    typeToKey: {},
+    defaultKey: k('biz_other', 'uncategorized'),
+  },
+  // Client Documents: each module's default IS its own catch-all, for the same
+  // reason `biz_other`'s is — a record with no explicit category has no better home.
+  biz_client_individual: {
+    typeToKey: {},
+    defaultKey: k('biz_client_individual', 'uncategorized'),
+  },
+  biz_client_company: {
+    typeToKey: {},
+    defaultKey: k('biz_client_company', 'uncategorized'),
   },
 };
 
@@ -407,7 +449,8 @@ export function allMappedKeys(): CategoryKey[] {
  */
 export function taxonomyKeys(): Map<string, Set<string>> {
   const map = new Map<string, Set<string>>();
-  for (const row of DOCUMENT_CATEGORY_SEED) {
+  // The shipped client rows (drizzle/0098) are part of what the build seeds.
+  for (const row of [...DOCUMENT_CATEGORY_SEED, ...CLIENT_CATEGORY_SEED]) {
     let bucket = map.get(row.moduleKey);
     if (!bucket) {
       bucket = new Set<string>();

@@ -53,7 +53,7 @@ import { allowedCycles, defaultCycle, isSellable } from '@/lib/planCycles';
  */
 const CYCLE_LABELS = { MONTHLY: 'Monthly', YEARLY: 'Yearly', ONE_TIME: 'One Time' };
 
-export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, currentUser, onSuccess, initialDiscountCode = '', upgrade = null, onRemovePlan = null }) {
+export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, currentUser, onSuccess, initialDiscountCode = '', upgrade = null, onRemovePlan = null, initialAddons = null }) {
   const [addons, setAddons] = useState([]);
   /**
    * `addonId -> { duration, quantity }`.
@@ -68,6 +68,10 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
   const [discountResult, setDiscountResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [processing, setProcessing] = useState(false);
+  // Radix's modal Dialog traps focus and blocks pointer events outside itself,
+  // so Razorpay's checkout (mounted on <body>) can't be clicked or typed into
+  // while this dialog is open. Hide the dialog for as long as Razorpay is up.
+  const [razorpayOpen, setRazorpayOpen] = useState(false);
   const [validatingDiscount, setValidatingDiscount] = useState(false);
   // A code carried in from signup still has to be validated against the real
   // tenant and cart, so it is applied once the cart has finished loading.
@@ -120,7 +124,8 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
       setDiscountCode(initialDiscountCode || '');
       setDiscountResult(null);
       setPendingAutoApply(Boolean(initialDiscountCode));
-      setSelectedAddons({});
+      // A caller selling one specific thing opens with it already in the cart.
+      setSelectedAddons(initialAddons || {});
       // Seeded per line, so a cart of two plans opens with each on the term it
       // actually sells rather than both on MONTHLY.
       setPlanDurations(Object.fromEntries(cartPlans.map((p) => [p.id, defaultCycle(p, currency)])));
@@ -143,7 +148,7 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
    */
   const capacityOf = (addon) => {
     if (addon?.extraMembers > 0) {
-      return { axis: 'personal', unit: 'member', label: 'Additional members' };
+      return { axis: 'personal', unit: 'user', label: 'Additional users' };
     }
     if (addon?.extraCompanies > 0) {
       return { axis: 'business', unit: 'company', label: 'Additional companies' };
@@ -151,7 +156,11 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
     if (addon?.extraMembersPerCompany > 0) {
       // Per COMPANY, not a business-wide pool — the wording has to say so or a
       // customer buying "3" expects three employees and gets three per company.
-      return { axis: 'business', unit: 'member in each company', label: 'Additional members per company' };
+      return { axis: 'business', unit: 'user in each company', label: 'Additional users per company' };
+    }
+    // Sold by the pack, and belongs to neither half of the account.
+    if (addon?.migrationGb > 0) {
+      return { axis: null, unit: `${addon.migrationGb} GB of migration`, label: 'Extra migration packs' };
     }
     return null;
   };
@@ -223,7 +232,7 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
   /** Capacity add-ons for an axis this cart does not cover are hidden; the rest always show. */
   const visibleAddons = addons.filter((addon) => {
     const capacity = capacityOf(addon);
-    return !capacity || cartAxes[capacity.axis];
+    return !capacity?.axis || cartAxes[capacity.axis];
   });
   const fetchAddons = async () => {
     setLoading(true);
@@ -247,6 +256,8 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
 
   /** The term an add-on opens on: the cheapest one it actually sells. */
   const defaultAddonDuration = (addon) => {
+    // Migration GB is used up, not rented: only ever a one-time purchase.
+    if (addon?.migrationGb > 0) return 'ONE_TIME';
     if (addon?.priceYearly !== null && addon?.priceYearly !== undefined) return 'YEARLY';
     if (addon?.priceOneTime !== null && addon?.priceOneTime !== undefined) return 'ONE_TIME';
     if (addon?.price !== null && addon?.price !== undefined) return 'MONTHLY';
@@ -451,6 +462,7 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
         // (usePermittedCategories) never refetches on its own, so without this
         // the new modules stay invisible until the customer reloads.
         invalidatePermittedCategories();
+        window.dispatchEvent(new Event('docsnx:plan-changed'));
         if (onSuccess) onSuccess();
         return;
       }
@@ -464,6 +476,7 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
         description: `Checkout`,
         order_id: data.orderId,
         handler: async (response) => {
+          setRazorpayOpen(false);
           try {
             const { json: verifyData } = await apiCall('/api/payments/verify', {
               method: 'POST',
@@ -473,6 +486,7 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
             if (verifyData.success) {
               onClose();
               invalidatePermittedCategories();
+              window.dispatchEvent(new Event('docsnx:plan-changed'));
               if (onSuccess) onSuccess();
             } else {
               toast.error(verifyData.error || 'Payment verification failed.');
@@ -484,6 +498,7 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
         },
         modal: {
           ondismiss: () => {
+            setRazorpayOpen(false);
             setProcessing(false);
           },
         },
@@ -499,9 +514,11 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
         toast.error(`Payment failed: ${response.error?.description || 'Unknown error'}`);
         setProcessing(false);
       });
+      setRazorpayOpen(true);
       rzp.open();
     } catch (err) {
       toast.error('An unexpected error occurred.');
+      setRazorpayOpen(false);
       setProcessing(false);
     }
   };
@@ -511,7 +528,7 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
   const finalPrice = Math.max(0, subtotal - amountSaved);
 
   return (
-    <Dialog open={isOpen} onOpenChange={(open) => !processing && onClose()}>
+    <Dialog open={isOpen && !razorpayOpen} onOpenChange={(open) => !processing && onClose()}>
       <DialogContent className="sm:max-w-lg bg-card border-border/50 shadow-glass">
         <DialogHeader>
           <div className="flex items-center justify-between pr-4">
@@ -731,8 +748,8 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
                             value={duration}
                             onChange={(e) => handleDurationChange(addon.id, e.target.value)}
                           >
-                            {addon.price !== null && addon.price !== undefined && addon.price !== "" && <option value="MONTHLY">Monthly</option>}
-                            {addon.priceYearly !== null && addon.priceYearly !== undefined && addon.priceYearly !== "" && <option value="YEARLY">Yearly</option>}
+                            {!(addon.migrationGb > 0) && addon.price !== null && addon.price !== undefined && addon.price !== "" && <option value="MONTHLY">Monthly</option>}
+                            {!(addon.migrationGb > 0) && addon.priceYearly !== null && addon.priceYearly !== undefined && addon.priceYearly !== "" && <option value="YEARLY">Yearly</option>}
                             {addon.priceOneTime !== null && addon.priceOneTime !== undefined && addon.priceOneTime !== "" && <option value="ONE_TIME">One Time</option>}
                           </select>
                           <span className="text-sm font-bold">

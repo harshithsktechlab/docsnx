@@ -38,16 +38,14 @@ export async function clientLogin(identifier: string, password: string): Promise
           error: data.error,
         };
       }
-      if (data.accountErased) {
-        // 410: the account existed and was erased. The page shows the date
-        // and a way to start over instead of a "check your password" toast.
-        return {
-          success: false,
-          accountErased: true,
-          erasedAt: data.erasedAt,
-          role: data.role,
-          error: data.error,
-        };
+      if (data.requireActivation) {
+        // An invited member who has not chosen a password yet (0071).
+        return { success: false, requireActivation: true, error: data.error };
+      }
+      if (data.accountNotFound) {
+        // 404: no such account (never registered, or deleted). The page shows
+        // a sign-up link instead of a "check your password" toast.
+        return { success: false, accountNotFound: true, error: data.error };
       }
       return { success: false, error: data.error || 'Login failed', reference: data.reference };
     }
@@ -63,7 +61,10 @@ export interface RegisterInput {
   password: string;
   phoneNumber?: string | null;
   consentDataProcessing?: boolean;
-  /** 'personal' | 'business' | 'both'. Omitted means personal. */
+  /**
+   * 'personal' | 'business' | 'both'. Omitted means personal — and the signup
+   * form omits it: the plan bought in /billing decides the account type.
+   */
   accountType?: string;
   /**
    * Not asked at signup any more — the onboarding wizard names the workspace.
@@ -256,4 +257,47 @@ export function clientCan(
   if (action === 'delete') return !!perm.canDelete;
   if (action === 'share') return !!perm.canShare;
   return false;
+}
+
+/** One POST whose refusal body (flags included) is the answer, as for register. */
+async function postForAnswer(url: string, body: unknown, failure: string): Promise<any> {
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) return { ...data, success: false, error: data.error || failure };
+    return data;
+  } catch (error) {
+    return { success: false, error: error instanceof Error ? error.message : failure };
+  }
+}
+
+/**
+ * An invited person signing up: prove the contact they were invited on. The
+ * answer carries a claim token and who added them to which workspace.
+ */
+export function clientVerifyInvite(input: {
+  email: string;
+  phoneNumber: string;
+  emailOtp?: string;
+  phoneOtp?: string;
+}): Promise<any> {
+  return postForAnswer('/api/auth/register/invite/verify', input, 'Could not check that code.');
+}
+
+/** Carry out their choice: that workspace, or an account of their own first. */
+export function clientCompleteInvite(input: {
+  token: string;
+  choice: 'workspace' | 'own';
+  seatId?: string;
+  name: string;
+  email: string;
+  phoneNumber: string;
+  password: string;
+  consentDataProcessing: boolean;
+}): Promise<any> {
+  return postForAnswer('/api/auth/register/invite/complete', input, 'Could not finish signing you up.');
 }

@@ -31,20 +31,34 @@ import {
   validateRecord,
 } from '@/lib/records/fieldValidation';
 import { LINKED_CARDS_KEY, normaliseLinkedCards } from '@/lib/records/linkedCards';
-import { readRecordRequest, holderFrom } from '@/lib/recordRequest';
+import { COVERED_MEMBERS_KEY, normaliseCoveredMembers } from '@/lib/records/coveredMembers';
+import { readRecordRequest, holderFrom, holderIdsFrom } from '@/lib/recordRequest';
 import {
   isAcceptedUpload, isWithinUploadSize, uploadSizeError, uploadTypeError,
 } from '@/lib/records/uploadTypes';
 import { refreshUploadLimit } from '@/lib/records/uploadLimitLoader';
+import { customSubcategoryError, readCustomSubcategory } from '@/lib/records/customSubcategory';
 
 export interface CategoryFormBody {
   /** The record's name. Empty only when `fieldErrors` already says so. */
   title: string;
+  /**
+   * The member's label under Others (0068); `undefined` when not sent.
+   * `createRecord` drops it for any category that is not a catch-all.
+   */
+  customSubcategory: string | null | undefined;
   /** Taxonomy keys the category declares, blanks dropped. */
   record: Record<string, unknown>;
   /** `undefined` means the form sent no holder at all — a bug in the form. */
   holderId: string | null | undefined;
+  /** Every member, when the form's picker allowed several (drizzle/0066). */
+  holderIds: string[] | undefined;
   file: File | null;
+  /**
+   * tenant_ai_usages row ids from the autofill read that filled this form, as
+   * sent by the browser. A hint for src/lib/aiUsageLink.ts, never trusted.
+   */
+  aiUsageIds: unknown;
   /**
    * The caller answered the duplicate prompt with "keep the new one". It means
    * "update the record this duplicates", NOT "save a second copy" — forking is
@@ -67,6 +81,13 @@ export interface CategoryFormBody {
   fieldErrors: Record<string, string>;
   /** `userId` as posted, for routes that let an admin file on someone's behalf. */
   ownerId: string | null;
+  /**
+   * Words the AI read off the attached document (autofill's `searchText`), for
+   * the keyword index. Not a field — the spec allowlist above never sees it —
+   * and never stored: the vault hashes it into tokens. Only honoured alongside
+   * a file, since it describes that file.
+   */
+  contentText: string | null;
 }
 
 /**
@@ -118,6 +139,12 @@ export function buildTaxonomyRecord(
   if (cards) record[LINKED_CARDS_KEY] = cards;
   else delete record[LINKED_CARDS_KEY];
 
+  // The insured members, tidied the same way: blank rows go, and a list with
+  // nothing left in it is no field at all.
+  const members = normaliseCoveredMembers(fields[COVERED_MEMBERS_KEY]);
+  if (members) record[COVERED_MEMBERS_KEY] = members;
+  else delete record[COVERED_MEMBERS_KEY];
+
   /**
    * ── THE ALLOWLIST IS THE WHOLE SPEC; WHAT IS JUDGED IS NOT ────────────────
    *
@@ -133,7 +160,9 @@ export function buildTaxonomyRecord(
    * the browser passed the record and the route answered 400 on a field that
    * was nowhere on screen. One list now, in fieldValidation.ts, read by both.
    */
-  return { record, fieldErrors: validateRecord(formFields(specs), record) };
+  // `record` as the existing values: a catch-all field it carries is one the
+  // form rendered (see `formFields`), so it is judged like any other.
+  return { record, fieldErrors: validateRecord(formFields(specs, record), record) };
 }
 
 export async function readCategoryFormBody(
@@ -151,7 +180,13 @@ export async function readCategoryFormBody(
   // field at all, which for this page is a bug in the form, not a record that
   // belongs to nobody.
   const holderId = holderFrom(fields);
-  if (holderId === undefined) {
+  let holderIds: string[] | undefined;
+  try {
+    holderIds = holderIdsFrom(fields);
+  } catch {
+    fieldErrors.holderId = 'Choose who this record belongs to';
+  }
+  if (holderId === undefined && holderIds === undefined) {
     fieldErrors.holderId = 'Choose who this record belongs to';
   }
 
@@ -159,6 +194,10 @@ export async function readCategoryFormBody(
   if (!title) {
     fieldErrors.document_title = fieldErrors.document_title ?? 'Give this record a title';
   }
+
+  const customSubcategory = readCustomSubcategory(fields.customSubcategory);
+  const labelError = customSubcategoryError(customSubcategory);
+  if (labelError) fieldErrors.customSubcategory = labelError;
 
   // A refused type is a field error rather than a bare 400 so it lands on the
   // file control instead of arriving as a banner with no obvious cause.
@@ -173,13 +212,19 @@ export async function readCategoryFormBody(
 
   return {
     title,
+    customSubcategory,
     record,
     holderId,
+    holderIds,
     file,
+    aiUsageIds: fields.aiUsageIds,
     overwrite: fields.forceSave === 'true' || fields.forceSave === true,
     keepBoth: fields.keepBoth === 'true' || fields.keepBoth === true,
     splitPages: fields.splitPages === 'true' || fields.splitPages === true,
     fieldErrors,
     ownerId: typeof fields.userId === 'string' ? fields.userId : null,
+    contentText: file && typeof fields.searchText === 'string'
+      ? fields.searchText.slice(0, 20_000)
+      : null,
   };
 }

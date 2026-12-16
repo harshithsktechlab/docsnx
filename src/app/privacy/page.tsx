@@ -1,9 +1,7 @@
 import React from 'react';
 import Link from 'next/link';
-import Image from 'next/image';
 import PageContainer from '@/app/components/PageContainer';
-import LandingNav from '@/app/components/LandingNav';
-import { APP_MARK, APP_NAME, APP_LEGAL_ENTITY } from '@/lib/brand';
+import { PRIVACY_EMAIL } from '@/lib/consent';
 
 /**
  * ╔══════════════════════════════════════════════════════════════════════════╗
@@ -24,9 +22,11 @@ import { APP_MARK, APP_NAME, APP_LEGAL_ENTITY } from '@/lib/brand';
  *   here is that promise, in the route's own words (no backup, one retained
  *   name/phone/email row per member).
  *
- * This is a public page (Shell.js PUBLIC_PATHS), so it owns its viewport and
- * brings its own nav and footer. The typography plugin is not installed —
- * `prose` does nothing here — hence the small helpers below.
+ * This is a public page (Shell.js PUBLIC_PATHS), so it owns its viewport. It
+ * shows the document and nothing else — no site nav, no footer: it is opened
+ * from consent forms and from inside the app, where "Log in" and "Get Started"
+ * make no sense. The typography plugin is not installed — `prose` does nothing
+ * here — hence the small helpers below.
  */
 
 export const metadata = {
@@ -34,8 +34,7 @@ export const metadata = {
   description: 'How HSK Tech Lab Pvt. Ltd. collects, uses and protects information on DocsNX.',
 };
 
-const LAST_UPDATED = 'September 2026';
-const PRIVACY_EMAIL = 'info@hsktechlab.com';
+const LAST_UPDATED = 'December 2026';
 
 /* ── typography helpers ─────────────────────────────────────────────────── */
 
@@ -60,7 +59,7 @@ function Mail() {
 
 function Section({ id, title, children }: { id: string; title: string; children: React.ReactNode }) {
   return (
-    <section id={id} className="scroll-mt-28">
+    <section id={id} className="scroll-mt-6">
       <h2 className="text-2xl font-bold tracking-tight mt-10 mb-3">{title}</h2>
       {children}
     </section>
@@ -135,9 +134,7 @@ const SECTIONS: Array<[string, string]> = [
 export default function PrivacyPolicy() {
   return (
     <div className="min-h-screen bg-background text-foreground">
-      <LandingNav />
-
-      <main className="pt-28 pb-20 px-4 sm:px-6 lg:px-8">
+      <main className="px-4 py-10 sm:px-6 lg:px-8">
         <PageContainer width="narrow" className="space-y-8">
           <header className="space-y-3">
             <h1 className="text-4xl font-extrabold tracking-tight">Privacy Policy</h1>
@@ -323,6 +320,20 @@ export default function PrivacyPolicy() {
                 DocsNX does not use Google user data to develop, improve, or train generalized artificial intelligence (AI) or machine learning (ML) models.
               </P>
               <P>Data obtained through Google APIs is used solely to provide user-requested functionality within the DocsNX platform.</P>
+              <P>
+                <strong>Email attachment sync (Gmail and Outlook).</strong> If you choose to connect a Gmail or Outlook mailbox, DocsNX reads only the
+                subject line, the sender&rsquo;s email address and the names, types and sizes of attachments. DocsNX does not read the text of your
+                messages. An attachment is downloaded only after you select it and confirm, and is then handled like any document you upload yourself.
+                Only the sender, subject and attachment name are kept, to show you the review list; they are removed when you disconnect the mailbox
+                and are otherwise deleted after 90 days once handled.
+              </P>
+              <P>
+                Mailbox access is requested through Google&rsquo;s <em>Gmail read-only</em> permission and Microsoft&rsquo;s <em>Mail.Read</em> permission, which
+                are the narrowest permissions those providers offer that allow attachments to be downloaded. DocsNX limits itself to the use described above.
+                Email data is never sold, used for advertising, or used to train AI or machine-learning models, and is not read by DocsNX staff. Documents
+                you approve are processed by DocsNX&rsquo;s document-reading service solely to categorise them for you. You can disconnect at any time from
+                your Profile.
+              </P>
             </Section>
 
             <Section id="s7" title="7. Document Storage and Technical Processing">
@@ -669,27 +680,6 @@ export default function PrivacyPolicy() {
           </article>
         </PageContainer>
       </main>
-
-      <footer className="bg-card border-t border-border py-12">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
-          <Link href="/" aria-label="DocsNX home" className="inline-block mb-6 rounded-xl leading-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
-            <Image
-              src={APP_MARK}
-              alt={APP_NAME}
-              width={64}
-              height={64}
-              className="mx-auto object-contain w-auto h-auto opacity-50 hover:opacity-100 transition-opacity rounded-xl border border-border/50 p-2 bg-background/50 shadow-sm"
-            />
-          </Link>
-          <div className="flex justify-center gap-6 mb-4 text-sm font-medium text-muted-foreground">
-            <Link href="/privacy" className="hover:text-primary transition-colors">Privacy Policy</Link>
-            <Link href="/terms" className="hover:text-primary transition-colors">Terms of Service</Link>
-          </div>
-          <p className="text-sm text-muted-foreground">
-            &copy; {new Date().getFullYear()} {APP_LEGAL_ENTITY}. All rights reserved.
-          </p>
-        </div>
-      </footer>
     </div>
   );
 }

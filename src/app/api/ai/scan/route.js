@@ -4,10 +4,17 @@ import { requireActivePlan } from '@/lib/planGate';
 import { canAnyInScope, permittedCategories } from '@/lib/records/handler';
 import { resolveUtilityCompany } from '@/lib/records/companyScope';
 import { isBusinessModule } from '@/lib/documentCategories';
-import { processUpload, sweepStaleScanDirs } from '@/lib/documentProcessor';
+import { sourceKeyOf } from '@/lib/clientCategories';
+import {
+  OWNER_PROMPT_TASK, OWNER_SCHEMA_LINES, applyScanOwners, individualClientStanza,
+  individualSourceKeys, loadScanOwnerContext,
+} from '@/lib/clients/scanOwners';
+import { PdfPasswordError, processUpload, sweepStaleScanDirs } from '@/lib/documentProcessor';
 import { scanMultipleFiles } from '@/lib/ai';
+import { splitMixedSingleDocuments, keepEachPdfWhole } from '@/lib/records/scanGrouping';
 import { AI_ERROR_MESSAGES, AI_ERROR_CODES } from '@/lib/aiKeyManager';
 import fs from 'fs';
+import { randomUUID } from 'crypto';
 import path from 'path';
 import { driveReauthResponse } from '@/lib/uploadErrors';
 import { db } from '@/lib/db';
@@ -18,6 +25,7 @@ import { indexMembers, matchHolder, readHolderName } from '@/lib/records/holderM
 import { workspaceMembers } from '@/lib/records/workspaceMembers';
 import { loadCategoryFieldSpec } from '@/lib/records/categorySpec';
 import { MAX_PAGES, runAutofill, UNREADABLE_FILE_MESSAGE } from '@/lib/records/autofillRun';
+import { subCategoryTitle, withoutReadTitle } from '@/lib/records/autoTitle';
 import {
   MAX_SCAN_FILES, MAX_SCAN_PAGES, isAcceptedUpload, isWithinUploadSize,
   scanBatchError, uploadSizeError, uploadTypeError,
@@ -105,7 +113,11 @@ async function attachCategoryIds(records) {
  * Mutates `records` in place; the review UI can override any of it.
  */
 async function attachHolderIds(records, user, companyId = null) {
-  const candidates = (records || []).filter(Boolean);
+  // A client document belongs to its CLIENT, not to a member of the workspace —
+  // the review grid replaces the "Belongs to" picker with the owner picker.
+  const candidates = (records || []).filter(
+    (r) => Boolean(r) && !(r.ownerProposal && r.ownerProposal.owner !== 'own'),
+  );
   if (candidates.length === 0) return;
 
   // id and name only. A scan response is not a place any other user column
@@ -193,7 +205,7 @@ async function attachHolderIds(records, user, companyId = null) {
  */
 const PASS_2_CONCURRENCY = 6;
 
-async function attachCategoryFields(records, aiFiles, user, companyId = null) {
+async function attachCategoryFields(records, aiFiles, user, companyId = null, batchId = null) {
   const targets = (records || []).filter(
     (r) => r?.extractedData?.moduleKey
       && r.extractedData?.documentKey
@@ -236,18 +248,22 @@ async function attachCategoryFields(records, aiFiles, user, companyId = null) {
         const spec = await specFor(categoryKey);
         const result = await runAutofill({
           aiFiles: pages, categoryKey, spec, tenantId: user.tenantId, userId: user.id, companyId,
+          usageContext: {
+            batchId,
+            fileCount: new Set(pages.map((p) => p.originalName || p.fileName)).size,
+          },
         });
-        rec.extractedData.fields = result.fields;
-
-        // `document_title` is a field of EVERY category spec (BASELINE_LEADING)
-        // and is mandatory, but it names the document rather than being printed
-        // on it, so a read often leaves it blank. Pass 1 proposed a clean name
-        // for exactly this: without seeding it, every scanned record would open
-        // the review grid already failing its own required-field check.
-        if (!rec.extractedData.fields.document_title) {
-          const proposed = rec.extractedData.name || rec.title || '';
-          if (proposed) rec.extractedData.fields.document_title = proposed;
-        }
+        // The usage row this read wrote. Round-trips on the record through the
+        // review grid to /api/ai/scan/save, which links it to the record the
+        // member actually keeps — see src/lib/aiUsageLink.ts.
+        if (result.usageId) rec.aiUsageIds = [result.usageId];
+        // Without the read's `document_title`: it copies the heading printed at
+        // the top of the page ("INCOME TAX DEPARTMENT"). Named below instead.
+        rec.extractedData.fields = withoutReadTitle(result.fields);
+        // Words read off the document for the keyword index. Round-trips
+        // through the review grid inside `extractedData` and is hashed by the
+        // vault at save; no text of it is kept.
+        if (result.searchText) rec.extractedData.searchText = result.searchText;
 
         // The extract pass looked at the field the category DECLARES for the
         // holder; pass 1 answered a generic instruction. So it fills a gap pass
@@ -256,6 +272,23 @@ async function attachCategoryFields(records, aiFiles, user, companyId = null) {
         // so `attachHolderIds` below does the matching, in the one place that
         // knows the rules. Which is why this pass runs BEFORE it.
         if (!rec.holderName && result.holderName) rec.holderName = result.holderName;
+
+        // `document_title` is a field of EVERY category spec (BASELINE_LEADING)
+        // and is mandatory, so every scanned record is named here or it opens
+        // the review grid already failing its own required-field check. Its
+        // sub-category and holder — "PAN Card - Ravi Kumar" — after the holder
+        // gap above is filled; pass 1's name only when the category has none.
+        // `rec.title` too, so the grid shows the same name. The reviewer's edit
+        // in the grid still wins at save.
+        // With the read's distinguishing detail — "HDFC Bank Oct 2025" — kept on
+        // the record too, so the review grid can re-name it after a re-file.
+        if (result.titleDetail) rec.extractedData.titleDetail = result.titleDetail;
+        const named = subCategoryTitle(rec.extractedData.categoryName, rec.holderName, result.titleDetail)
+          || rec.extractedData.name || rec.title || '';
+        if (named) {
+          rec.extractedData.fields.document_title = named;
+          rec.title = named;
+        }
       } catch (e) {
         // Logged, not thrown: see NON-FATAL above.
         console.error(`[AI] Field pass failed for ${categoryLabel(categoryKey)}:`, e?.message || e);
@@ -322,7 +355,9 @@ export async function POST(req) {
      * is writable.
      */
     const allowed = companyId
-      ? (await permittedCategories(user, 'add')).some((k) => isBusinessModule(k.moduleKey))
+      // `includeClient`: a member granted only Client Documents may still scan —
+      // the per-record check on save asks about the exact category either way.
+      ? (await permittedCategories(user, 'add', { includeClient: true })).some((k) => isBusinessModule(k.moduleKey))
       : await canAnyInScope(user, 'documents', 'add');
     if (!allowed) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
@@ -383,10 +418,28 @@ export async function POST(req) {
     const aiFiles = [];
     /** Files that held nothing any model could read, named for the reply. */
     const unreadableFiles = [];
+    /**
+     * PDFs that need a password this batch has no way to supply. They are LEFT
+     * OUT, not allowed to fail the scan: one locked bank statement used to turn
+     * a batch of fifteen into a generic "unexpected AI processing error" and
+     * lose the other fourteen. Named in the reply so the page can say which, and
+     * so the email import can move them to "add manually". The single-file upload
+     * form already asks for the password; Power Scan has no field for one.
+     */
+    const lockedFiles = [];
 
     for (const file of files) {
       // 1. Process upload (splits PDFs to page JPEGs, compresses images, extracts text from docs)
-      const pages = await processUpload(file);
+      let pages;
+      try {
+        pages = await processUpload(file);
+      } catch (e) {
+        if (e instanceof PdfPasswordError) {
+          lockedFiles.push(file.name);
+          continue;
+        }
+        throw e;
+      }
 
       // A file with nothing readable in it — a .docx of scans on a host without
       // LibreOffice, a TIFF that would not render. Its pages are skipped below;
@@ -434,7 +487,11 @@ export async function POST(req) {
           mimeType: page.mimeType,
           originalName: page.originalName,
           pageNumber: page.pageNumber,
-          totalPages: page.totalPages
+          totalPages: page.totalPages,
+          // Which upload this page belongs to, and — for a PDF — the original,
+          // so the review grid shows one document and the save stores it whole.
+          sourceId: page.sourceId,
+          sourcePath: page.sourcePath,
         });
 
         // If the document processor extracted text (doc, docx, xls, xlsx, txt, csv, etc.),
@@ -493,14 +550,75 @@ export async function POST(req) {
 
     if (aiFiles.length === 0) {
       return NextResponse.json({
-        error: unreadableFiles.length > 0
-          ? `${unreadableFiles.join(', ')}: ${UNREADABLE_FILE_MESSAGE}`
-          : 'No pages extracted successfully',
+        error: lockedFiles.length > 0
+          ? `${lockedFiles.join(', ')}: ${lockedFiles.length === 1 ? 'this PDF is' : 'these PDFs are'} password-protected. `
+            + 'Scanning cannot read a locked PDF — add it from the Document Manager, which asks for the password.'
+          : unreadableFiles.length > 0
+            ? `${unreadableFiles.join(', ')}: ${UNREADABLE_FILE_MESSAGE}`
+            : 'No pages extracted successfully',
+        ...(lockedFiles.length > 0 ? { lockedFiles } : {}),
       }, { status: 400 });
     }
 
     // 3. Scan processed page images using AI (with automatic key rotation)
-    const result = await scanMultipleFiles(aiFiles, user.tenantId, user.id, taxonomy, companyId);
+    // One id for this whole request: stamped on the pass-1 row and every
+    // pass-2 row, so the super admin AI Usage page can show a scan as one batch.
+    const batchId = randomUUID();
+
+    // Client Documents: who the company's clients are and which of their document
+    // types it ticked. `null` for a company with neither — then nothing below
+    // changes, prompt included. See src/lib/clients/scanOwners.ts.
+    const ownerCtx = companyId ? await loadScanOwnerContext(user, companyId) : null;
+    const ownerPrompt = ownerCtx
+      ? {
+        stanza: await individualClientStanza(ownerCtx),
+        taskText: OWNER_PROMPT_TASK,
+        schemaLines: OWNER_SCHEMA_LINES,
+        individualSourceKeys: await individualSourceKeys(ownerCtx),
+      }
+      : null;
+
+    const result = await scanMultipleFiles(aiFiles, user.tenantId, user.id, taxonomy, companyId, {
+      batchId,
+      fileCount: files.length,
+      pageCount: aiFiles.length,
+    }, ownerPrompt);
+
+    // 3b. Check the model's grouping. A single-document category (a PAN card)
+    //     that came back holding pages from more than one uploaded file is split
+    //     by file, and each file is classified again on its own — see
+    //     src/lib/records/scanGrouping.ts. Costs nothing when the grouping is
+    //     right, which is every batch that is not mixed.
+    const scanUsage = { batchId, fileCount: files.length, pageCount: aiFiles.length };
+    // A PDF is one document: reunite its pages before anything else looks at the grouping.
+    result.proposedRecords = await splitMixedSingleDocuments(
+      keepEachPdfWhole(result.proposedRecords || [], aiFiles),
+      aiFiles,
+      async (indices) => {
+        const subset = indices.map((i) => aiFiles[i]);
+        const again = await scanMultipleFiles(subset, user.tenantId, user.id, taxonomy, companyId, {
+          ...scanUsage,
+          fileCount: new Set(subset.map((p) => p.originalName || p.fileName)).size,
+          pageCount: subset.length,
+        }, ownerPrompt);
+        // The sub-call numbers its pages 0..n-1; put them back on the batch's.
+        return (again.proposedRecords || []).map((r) => ({
+          ...r,
+          fileIndices: (r.fileIndices || [])
+            .map((local) => indices[local])
+            .filter((i) => i !== undefined),
+        }));
+      },
+    );
+
+    // 3b-2. One uploaded PDF is ONE document. The per-file re-classification
+    //       above can fragment a PDF again, so this runs after it too.
+    result.proposedRecords = keepEachPdfWhole(result.proposedRecords || [], aiFiles);
+
+    // 3c. Whose is each document? Decides the owner and re-files the record under
+    //     that owner's category BEFORE the category ids and field specs are
+    //     resolved, so those are for the category it will really be saved under.
+    const clientOwners = ownerCtx ? await applyScanOwners(result.proposedRecords, ownerCtx) : null;
 
     // 4. Resolve the AI's master category codes to ids for the review UI.
     await attachCategoryIds(result.proposedRecords);
@@ -509,7 +627,15 @@ export async function POST(req) {
     //    under — the pass that makes the Field Configuration mean something
     //    here. BEFORE the holder match, because it can read a name pass 1
     //    missed and that name deserves the same matching as any other.
-    const fieldSpecs = await attachCategoryFields(result.proposedRecords, aiFiles, user, companyId);
+    const rawSpecs = await attachCategoryFields(result.proposedRecords, aiFiles, user, companyId, batchId);
+    // A client category's form IS its source category's, and the grid looks specs
+    // up by the SOURCE pair (it can only fetch those — the client routes need a
+    // client in the URL). Keyed that way here so both agree.
+    const fieldSpecs = Object.fromEntries(Object.entries(rawSpecs || {}).map(([label, spec]) => {
+      const [moduleKey, ...rest] = label.split('/');
+      const source = sourceKeyOf({ moduleKey, documentKey: rest.join('/') });
+      return [categoryLabel(source), spec];
+    }));
 
     // 6. Resolve the name the OCR read to a member, so "Belongs to"
     //    arrives pre-selected instead of defaulting for every record.
@@ -518,7 +644,13 @@ export async function POST(req) {
     return NextResponse.json({
       success: true,
       files: uploadedFiles,
+      // Present only when some PDF in the batch was locked and so left out.
+      ...(lockedFiles.length > 0 ? { lockedFiles } : {}),
       proposedRecords: result.proposedRecords,
+      // Present only for a company that keeps client documents: the clients the
+      // grid may offer as an owner, the document types ticked for each kind, and
+      // what to call the client categories. See scanOwners.ts.
+      ...(clientOwners ? { clientOwners } : {}),
       /**
        * The field spec of every sub-category this batch landed in, keyed
        * "<moduleKey>/<documentKey>". The review grid renders its inputs from
@@ -553,12 +685,14 @@ export async function POST(req) {
       [AI_ERROR_CODES.NETWORK_ERROR]: 503,
       [AI_ERROR_CODES.NO_KEYS_CONFIGURED]: 500,
       [AI_ERROR_CODES.INSUFFICIENT_CREDITS]: 402,
+      [AI_ERROR_CODES.CREDIT_POOL_EMPTY]: 402,
     }[errorCode] || 500;
 
     return NextResponse.json({
       success: false,
       error: errorMessage,
       errorCode,
+      ...(errorCode === AI_ERROR_CODES.CREDIT_POOL_EMPTY ? { borrowFrom: error?.borrowFrom, required: error?.required, otherBalance: error?.otherBalance } : {}),
     }, { status: httpStatus });
   }
 }

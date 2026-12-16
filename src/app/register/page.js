@@ -18,6 +18,8 @@ import { setFlash } from '@/lib/flashToast';
 import { cn } from '@/lib/utils';
 import { validateRegisterForm, firstInvalidField } from '@/lib/registerFormValidation';
 import { resolveRegisterOutcome } from '@/lib/registerOutcome';
+import InvitedSignup from './InvitedSignup';
+import ConsentCheckbox from '@/app/components/ConsentCheckbox';
 
 /**
  * The same three things every invalid field in this app does — `aria-invalid`,
@@ -76,41 +78,8 @@ const InputField = ({ label, id, icon: Icon, hint, isPassword, error, action, ..
   );
 };
 
-/**
- * The group-level equivalent, for the two answers that are not text inputs —
- * the account type and the consent box. Without it those failed with a toast and
- * nothing on screen, which is the half of this form people reported as "it just
- * does not submit".
- */
-const FieldError = ({ children }) => (
-  children ? <p className="mt-1.5 text-xs font-medium text-danger-text">{children}</p> : null
-);
-
-/**
- * The three account shapes. Wording matters more than it looks: "Both" was the
- * option people misread as "I am not sure", so it now says what it actually is,
- * in the words the price list already uses — the paid tier is called "Combo
- * (Personal + Business)", and someone who came from the pricing page should meet
- * the same name here.
- *
- * The VALUES do not change. 'both' is the tenant's stored `account_type`, read
- * by the register route, `getDefaultPlan`, `planStatus` and the onboarding step
- * list, and already written on every existing tenant.
- */
-const ACCOUNT_TYPES = [
-  { value: 'personal', label: 'Personal', hint: 'My family\u2019s documents' },
-  { value: 'business', label: 'Business', hint: 'My company\u2019s documents' },
-  { value: 'both', label: 'Combo (Personal + Business)', hint: 'Switch between the two' },
-];
-
 export default function RegisterPage() {
   const router = useRouter();
-  /**
-   * Which workspaces this account gets. 'personal' is the default because it is
-   * what every account was before this existed, and because it is the answer
-   * for most people — a household filing its own documents.
-   */
-  const [accountType, setAccountType] = useState('personal');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -143,6 +112,13 @@ export default function RegisterPage() {
   const [signInHref, setSignInHref] = useState('');
 
   const [consentData, setConsentData] = useState(false);
+
+  /**
+   * `{ details, view }` when an admin has already added this person: the form
+   * gives way to the code and choice screens. `details` is what was posted,
+   * kept in memory only.
+   */
+  const [invited, setInvited] = useState(null);
 
   /** Stop marking a field the moment the person starts fixing it. */
   const clearFieldError = (key) => {
@@ -191,7 +167,7 @@ export default function RegisterPage() {
     // the form did not already say. It lives in a .ts module rather than in
     // this file because a page component cannot be imported by a test.
     const errors = validateRegisterForm({
-      name, email, password, confirmPassword, phoneNumber, accountType, consentData,
+      name, email, password, confirmPassword, phoneNumber, consentData,
     });
     if (Object.keys(errors).length > 0) {
       showFieldErrors(errors);
@@ -203,20 +179,22 @@ export default function RegisterPage() {
     setFieldErrors({});
 
     setLoading(true);
-    const res = await clientRegister({
-      name, email, password, phoneNumber, accountType,
+    const details = {
+      name, email, password, phoneNumber,
       consentDataProcessing: consentData,
-      // ── NO tenantName, NO companyName, NO planCode ────────────────────────
-      // All three are asked for after this form now — the workspace name and
-      // the first company in the onboarding wizard, the plan in /billing — and
+      // ── NO accountType, NO tenantName, NO companyName, NO planCode ────────
+      // All four are asked for after this form now — the account type and the
+      // plan in /billing (the plan bought decides the account type), the
+      // workspace name and the first company in the onboarding wizard — and
       // the route is written to expect their absence: it derives a workspace
-      // name from `name` (src/lib/workspaceName.ts) and provisions the default
-      // plan for `accountType`. Sending them from here again would make this
-      // form the authority on three answers it no longer asks for.
-    });
+      // name from `name` (src/lib/workspaceName.ts) and creates the account as
+      // 'personal' with no plan. Sending them from here again would make this
+      // form the authority on answers it no longer asks for.
+    };
+    const res = await clientRegister(details);
     setLoading(false);
 
-    // ── WHICH OF THE FIVE ANSWERS THIS IS ───────────────────────────────────
+    // ── WHICH OF THE SIX ANSWERS THIS IS ────────────────────────────────────
     // The route distinguishes a finished account from a sign-up still waiting
     // on its codes from an outright failure, and only some of those have
     // anywhere to send the person. That decision — including the /verify-email
@@ -224,6 +202,12 @@ export default function RegisterPage() {
     // it can be held to account in a test; this file's JSX puts it out of
     // Vitest's reach. Everything below is only the doing.
     const outcome = resolveRegisterOutcome(res, email);
+
+    // Already added by an admin: nothing is navigating and nothing was refused.
+    if (outcome.kind === 'invited') {
+      setInvited({ details, view: outcome.view });
+      return;
+    }
 
     // Handed to the destination rather than raised here: it is read on that
     // screen either way — this page is gone a frame later — and firing it here
@@ -237,7 +221,7 @@ export default function RegisterPage() {
 
     // ── A REFUSAL ANSWERED WHERE IT HAPPENED ────────────────────────────────
     // This branch used to push to /login, which threw away the name, the
-    // number, the password, the account type and the consent tick on the way
+    // number, the password and the consent tick on the way
     // out — a brutal answer to a mistyped address. It stays here now: the
     // route already names the field at fault, and `signInHref` is the way out
     // for someone who really does have an account.
@@ -301,6 +285,16 @@ export default function RegisterPage() {
 
 
 
+            {invited ? (
+              <InvitedSignup
+                details={invited.details}
+                initialView={invited.view}
+                onBack={(reason) => {
+                  setInvited(null);
+                  if (reason) toast.error(reason, { id: 'register-failed' });
+                }}
+              />
+            ) : (
             <form onSubmit={handleSubmit} className="flex flex-col gap-6">
               {/*
                 No section headings any more. There were five — Workspace
@@ -339,7 +333,6 @@ export default function RegisterPage() {
                   <PhoneInput
                     id="phoneNumber"
                     label="Phone Number *"
-                    required
                     value={phoneNumber}
                     onChange={handlePhoneChange}
                     disabled={loading}
@@ -355,6 +348,21 @@ export default function RegisterPage() {
                     <p className="mt-1.5 text-xs font-medium text-danger-text">{signInLink}</p>
                   ) : null}
                 </div>
+                {/*
+                  Shown for EVERY "already has an account" refusal and worded for
+                  nobody in particular: someone who was only added to another
+                  workspace is refused here too, and would otherwise be left with
+                  "Sign in instead" and no hint that their own account is opened
+                  from inside. Saying "you were added to a workspace" would tell
+                  the caller whose contacts these are, so it does not.
+                */}
+                {signInHref ? (
+                  <p className="sm:col-span-2 text-xs text-muted-foreground">
+                    Already have an account, or were you added to someone else&apos;s workspace?
+                    Sign in with the password you already use, then choose <strong>Open my own
+                    account</strong> from the account menu to start your own.
+                  </p>
+                ) : null}
                 {/*
                   Side by side deliberately: the second box is only useful while
                   the first one is still in view, and a confirmation a row below
@@ -395,76 +403,17 @@ export default function RegisterPage() {
               </div>
 
               {/*
-                Asked at signup rather than later because it decides the shape
-                of the whole account: which taxonomy the nav renders, whether
-                onboarding demands a company, and whether the workspace switcher
-                exists at all. Changeable afterwards in Settings, so this is not
-                a one-way door.
-
-                The company itself is NOT asked for here — the wizard's
-                Companies step collects it, and /api/onboarding/complete refuses
-                to finish a business account without one.
+                One consent, and still compulsory — an unticked box refuses the
+                registration here and again at the route. The second box that
+                used to sit beside it asked separately about third-party AI
+                processing; it and its column are gone (0060), because nothing
+                in the product ever read the answer.
               */}
-              <div>
-                <label className="mb-2 block text-sm font-medium">
-                  What will you use DocsNX for? *
-                </label>
-                <div id="accountType" className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                  {ACCOUNT_TYPES.map((option) => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      disabled={loading}
-                      onClick={() => {
-                        setAccountType(option.value);
-                        clearFieldError('accountType');
-                      }}
-                      aria-pressed={accountType === option.value}
-                      className={cn(
-                        'rounded-lg border p-3 text-left transition-colors disabled:opacity-50',
-                        accountType === option.value
-                          ? 'border-primary bg-primary/10 ring-1 ring-primary'
-                          : 'border-border hover:border-primary/50',
-                        fieldErrors.accountType && accountType !== option.value && 'border-danger-border',
-                      )}
-                    >
-                      <span className="block text-sm font-semibold">{option.label}</span>
-                      <span className="mt-0.5 block text-xs text-muted-foreground">
-                        {option.hint}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-                <FieldError>{fieldErrors.accountType}</FieldError>
-              </div>
-
-              {/*
-                One consent, unchanged in wording, and still compulsory — an
-                unticked box refuses the registration here and again at the
-                route. The second box that used to sit beside it asked
-                separately about third-party AI processing; it and its column
-                are gone (0060), because nothing in the product ever read the
-                answer.
-              */}
-              <div className="flex flex-col gap-1">
-                <div className="flex items-start gap-3">
-                  <input
-                    type="checkbox"
-                    id="consentData"
-                    checked={consentData}
-                    onChange={(e) => { setConsentData(e.target.checked); clearFieldError('consentData'); }}
-                    aria-invalid={Boolean(fieldErrors.consentData)}
-                    className={cn(
-                      'mt-1 w-4 h-4 text-primary border-border rounded focus:ring-primary',
-                      fieldErrors.consentData && 'border-danger-border ring-1 ring-danger-border',
-                    )}
-                  />
-                  <label htmlFor="consentData" className="text-sm text-muted-foreground leading-snug cursor-pointer">
-                    I consent to the collection, processing, and storage of my personal and sensitive data as outlined in the <a href="/privacy" target="_blank" className="text-primary hover:underline">Privacy Policy</a> and <a href="/terms" target="_blank" className="text-primary hover:underline">Terms of Service</a>, in compliance with the DPDPA 2023.
-                  </label>
-                </div>
-                <FieldError>{fieldErrors.consentData}</FieldError>
-              </div>
+              <ConsentCheckbox
+                checked={consentData}
+                onChange={(checked) => { setConsentData(checked); clearFieldError('consentData'); }}
+                error={fieldErrors.consentData}
+              />
 
               <Button type="submit" disabled={loading} className="w-full h-11 text-base">
                 {loading ? (
@@ -474,6 +423,7 @@ export default function RegisterPage() {
                 )}
               </Button>
             </form>
+            )}
           </CardContent>
         </Card>
       </div>

@@ -40,7 +40,7 @@ const { toTaxonomyRecordFromFields, REMINDER_FIELD_KEYS } = await import('@/lib/
 const {
   DOCUMENT_CATEGORY_FIELD_SPECS, encryptedFieldsFor, fieldsFor,
 } = await import('@/lib/documentCategoryFields');
-const { DOCUMENT_CATEGORY_SEED } = await import('@/lib/documentCategories');
+const { DOCUMENT_CATEGORY_SEED, isModuleOther } = await import('@/lib/documentCategories');
 const { NAV_MODULES, TENANT_SPECIFIC_PATHS, subCategoryPath } = await import('@/lib/moduleRegistry');
 
 const req = new Request('http://localhost/api/modules/identity/pan_card');
@@ -268,12 +268,23 @@ describe('mandatory fields', () => {
   });
 
   it('asks for something beyond the title in every real category', () => {
-    // `other/uncategorized` is the exception and must stay one: it holds scans
-    // whose module could not be identified, so demanding a specific field of it
-    // would block the very records that most need somewhere to land.
-    const bare = DOCUMENT_CATEGORY_SEED.filter((row) =>
-      !fieldsFor(row).some((f) => f.isRequired && f.fieldKey !== 'document_title'));
-    expect(bare.map((r) => `${r.moduleKey}/${r.documentKey}`)).toEqual(['other/uncategorized']);
+    // The two catch-alls are the exception and must stay so: they hold scans
+    // whose module could not be identified, so demanding a specific field of
+    // them would block the very records that most need somewhere to land.
+    // Each module's own `other` (0084) is the same holding bin one level down,
+    // and is left out of the count for the same reason.
+    const bare = DOCUMENT_CATEGORY_SEED.filter((row) => !isModuleOther(row)
+      && !fieldsFor(row).some((f) => f.isRequired && f.fieldKey !== 'document_title'));
+    // `biz_hr/resumes_cvs` is a deliberate exception: a CV's date is optional by
+    // request (many have none), and it still carries candidate, designation,
+    // experience and skills fields to search on.
+    //
+    // `bank_investments/demat_trading_documents` is the second, also by request
+    // (2026-12-04): the Demat Account Number is still encrypted but no longer
+    // required, since a statement or contract note does not always print one.
+    // Broker, depository and holdings remain on the form to search on.
+    expect(bare.map((r) => `${r.moduleKey}/${r.documentKey}`))
+      .toEqual(['bank_investments/demat_trading_documents', 'other/uncategorized', 'biz_hr/resumes_cvs', 'biz_other/uncategorized']);
   });
 
   it('requires the deadline on the documents that exist to be renewed', () => {

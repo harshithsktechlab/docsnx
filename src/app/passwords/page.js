@@ -26,6 +26,7 @@ import { clientGetMe } from '@/lib/clientAuth';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { PasswordInput } from '@/components/ui/password-input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -39,6 +40,16 @@ import HolderSelect, { ALL_MEMBERS, holderValue, holderPayload } from '@/app/com
 import PageContainer from '@/app/components/PageContainer';
 import { useWorkspaceApi } from '@/lib/net/useWorkspaceApi';
 
+
+// The URL field is free text (e.g. "gmail"). Only offer "Open URL" when the
+// value is a real link or a domain-like string; otherwise return null.
+function toOpenableUrl(value) {
+  const v = (value || '').trim();
+  if (!v || /\s/.test(v)) return null;
+  if (/^https?:\/\//i.test(v)) return v;
+  if (/^[^/.]+(\.[^/.]+)+(\/.*)?$/.test(v)) return `https://${v}`;
+  return null;
+}
 
 export default function PasswordsPage() {
   // Every request this page makes is scoped to the workspace in the URL:
@@ -350,7 +361,7 @@ export default function PasswordsPage() {
     const fields = [
       { label: 'Title', value: cred.title },
       { label: 'Category', value: cred.category.toUpperCase() },
-      { label: 'Belongs to', value: cred.holder?.name || 'All members' },
+      { label: 'Belongs to', value: cred.holder?.name || 'All users' },
       { label: 'URL', value: cred.url },
       { label: 'Username', value: cred.username },
       { label: 'Password', value: secret }
@@ -511,8 +522,12 @@ export default function PasswordsPage() {
                 <Label htmlFor="url">Website URL</Label>
                 <Input
                   id="url"
-                  type="url"
-                  placeholder="https://accounts.google.com"
+                  type="text"
+                  inputMode="url"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  placeholder="gmail or https://accounts.google.com"
                   value={url}
                   onChange={(e) => setUrl(e.target.value)}
                   disabled={saving}
@@ -536,9 +551,9 @@ export default function PasswordsPage() {
 
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="password">Password *</Label>
-                <Input
+                <PasswordInput
                   id="password"
-                  type="text"
+                  autoComplete="new-password"
                   placeholder="SecretPassword123"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
@@ -706,7 +721,7 @@ export default function PasswordsPage() {
                         {cred.category}
                       </span>
                       <span className="text-xs text-muted-foreground truncate mt-0.5">
-                        {cred.holder?.name || 'All members'}
+                        {cred.holder?.name || 'All users'}
                       </span>
                     </div>
                   </div>
@@ -743,11 +758,11 @@ export default function PasswordsPage() {
                           label: 'Print',
                           onClick: () => handlePrint(cred),
                         },
-                        cred.url && {
+                        toOpenableUrl(cred.url) && {
                           key: 'openurl',
                           icon: <ExternalLink size={12} />,
                           label: 'Open URL',
-                          onClick: () => window.open(cred.url, '_blank', 'noreferrer'),
+                          onClick: () => window.open(toOpenableUrl(cred.url), '_blank', 'noreferrer'),
                         },
                         {
                           key: 'download',
@@ -979,7 +994,11 @@ export default function PasswordsPage() {
                   <Label htmlFor="editUrl">Website URL</Label>
                   <Input
                     id="editUrl"
-                    type="url"
+                    type="text"
+                    inputMode="url"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={editUrl}
                     onChange={(e) => setEditUrl(e.target.value)}
                     disabled={editSaving}
@@ -1007,8 +1026,9 @@ export default function PasswordsPage() {
 
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="editPassword">Password *</Label>
-                  <Input
+                  <PasswordInput
                     id="editPassword"
+                    autoComplete="new-password"
                     value={editPassword}
                     onChange={(e) => setEditPassword(e.target.value)}
                     disabled={editSaving}

@@ -27,9 +27,17 @@ const pool = new pg.Pool({
  */
 const tenantScopedTables = [
   'users',
+  // Profile photos (drizzle/0080). Carries its own tenant_id.
+  'user_avatars',
   'documents',
+  // Which members a document belongs to (drizzle/0066). Carries its own
+  // tenant_id so it takes this simple policy, not the EXISTS shape below.
+  'document_holders',
   'passwords',
   'audit_logs',
+  // Search keyword tracking (drizzle/0087, 0088): what was searched and which
+  // document was opened. Plaintext keywords, so tenant-fenced like audit_logs.
+  'search_keywords',
   'tenant_ai_usages',
   // The AI credit ledger. Append-only and tenant-owned: without a policy one
   // tenant's forgotten predicate would expose another's spending history.
@@ -37,6 +45,19 @@ const tenantScopedTables = [
   'emergency_contacts',
   'todos',
   'notifications',
+  // Email attachment sync (drizzle/0104): a person's mailbox link and the
+  // sender/subject/filename of what it found. Tenant-fenced like notifications.
+  'email_connections',
+  'email_candidates',
+  // Which further workspaces a mailbox saves into (drizzle/0105).
+  'email_connection_shares',
+  // Extra storage drives — OneDrive and per-company drives (drizzle/0106).
+  // Holds encrypted OAuth tokens, so a missing policy would be a credential leak.
+  'storage_connections',
+  'storage_migrations',
+  // Which files a move left on the old drive, for the "delete old data" step (drizzle/0112).
+  'storage_cleanups',
+  'storage_cleanup_files',
   'payments',
   // Vault. These hold wrapped key material and Drive pointers — a missing
   // policy here would let one tenant enumerate another's wrapped keys.
@@ -50,7 +71,14 @@ const tenantScopedTables = [
   // A company's own identity: legal name, CIN, registered address, and the
   // encrypted GST/PAN/TAN. It carries its own tenant_id precisely so it can
   // take this simple policy rather than the EXISTS shape below.
-  'company_profiles'
+  'company_profiles',
+  // The business's CLIENTS (people and companies it keeps documents for) and the
+  // per-company subcategory ticks. A client row holds names and sealed PAN/GST
+  // ciphertext, so a missing policy would let one tenant list another's clients.
+  'clients',
+  'client_subcategory_settings',
+  // Which kinds of client (individual / company / both) a company keeps.
+  'client_type_settings'
 ];
 
 /**
@@ -103,6 +131,12 @@ const userScopedTables = ['permissions', 'company_access'];
  * What protects it instead: nothing selects from it (there is no read API), and
  * `name` / `phone_number` are stored as encryptField() ciphertext. See the
  * comment on `deletedAccounts` in src/db/schema.ts.
+ */
+
+/**
+ * `identities` (drizzle/0081) is deliberately NOT registered above or below: it
+ * has no tenant_id — one person spans tenants — and is read before a tenant is
+ * known. Listing it would make CREATE POLICY fail and roll back every policy.
  */
 
 async function applyRLS() {

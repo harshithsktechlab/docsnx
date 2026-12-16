@@ -22,6 +22,7 @@ import { formatDate } from '@/lib/dateHelper';
 import { toast } from 'sonner';
 import { DEFAULT_GEMINI_MODEL } from '@/lib/aiModels';
 import PageContainer from '@/app/components/PageContainer';
+import CreditMeter from '@/app/components/CreditMeter';
 import { apiCall } from '@/lib/net/apiRequest';
 
 
@@ -395,7 +396,7 @@ export default function TenantsPage() {
               
               <div className="flex flex-col gap-1.5">
                 <Label>Workspace Name *</Label>
-                <Input placeholder="e.g. Sharma Household or Acme Corp" value={formData.name} onChange={e => handleNameChange(e.target.value)} required disabled={saving} />
+                <Input placeholder="e.g. Sharma Personal or Acme Corp" value={formData.name} onChange={e => handleNameChange(e.target.value)} required disabled={saving} />
               </div>
 
               <Separator className="my-1 border-border/40" />
@@ -504,7 +505,7 @@ export default function TenantsPage() {
                       <span className="text-xs font-bold text-foreground">{ta.addon.name}</span>
                       <div className="flex items-center gap-2 mt-1">
                         {ta.addon.aiCredits > 0 && <span className="text-xs text-blue-500 bg-blue-500/10 px-1.5 rounded">+{ta.addon.aiCredits} AI Credits</span>}
-                        {ta.addon.extraMembers > 0 && <span className="text-xs text-amber-500 bg-amber-500/10 px-1.5 rounded">+{ta.addon.extraMembers} Members</span>}
+                        {ta.addon.extraMembers > 0 && <span className="text-xs text-amber-500 bg-amber-500/10 px-1.5 rounded">+{ta.addon.extraMembers} Users</span>}
                       </div>
                     </div>
                   ))}
@@ -708,7 +709,7 @@ export default function TenantsPage() {
                         {/* Members */}
                         <div className="flex flex-col gap-1">
                           <div className="flex justify-between items-center text-2xs font-bold">
-                            <span className="text-muted-foreground">Members</span>
+                            <span className="text-muted-foreground">Users</span>
                             <span className="text-foreground">
                               {counts.users || 0} / {tenant.maxMembers || 1}
                             </span>
@@ -721,13 +722,12 @@ export default function TenantsPage() {
                           </div>
                         </div>
 
-                        {/* AI Credits Balance */}
-                        <div className="flex justify-between items-center text-2xs font-bold mt-1 pt-1 border-t border-border/50">
-                          <span className="text-muted-foreground">AI Credits Bal.</span>
-                          <span className={cn("text-foreground", tenant.aiCreditsBalance <= 0 ? "text-danger-text" : "")}>
-                            {Number(tenant.aiCreditsBalance || 0).toLocaleString()} <span className="text-muted-foreground font-normal">/ {Number(tenant.planAiCredits || 0).toLocaleString()} (Limit)</span>
-                          </span>
-                        </div>
+                        {/* AI Credits — balance with the ledger totals that explain it */}
+                        <CreditMeter
+                          balance={tenant.credits?.balance ?? tenant.aiCreditsBalance}
+                          received={tenant.credits?.granted}
+                          used={tenant.credits?.used}
+                        />
                       </div>
                     </div>
                     {/* Database Records Stats */}
@@ -772,6 +772,7 @@ export default function TenantsPage() {
                         <div className="flex flex-col">
                           <span className="text-xs text-muted-foreground">Calculated Cost</span>
                           <span className="text-sm font-extrabold text-emerald-500">${ai.cost.toFixed(4)}</span>
+                          <span className="text-xs font-bold text-muted-foreground">₹{Number(ai.costInr || 0).toFixed(2)}</span>
                         </div>
                       </div>
                     </div>

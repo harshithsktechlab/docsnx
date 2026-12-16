@@ -22,7 +22,8 @@ import {
   MessageCircle,
   Building2,
   LogIn,
-  LogOut
+  LogOut,
+  Send
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
@@ -32,6 +33,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { useSearchParams } from 'next/navigation';
 import { Label } from '@/components/ui/label';
+import { DateField, isIsoDate, todayIso } from '@/components/ui/date-field';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';  // kept for admin info Alert
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from '@/components/ui/dialog';
@@ -48,9 +50,12 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Skeleton } from '@/components/ui/skeleton';
 import { formatDate } from '@/lib/dateHelper';
 import { isFullyVerified } from '@/lib/verificationChannels';
+import { isBlankPhone } from '@/lib/phone';
 import { PhoneInput } from '@/components/ui/PhoneInput';
+import AddMemberDialog, { inviteSentence } from '@/app/components/AddMemberDialog';
 import { DataTable } from '@/components/ui/data-table';
 import PageContainer from '@/app/components/PageContainer';
+import MemberSeatStats from '@/app/components/MemberSeatStats';
 import { apiCall } from '@/lib/net/apiRequest';
 import { withCompany } from '@/lib/net/useWorkspaceApi';
 import { workspaceMenu } from '@/lib/workspaceNav';
@@ -89,6 +94,8 @@ export default function MembersScreen({ companyId = null }) {
   const searchParams = useSearchParams();
   const [currentUser, setCurrentUser] = useState(null);
   const [users, setUsers] = useState([]);
+  // This workspace's seats — `{ scope, used, limit, remaining }`, or null.
+  const [seats, setSeats] = useState(null);
   const [loading, setLoading] = useState(true);
   const [pagination, setPagination] = useState({ page: 1, totalPages: 1, totalCount: 0 });
 
@@ -135,20 +142,6 @@ export default function MembersScreen({ companyId = null }) {
   const [removing, setRemoving] = useState(false);
   const [togglingSignIn, setTogglingSignIn] = useState(false);
 
-  /**
-   * Which account a newly added member belongs to, and therefore which half of
-   * the taxonomy they are seeded with.
-   *
-   * DERIVED from the workspace, not asked. This was a radio button and a
-   * company checklist inside the Add-member dialog — two controls answering a
-   * question the admin had already answered by being where they are, and the
-   * one way to add somebody to the wrong account.
-   *
-   * The server resolves it independently and does not trust this value: the
-   * company on the request wins, and a `personal` tenant has no business side
-   * to add anyone to whatever a payload says.
-   */
-  const addAccountScope = companyId ? 'business' : 'personal';
   // The companies this admin can reach — the same list the workspace switcher
   // renders. Used to turn the id in the URL into words, and to draw the tab
   // strip; never to decide access, which every route re-proves.
@@ -177,26 +170,15 @@ export default function MembersScreen({ companyId = null }) {
     })),
   ];
 
-  // Default permissions for a new standard user, for the account above.
-  // Source of truth: src/lib/moduleRegistry.js — do NOT edit this list here.
-  const defaultAddPerms = defaultPermissionsFor(addAccountScope);
-
   // Guards the admin-side resend so a double click cannot fire two codes — the
   // second would race the first and the member is told a live code is invalid.
   const [resendingVerification, setResendingVerification] = useState(false);
 
-  // Add User Form State
+  // The Add User dialog owns its own form state (AddMemberDialog).
+  // `addName` only carries a name the deep link / a scan supplied.
   const [addName, setAddName] = useState('');
-  const [addEmail, setAddEmail] = useState('');
-  const [addPassword, setAddPassword] = useState('');
-  const [addPhone, setAddPhone] = useState('');
-  const [addDob, setAddDob] = useState('');
-  const [addAnniversary, setAddAnniversary] = useState('');
-  const [addStep, setAddStep] = useState(1); // 1 = details, 2 = access
-  const [addPermissions, setAddPermissions] = useState(defaultAddPerms);
-  const [addError, setAddError] = useState('');
-  const [adding, setAdding] = useState(false);
-  const [tempPasswordView, setTempPasswordView] = useState('');
+  // Guards "Resend invite" against a double click.
+  const [resendingInvite, setResendingInvite] = useState(false);
 
   // Edit User Form State
   const [editName, setEditName] = useState('');
@@ -215,6 +197,7 @@ export default function MembersScreen({ companyId = null }) {
       const { json } = await apiCall(withCompany(`/api/users${search}`, companyId));
       if (json.success) {
         setUsers(json.users);
+        setSeats(json.seats ?? null);
         if (json.pagination) {
           setPagination(json.pagination);
         }
@@ -258,7 +241,7 @@ export default function MembersScreen({ companyId = null }) {
   /**
    * ── ARRIVING FROM A "BELONGS TO" PICKER ─────────────────────────────────
    *
-   * `<HolderSelect>` opens this page in a new tab as `/users?add=1&close=1`
+   * Older `<HolderSelect>` builds opened this page in a new tab as `/users?add=1&close=1`
    * (plus `&name=` when a scan read a name it could not place) so an admin who
    * finds the person missing from the dropdown can add them without abandoning
    * the half-filled record on the tab they came from.
@@ -282,17 +265,9 @@ export default function MembersScreen({ companyId = null }) {
   // A member selected in one workspace is not in the next one's list. Clearing
   // it is what stops the detail panel showing an Acme employee under the
   // household's heading after a switch.
-  //
-  // The add form's grid goes with it: the two accounts seed different halves of
-  // the taxonomy, so carrying one workspace's ticks into the other would offer
-  // a new member modules that account does not have.
   useEffect(() => {
     setSelectedUser(null);
     setUserCompanyIds([]);
-    setAddPermissions(defaultPermissionsFor(companyId ? 'business' : 'personal'));
-    // `defaultAddPerms` is derived from `companyId` and would re-run this on
-    // every render if it were the dependency — the id itself is the fact.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [companyId]);
 
 
@@ -395,81 +370,6 @@ export default function MembersScreen({ companyId = null }) {
     }
   };
 
-  const handleCreateUser = async (e) => {
-    e.preventDefault();
-    // Mobile, not email. The number is this member's login identity and the
-    // only channel their verification code goes to; the address is optional and
-    // is never verified. See src/lib/userContactValidation.ts.
-    if (!addName || !addPhone || !addPassword) {
-      toast.error('Please fill in Name, Mobile Number and Password.');
-      return;
-    }
-    // Only step 2 creates. A submit from step 1 (Enter in a field, or any
-    // stray submit) means "next", never "create with default access".
-    if (addStep !== 2) {
-      setAddStep(2);
-      return;
-    }
-    setAdding(true);
-    setAddError('');
-    try {
-      const { json } = await apiCall(withCompany('/api/users', companyId), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-        name: addName,
-        // null, not '': the column is nullable and its unique index treats
-        // NULLs as non-colliding, but two empty strings would be duplicates.
-        email: addEmail || null,
-        password: addPassword,
-        phoneNumber: addPhone,
-        // Always STANDARD: the role picker is gone, because a member
-        // is never anything else. See the Add dialog for the reasoning.
-        role: 'STANDARD',
-        permissions: addPermissions,
-        // Which account this member belongs to. Derived from the workspace,
-        // and the workspace also rides on the URL as `?companyId=` — the server
-        // resolves it from there and this field is only the older, weaker way
-        // of saying the same thing. Sending it is the request, not the grant.
-        accountScope: addAccountScope,
-        dob: addDob || null,
-        anniversaryDate: addAnniversary || null
-        })
-      });
-      if (json.success) {
-        toast.success(`Successfully added user: ${addName}`);
-        // The temporary password, HELD here rather than read back off
-        // `addPassword` by the panel below — the reset a few lines down runs in
-        // the same batch, so the panel that exists to show the password was
-        // rendering an empty box.
-        setTempPasswordView(addPassword);
-
-        // Reset
-        setAddName('');
-        setAddEmail('');
-        setAddPassword('');
-        setAddPhone('');
-        setAddDob('');
-        setAddAnniversary('');
-        setAddStep(1);
-        setAddPermissions(defaultAddPerms);
-
-        await fetchUsers();
-      } else {
-        toast.error(json.error || 'Failed to create user');
-      }
-    } catch (err) {
-      // Transport failures are values now, not throws — `apiCall` and
-      // `postUpload` return them. So reaching this catch means a bug in the
-      // block above, and calling that a network error sent people to check
-      // a connection that was working.
-      console.error('[users] handler threw', err);
-      toast.error('Something went wrong adding member. Please try again.');
-    } finally {
-      setAdding(false);
-    }
-  };
-
   /**
    * Re-trigger this member's first-login WhatsApp code.
    *
@@ -517,10 +417,19 @@ export default function MembersScreen({ companyId = null }) {
 
   const handleSaveDetails = async (e) => {
     e.preventDefault();
-    // Same rule as the Add form: an admin must not be able to blank the number
-    // a member signs in with. The API enforces this too — see PUT /api/users/[id].
-    if (!editName || !editPhone) {
-      toast.error('Name and Mobile Number are required.');
+    // Mobile is optional for a member, required for an admin. The API also
+    // refuses to clear both contacts of a member who has access — see
+    // PUT /api/users/[id].
+    if (!editName) {
+      toast.error('Name is required.');
+      return;
+    }
+    if ((editDob && !isIsoDate(editDob)) || (editAnniversary && !isIsoDate(editAnniversary))) {
+      toast.error('Enter dates as DD/MM/YYYY, or leave them blank.');
+      return;
+    }
+    if (editRole !== 'STANDARD' && isBlankPhone(editPhone)) {
+      toast.error('Mobile Number is required for an admin.');
       return;
     }
     setUpdating(true);
@@ -535,7 +444,7 @@ export default function MembersScreen({ companyId = null }) {
         // route reads '' as a deliberate removal and `undefined` as untouched.
         email: editEmail,
         password: editPassword || undefined,
-        phoneNumber: editPhone || null,
+        phoneNumber: isBlankPhone(editPhone) ? null : editPhone,
         role: editRole,
         dob: editDob || null,
         anniversaryDate: editAnniversary || null
@@ -615,7 +524,7 @@ export default function MembersScreen({ companyId = null }) {
       if (json.success) {
         setRemoveRecords(json);
       } else {
-        toast.error(json.error || 'Could not load this member\u2019s records');
+        toast.error(json.error || 'Could not load this user\u2019s records');
       }
     } catch (err) {
       // Transport failures are values now, not throws — `apiCall` and
@@ -660,9 +569,13 @@ export default function MembersScreen({ companyId = null }) {
         toast.error(json.error || 'Could not change sign-in');
         return false;
       }
-      toast.success(enabled
-        ? `${target.name} can sign in again.`
-        : `${target.name} can no longer sign in. They stay in the workspace, and you can keep adding their records.`);
+      if (enabled && json.invite) {
+        toast[json.invite.delivered ? 'success' : 'error'](inviteSentence(target.name, json.invite));
+      } else {
+        toast.success(enabled
+          ? `${target.name} can sign in again.`
+          : `${target.name} can no longer sign in. They stay in the workspace, and you can keep adding their records.`);
+      }
       const signInDisabledAt = enabled ? null : new Date().toISOString();
       setSelectedUser((u) => (u && u.id === target.id ? { ...u, signInDisabledAt } : u));
       await fetchUsers();
@@ -673,6 +586,32 @@ export default function MembersScreen({ companyId = null }) {
       return false;
     } finally {
       setTogglingSignIn(false);
+    }
+  };
+
+  /**
+   * Give access (0071): one click. Sign-in turns on and the member is invited
+   * to set their own password — no temporary password to hand over.
+   */
+  const openGiveAccess = (target) => handleSetSignIn(target, true);
+
+  /** Send a member who has not set up their account their invite again. */
+  const handleResendInvite = async (target) => {
+    if (!target || resendingInvite) return;
+    setResendingInvite(true);
+    try {
+      const { json } = await apiCall(withCompany(`/api/users/${target.id}/invite`, companyId), { method: 'POST' });
+      if (!json.success) {
+        toast.error(json.error || 'Could not send the invite');
+        return;
+      }
+      toast[json.invite?.delivered ? 'success' : 'error'](inviteSentence(target.name, json.invite));
+      await fetchUsers();
+    } catch (err) {
+      console.error('[users] handler threw', err);
+      toast.error('Something went wrong sending the invite. Please try again.');
+    } finally {
+      setResendingInvite(false);
     }
   };
 
@@ -707,7 +646,7 @@ export default function MembersScreen({ companyId = null }) {
         setSelectedUser(null);
         await fetchUsers();
       } else {
-        toast.error(json.error || 'Failed to remove member');
+        toast.error(json.error || 'Failed to remove user');
       }
     } catch (err) {
       // Transport failures are values now, not throws — `apiCall` and
@@ -715,7 +654,7 @@ export default function MembersScreen({ companyId = null }) {
       // block above, and calling that a network error sent people to check
       // a connection that was working.
       console.error('[users] handler threw', err);
-      toast.error('Something went wrong removing member. Please try again.');
+      toast.error('Something went wrong removing user. Please try again.');
     } finally {
       setRemoving(false);
     }
@@ -758,24 +697,27 @@ export default function MembersScreen({ companyId = null }) {
       <div className="flex items-center justify-between gap-4 animate-fade-in">
         <div className="flex flex-col gap-1">
           <h1 className="text-3xl font-extrabold tracking-tight text-foreground">
-            Members &amp; Permissions
+            Users &amp; Permissions
           </h1>
           <p className="text-muted-foreground text-sm">
             {companyId
               ? `${workspaceName || 'This company'} — who works on this company and what they can reach`
-              : 'The household\u2019s members, and what each of them can reach'}
+              : 'The personal account\u2019s users, and what each of them can reach'}
           </p>
         </div>
         <Button
           onClick={() => {
-            const tempPass = Math.random().toString(36).slice(-8) + Math.random().toString(36).slice(-2).toUpperCase() + "!";
-            setAddPassword(tempPass);
+            setAddName('');
             setShowAddModal(true);
           }}
+          // A full workspace would only be refused by POST /api/users after the
+          // form was filled in; say so up front instead.
+          disabled={seats?.remaining === 0}
+          title={seats?.remaining === 0 ? 'No users left to add in this workspace' : undefined}
           className="flex items-center gap-2 h-10 px-4"
         >
           <UserPlus size={16} />
-          <span>Add Member</span>
+          <span>Add User</span>
         </Button>
       </div>
 
@@ -813,6 +755,8 @@ export default function MembersScreen({ companyId = null }) {
           })}
         </div>
       )}
+
+      {!selectedUser && <MemberSeatStats seats={seats} workspaceName={workspaceName} />}
 
       {/*
         ── WHERE THE COMPANY GRAIN IS DECIDED ─────────────────────────────────
@@ -874,7 +818,7 @@ export default function MembersScreen({ companyId = null }) {
               render: (u) => (
                 <div className="flex items-center gap-1.5">
                   <Badge variant={getRoleBadgeVariant(u.role)}>{u.role}</Badge>
-                  {u.signInDisabledAt && <SignInOffBadge />}
+                  {hasNoAccess(u) ? <NoAccessBadge /> : u.signInDisabledAt ? <SignInOffBadge /> : isInvitePending(u) && <InvitedBadge />}
                 </div>
               )
             },
@@ -910,7 +854,7 @@ export default function MembersScreen({ companyId = null }) {
                 </div>
                 <div className="flex items-center gap-2">
                   <Badge variant={getRoleBadgeVariant(u.role)} className="text-xs">{u.role}</Badge>
-                  {u.signInDisabledAt && <SignInOffBadge />}
+                  {hasNoAccess(u) ? <NoAccessBadge /> : u.signInDisabledAt ? <SignInOffBadge /> : isInvitePending(u) && <InvitedBadge />}
                 </div>
               </div>
           )}
@@ -935,7 +879,7 @@ export default function MembersScreen({ companyId = null }) {
                         member was the WhatsApp flag wearing the wrong name — and
                         since 0052 that column means the address and nothing else.
                       */}
-                      {selectedUser.phoneVerified === false && (
+                      {selectedUser.phoneVerified === false && !hasNoAccess(selectedUser) && (
                         <Badge variant="outline" className="text-xs font-normal">Unverified</Badge>
                       )}
                     </span>
@@ -959,7 +903,7 @@ export default function MembersScreen({ companyId = null }) {
                   <div className="mt-1 flex items-center gap-1.5">
                     <span className="text-xs text-muted-foreground">Role:</span>
                     <Badge variant={getRoleBadgeVariant(selectedUser.role)}>{selectedUser.role}</Badge>
-                    {selectedUser.signInDisabledAt && <SignInOffBadge />}
+                    {hasNoAccess(selectedUser) ? <NoAccessBadge /> : selectedUser.signInDisabledAt ? <SignInOffBadge /> : isInvitePending(selectedUser) && <InvitedBadge />}
                   </div>
                 </div>
               </div>
@@ -972,7 +916,19 @@ export default function MembersScreen({ companyId = null }) {
                   the admin who created them to send another one. The member's
                   own Resend button needs a password they may never have used.
                 */}
-                {!isFullyVerified(selectedUser) && (
+                {/* Invited, not set up yet (0071): the invite is what they need again. */}
+                {isInvitePending(selectedUser) && (
+                  <Button
+                    onClick={() => handleResendInvite(selectedUser)}
+                    variant="outline"
+                    disabled={resendingInvite}
+                    className="flex items-center gap-1.5 text-xs h-9"
+                  >
+                    {resendingInvite ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
+                    Resend Invite
+                  </Button>
+                )}
+                {!isInvitePending(selectedUser) && !isFullyVerified(selectedUser) && !selectedUser.signInDisabledAt && (
                   <Button
                     onClick={handleResendVerification}
                     variant="outline"
@@ -994,7 +950,16 @@ export default function MembersScreen({ companyId = null }) {
                   <Edit size={12} /> Edit Details
                 </Button>
                 
-                {selectedUser.signInDisabledAt ? (
+                {hasNoAccess(selectedUser) ? (
+                  <Button
+                    onClick={() => openGiveAccess(selectedUser)}
+                    disabled={togglingSignIn}
+                    className="flex items-center gap-1.5 text-xs h-9"
+                  >
+                    <KeyRound size={12} />
+                    Give Access
+                  </Button>
+                ) : selectedUser.signInDisabledAt ? (
                   <Button
                     onClick={() => handleSetSignIn(selectedUser, true)}
                     variant="outline"
@@ -1022,7 +987,7 @@ export default function MembersScreen({ companyId = null }) {
                     variant="destructive"
                     className="flex items-center gap-1.5 text-xs h-9"
                   >
-                    <Trash2 size={12} /> Remove Member
+                    <Trash2 size={12} /> Remove User
                   </Button>
                 )}
                 
@@ -1076,7 +1041,7 @@ export default function MembersScreen({ companyId = null }) {
                     </div>
                     <p className="text-xs text-muted-foreground leading-relaxed">
                       Which of this account&rsquo;s companies {selectedUser.name} can open.
-                      Most members work on one; tick another only if they genuinely do.
+                      Most users work on one; tick another only if they genuinely do.
                     </p>
 
                     <div className="flex flex-col gap-1 mt-1">
@@ -1107,10 +1072,10 @@ export default function MembersScreen({ companyId = null }) {
 
                     <p className="text-xs text-muted-foreground leading-relaxed">
                       Taking them off {workspaceName || 'this company'} is{' '}
-                      <strong className="font-semibold text-foreground">Remove Member</strong>,
-                      not a tick — a member who works on nothing appears in no list and
+                      <strong className="font-semibold text-foreground">Remove User</strong>,
+                      not a tick — a user who works on nothing appears in no list and
                       could never be reached again. Untick another company from that
-                      company&rsquo;s own Members page.
+                      company&rsquo;s own Users page.
                     </p>
                   </div>
                 )}
@@ -1142,251 +1107,15 @@ export default function MembersScreen({ companyId = null }) {
       )}
 
       {/* ==================== ADD MEMBER MODAL ==================== */}
-      <Dialog open={showAddModal} onOpenChange={(open) => { if(!open) { setShowAddModal(false); setAddError(''); setTempPasswordView(''); setAddStep(1); } }}>
-        <DialogContent aria-describedby={undefined} className="max-w-[700px] border-border/50 bg-popover/95 backdrop-blur shadow-glass h-[85vh] flex flex-col">
-          <DialogHeader className="shrink-0">
-            <DialogTitle className="text-lg font-bold flex items-center gap-2 text-foreground">
-              <UserPlus className="text-primary" size={20} />
-              <span>Add Member</span>
-            </DialogTitle>
-          </DialogHeader>
-
-          {tempPasswordView ? (
-            <div className="flex flex-col flex-1 items-center justify-center gap-4 text-center py-10">
-              <CheckCircle2 size={48} className="text-emerald-500" />
-              <h3 className="text-xl font-bold">Member Added!</h3>
-              <p className="text-muted-foreground text-sm max-w-sm">
-                Share this temporary password with the new member. They will be required to change it on their first login.
-              </p>
-              <div className="bg-muted border border-border p-4 rounded-xl flex items-center justify-center min-w-[250px] mt-2">
-                <span className="font-mono text-xl font-bold text-foreground tracking-wider">{tempPasswordView}</span>
-              </div>
-              {closeOnDone && (
-                <p className="text-xs text-muted-foreground max-w-sm">
-                  This tab will close. Back on the record you were filling in, this member is now
-                  selectable under “Belongs to”.
-                </p>
-              )}
-              <Button
-                onClick={() => {
-                  setShowAddModal(false);
-                  setTempPasswordView('');
-                  // Opened by a holder picker in another tab: hand focus back to
-                  // the record that sent us here. A browser that refuses the
-                  // close just leaves the admin on this page, which is where the
-                  // Done button has always left them.
-                  if (closeOnDone) window.close();
-                }}
-                className="mt-4"
-              >
-                Done
-              </Button>
-            </div>
-          ) : (
-            <div className="flex flex-col flex-1 overflow-y-auto pr-2 px-6">
-
-
-              <form id="addForm" onSubmit={handleCreateUser} className="flex flex-col gap-6 py-2">
-                {/* Basic Details — step 1 of 2.
-                    Conditionally RENDERED, not `hidden`: Tailwind's preflight
-                    ships `[hidden]:where(...)`, and `:where()` contributes zero
-                    specificity, so that rule ties with `.flex{display:flex}` on
-                    this very element and loses on source order — the attribute
-                    does nothing and both steps show at once. Unmounting costs
-                    nothing here because every field below is controlled by
-                    page-level state, so stepping back keeps what was typed. */}
-                {addStep === 1 && (
-                <div className="flex flex-col gap-4">
-                  <h4 className="text-xs font-bold text-muted-foreground uppercase tracking-wider border-b border-border/50 pb-2">Basic Details</h4>
-                  
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    <div className="flex flex-col gap-1.5">
-                      <Label htmlFor="addName">Full Name *</Label>
-                      <Input
-                        id="addName"
-                        placeholder="e.g. Priyan Sharma"
-                        value={addName}
-                        onChange={(e) => setAddName(e.target.value)}
-                        disabled={adding}
-                      />
-                    </div>
-
-                    <div className="flex flex-col gap-1.5">
-                      <Label htmlFor="addEmail">Email Address <span className="text-muted-foreground font-normal">(optional)</span></Label>
-                      <Input
-                        id="addEmail"
-                        type="email"
-                        placeholder="priyan@sharma.com"
-                        value={addEmail}
-                        onChange={(e) => setAddEmail(e.target.value)}
-                        disabled={adding}
-                      />
-                    </div>
-
-                    <div className="flex flex-col gap-1.5">
-                      <Label htmlFor="addPassword">Temporary Password *</Label>
-                      <div className="relative">
-                        <Input
-                          id="addPassword"
-                          type="text"
-                          placeholder="Set temporary password"
-                          value={addPassword}
-                          onChange={(e) => setAddPassword(e.target.value)}
-                          disabled={adding}
-                          className="font-mono pr-10"
-                        />
-                        <Lock size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-faint" />
-                      </div>
-                    </div>
-
-                    <div className="flex flex-col gap-1.5">
-                      <PhoneInput
-                        id="addPhone"
-                        label="Mobile Number *"
-                        value={addPhone}
-                        onChange={setAddPhone}
-                        disabled={adding}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-2">
-                    <div className="flex flex-col gap-1.5">
-                      <Label htmlFor="addDob">Date of Birth</Label>
-                      <Input 
-                        id="addDob"
-                        type="date" 
-                        value={addDob}
-                        onChange={(e) => setAddDob(e.target.value)}
-                        disabled={adding}
-                      />
-                    </div>
-                    <div className="flex flex-col gap-1.5">
-                      <Label htmlFor="addAnniversary">Anniversary Date</Label>
-                      <Input 
-                        id="addAnniversary"
-                        type="date" 
-                        value={addAnniversary}
-                        onChange={(e) => setAddAnniversary(e.target.value)}
-                        disabled={adding}
-                      />
-                    </div>
-                  </div>
-
-                  {/* No role picker: a member is always a standard user.
-                      Promotion to admin is a separate, deliberate act on the
-                      member's own screen, not a dropdown beside their phone
-                      number — an admin bypasses every permission check, so it
-                      must never be something you pick by accident while typing
-                      in a date of birth. */}
-                  <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <Lock size={12} />
-                    Added as a <strong className="text-foreground">standard member</strong>. Their
-                    access is whatever you grant on the next step.
-                  </p>
-                </div>
-                )}
-
-                {/* Initial Permissions — the SAME matrix as the edit screen, so a
-                    member can be given sub-category access at the moment of
-                    creation instead of only afterwards on another screen. */}
-                {addStep === 2 && (
-                <div className="flex flex-col gap-4 mt-2">
-                  {/* One sentence of framing, then the matrix owns the structure:
-                      it carries its own section headings, and each row says in
-                      plain words what it grants. */}
-                  <div className="flex flex-col gap-1">
-                    <h4 className="text-sm font-bold text-foreground">Access</h4>
-                    <p className="text-xs text-muted-foreground leading-relaxed">
-                      What this member can see and do. Everything here can be changed later from
-                      their profile.
-                    </p>
-                  </div>
-
-                  {/*
-                      ── WHICH ACCOUNT: THE WORKSPACE ALREADY SAID ────────────
-                      This was a two-button picker plus a company checklist.
-                      Both are gone: adding a member from inside Acme adds them
-                      to Acme, and from the household adds them to the
-                      household. The workspace is on the URL, the URL is on the
-                      request, and the server resolves the account from that
-                      rather than from anything this dialog sends.
-
-                      What is left is a line saying which account, because the
-                      dialog is a modal and a modal hides the heading behind it —
-                      "add a member" with no account named is the one thing here
-                      that must not be ambiguous.
-                  */}
-                  <div className="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2.5">
-                    {companyId ? <Building2 size={15} className="shrink-0 text-primary" />
-                               : <User size={15} className="shrink-0 text-primary" />}
-                    <span className="text-xs text-muted-foreground">
-                      Joining{' '}
-                      <span className="font-bold text-foreground">
-                        {companyId ? (workspaceName || 'this company') : 'the personal account'}
-                      </span>
-                      {companyId
-                        ? ' — they will see this company\u2019s records and no household ones.'
-                        : ' — they will see household records and no company ones.'}
-                    </span>
-                  </div>
-
-                  <PermissionMatrix value={addPermissions} onChange={setAddPermissions} showPresets />
-                </div>
-                )}
-              </form>
-            </div>
-          )}
-
-          {!tempPasswordView && (
-            <DialogFooter className="mt-4 gap-2 pt-4 border-t border-border/50 shrink-0 sm:justify-between">
-              <span className="hidden text-xs font-semibold text-muted-foreground sm:inline">
-                Step {addStep} of 2 · {addStep === 1 ? 'Details' : 'Access'}
-              </span>
-              <div className="flex gap-2">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  onClick={() => {
-                    if (addStep === 2) { setAddStep(1); return; }
-                    setShowAddModal(false);
-                    setAddError('');
-                  }}
-                  disabled={adding}
-                >
-                  {addStep === 2 ? 'Back' : 'Cancel'}
-                </Button>
-                {/* Distinct keys, so React mounts a NEW element for each step.
-                    Without them it reuses one <button> and patches it to
-                    type="submit" inside its own click — the Next click's
-                    setAddStep(2) flushes before the browser's default action,
-                    which then submits #addForm and creates the member with
-                    default access, skipping this step entirely. */}
-                {addStep === 1 ? (
-                  <Button
-                    key="add-next"
-                    type="button"
-                    onClick={() => {
-                      if (!addName || !addPhone || !addPassword) {
-                        toast.error('Please fill in Name, Mobile Number and Password.');
-                        return;
-                      }
-                      setAddStep(2);
-                    }}
-                    disabled={adding}
-                  >
-                    Next: Access
-                  </Button>
-                ) : (
-                  <Button key="add-create" form="addForm" type="submit" disabled={adding}>
-                    {adding ? <Loader2 size={16} className="animate-spin" /> : 'Create Member'}
-                  </Button>
-                )}
-              </div>
-            </DialogFooter>
-          )}
-        </DialogContent>
-      </Dialog>
+      <AddMemberDialog
+        open={showAddModal}
+        onOpenChange={setShowAddModal}
+        companyId={companyId}
+        workspaceName={workspaceName}
+        initialName={addName}
+        closeOnDone={closeOnDone}
+        onCreated={fetchUsers}
+      />
 
       {/* ==================== EDIT MEMBER DETAILS MODAL ==================== */}
       <Dialog open={showEditModal} onOpenChange={(open) => { if(!open) { setShowEditModal(false); setEditError(''); } }}>
@@ -1437,7 +1166,7 @@ export default function MembersScreen({ companyId = null }) {
             <div className="flex flex-col gap-1.5">
               <PhoneInput
                 id="editPhone"
-                label="Mobile Number *"
+                label={editRole === 'STANDARD' ? 'Mobile Number (optional)' : 'Mobile Number *'}
                 value={editPhone}
                 onChange={setEditPhone}
                 disabled={updating}
@@ -1463,26 +1192,14 @@ export default function MembersScreen({ companyId = null }) {
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <Label htmlFor="editDob">Date of Birth</Label>
-                <Input 
-                  id="editDob"
-                  type="date" 
-                  value={editDob}
-                  onChange={(e) => setEditDob(e.target.value)}
-                  disabled={updating}
-                />
+                <Label htmlFor="editDob">Date of Birth <span className="text-xs font-normal text-muted-foreground">(optional)</span></Label>
+                <DateField id="editDob" value={editDob} onChange={setEditDob} max={todayIso()} disabled={updating} />
               </div>
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="editAnniversary">Anniversary Date</Label>
-              <Input 
-                id="editAnniversary"
-                type="date" 
-                value={editAnniversary}
-                onChange={(e) => setEditAnniversary(e.target.value)}
-                disabled={updating}
-              />
+              <Label htmlFor="editAnniversary">Anniversary Date <span className="text-xs font-normal text-muted-foreground">(optional)</span></Label>
+              <DateField id="editAnniversary" value={editAnniversary} onChange={setEditAnniversary} max={todayIso()} disabled={updating} />
             </div>
 
             <DialogFooter className="mt-4 gap-2">
@@ -1504,6 +1221,10 @@ export default function MembersScreen({ companyId = null }) {
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* ==================== GIVE ACCESS ====================
+          A member added as a record only gets sign-in here. Nothing is sent
+          now; their code goes out at their first sign-in. */}
 
       {/* ==================== REMOVE MEMBER ====================
           Two steps, because removing a member and destroying the workspace's
@@ -1551,7 +1272,7 @@ export default function MembersScreen({ companyId = null }) {
                 onClick={() => setRemoveMode('retain')}
                 className={`text-left rounded-lg border p-3 transition ${removeMode === 'retain' ? 'border-primary bg-primary/5' : 'border-border/60 hover:border-border'}`}
               >
-                <div className="font-semibold text-sm text-foreground">Remove member, keep records</div>
+                <div className="font-semibold text-sm text-foreground">Remove user, keep records</div>
                 <div className="text-xs text-muted-foreground mt-1 leading-relaxed">
                   {removeTarget?.name} is removed from the workspace and can no longer sign in.{' '}
                   {removeLoading || !removeRecords
@@ -1570,7 +1291,7 @@ export default function MembersScreen({ companyId = null }) {
                   onClick={() => setRemoveMode('delete')}
                   className={`text-left rounded-lg border p-3 transition ${removeMode === 'delete' ? 'border-destructive bg-destructive/5' : 'border-border/60 hover:border-border'}`}
                 >
-                  <div className="font-semibold text-sm text-foreground">Remove member and delete records</div>
+                  <div className="font-semibold text-sm text-foreground">Remove user and delete records</div>
                   <div className="text-xs text-muted-foreground mt-1 leading-relaxed">
                     Pick which of their records and password entries to delete permanently.
                     Anything you leave unticked stays in the vault.
@@ -1582,7 +1303,7 @@ export default function MembersScreen({ companyId = null }) {
               {removeMode !== 'signin_off' && (
                 <p className="text-xs text-muted-foreground leading-relaxed border-t border-border/50 pt-3">
                   Removal is permanent. If this person is added again later they start as a
-                  new member, and records kept here will not be reassigned to them
+                  new user, and records kept here will not be reassigned to them
                   automatically.
                 </p>
               )}
@@ -1652,7 +1373,7 @@ export default function MembersScreen({ companyId = null }) {
                 {pickedCount === 0 ? (
                   <span className="text-muted-foreground">
                     Tick the records to delete. Nothing is selected, so nothing will be deleted —
-                    go back and choose &ldquo;Remove member, keep records&rdquo; if that is what you want.
+                    go back and choose &ldquo;Remove user, keep records&rdquo; if that is what you want.
                   </span>
                 ) : (
                   <span className="text-destructive font-medium">
@@ -1686,7 +1407,7 @@ export default function MembersScreen({ companyId = null }) {
                 {removing || togglingSignIn ? <Loader2 size={16} className="animate-spin" /> : (
                   removeStep === 'pick'
                     ? `Remove and delete ${pickedCount}`
-                    : removeMode === 'signin_off' ? 'Turn off sign-in' : 'Remove member'
+                    : removeMode === 'signin_off' ? 'Turn off sign-in' : 'Remove user'
                 )}
               </Button>
             )}
@@ -1702,6 +1423,32 @@ export default function MembersScreen({ companyId = null }) {
  * Marks a member whose sign-in the admin turned off. They are still a member,
  * so this sits beside the role rather than replacing anything.
  */
+/**
+ * Added as a record only and never given access: sign-in is off and they have
+ * never verified. Turning sign-in off for a member who already signed in is a
+ * different state ("Sign-in off"), with its own button to turn it back on.
+ */
+function hasNoAccess(u) {
+  return !!u && u.role === 'STANDARD' && !!u.signInDisabledAt && !u.emailVerified && !u.phoneVerified;
+}
+
+/** Invited with sign-in on, but has not set their own password yet (0071). */
+function isInvitePending(u) {
+  return !!u && u.role === 'STANDARD' && !u.signInDisabledAt && !u.activatedAt;
+}
+
+function InvitedBadge() {
+  return (
+    <Badge variant="outline" className="text-xs font-normal text-primary border-primary/40">Invite sent</Badge>
+  );
+}
+
+function NoAccessBadge() {
+  return (
+    <Badge variant="outline" className="text-xs font-normal text-muted-foreground">No access</Badge>
+  );
+}
+
 function SignInOffBadge() {
   return (
     <Badge variant="outline" className="text-xs font-normal text-muted-foreground">Sign-in off</Badge>

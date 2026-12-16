@@ -32,9 +32,12 @@ import type { CategoryKey } from '@/lib/documentCategories';
 import { categoryDisplay } from '@/lib/documentCategories';
 import type { FieldSpec } from '@/lib/documentCategoryFields';
 import { loadCategoryFieldSpec } from '@/lib/records/categorySpec';
-import { processUpload } from '@/lib/documentProcessor';
+import { PdfPasswordError, processUpload } from '@/lib/documentProcessor';
+import { PDF_PASSWORD_INCORRECT, PDF_PASSWORD_REQUIRED } from '@/lib/records/autofillOutcome';
 import { extractCategoryFields } from '@/lib/ai';
-import { indexMembers, normalizeName } from '@/lib/records/holderMatch';
+import type { AiUsageContext } from '@/lib/aiKeyManager';
+import { deriveDates } from '@/lib/records/derivedDates';
+import { findMember, indexMembers, normalizeName } from '@/lib/records/holderMatch';
 import { workspaceMembers } from './workspaceMembers';
 
 /**
@@ -100,12 +103,15 @@ export interface AiPage {
  */
 export async function pagesForAi(
   file: File,
+  { pdfPassword }: { pdfPassword?: string } = {},
 ): Promise<{
   aiFiles: AiPage[]; pagesTotal: number; rasterised: boolean; unreadable: boolean;
 }> {
   // Splits a PDF into page images, compresses images, extracts text from office
   // formats. Everything it writes lives in a private scratch dir.
-  const pages = await processUpload(file);
+  // Throws PdfPasswordError for a locked PDF — the route turns that into a
+  // password prompt rather than a read of ciphertext.
+  const pages = await processUpload(file, { pdfPassword });
   const aiFiles: AiPage[] = [];
 
   // Text-bearing formats (.docx, .xlsx) are never rasterised and never need to
@@ -157,6 +163,35 @@ export async function pagesForAi(
   };
 }
 
+/**
+ * The password the member typed for a locked PDF, or undefined.
+ *
+ * Read only to rasterise this one request's pages — never stored, logged or
+ * audited, and the stored document stays the file exactly as uploaded.
+ */
+export function pdfPasswordFrom(form: FormData): string | undefined {
+  const value = form.get('pdfPassword');
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+/**
+ * A locked PDF as a response the form can act on: a 422 whose `errorCode`
+ * tells it to ask for the password (again, when the last one was wrong). No AI
+ * call has been made — or billed — by the time this is sent. null for any other
+ * error.
+ */
+export function pdfPasswordResponse(error: unknown): { body: Record<string, unknown>; status: number } | null {
+  if (!(error instanceof PdfPasswordError)) return null;
+  return {
+    body: {
+      success: false,
+      error: error.message,
+      errorCode: error.incorrect ? PDF_PASSWORD_INCORRECT : PDF_PASSWORD_REQUIRED,
+    },
+    status: 422,
+  };
+}
+
 /** What the user is told when a file carried nothing any model could read. */
 export const UNREADABLE_FILE_MESSAGE =
   'No readable text or image in this file — upload the scan as a PDF or an image.';
@@ -164,11 +199,11 @@ export const UNREADABLE_FILE_MESSAGE =
 /**
  * The member whose name the document carries, or ''.
  *
- * Exact normalised equality via the same helpers `/api/ai/scan` matches with —
- * never fuzzy, and an ambiguous name (two members sharing one) resolves to
- * nothing. A missing "Belongs to" is one tap to fix and obvious on screen; a
- * wrong one is neither, and it is written to the audit log as the member's own
- * choice.
+ * The same closest-match rule `/api/ai/scan` uses (`findMember`): exact first,
+ * then the closest first and last name, middle names ignored — and a tie
+ * between two members resolves to nothing. A missing "Belongs to" is one tap
+ * to fix and obvious on screen; a wrong one is neither, and it is written to
+ * the audit log as the member's own choice.
  */
 export async function matchHolderByName(
   name: string,
@@ -188,7 +223,7 @@ export async function matchHolderByName(
   // business-only employee, so neither may the match.
   const members = await workspaceMembers(tenantId, companyId);
 
-  return indexMembers(members).get(key) || '';
+  return findMember(name, indexMembers(members)) || '';
 }
 
 /** What a read of one document against one category's spec produced. */
@@ -199,6 +234,18 @@ export interface AutofillResult {
   holderName: string;
   /** How many fields the category's spec declares — 0 means nothing to ask. */
   fieldCount: number;
+  /**
+   * Words read off the document for the keyword index, joined into one string.
+   * The form posts it back with the save as `searchText`; the vault hashes it.
+   */
+  searchText: string;
+  /** A short phrase telling this document apart from others of its kind, for the title. '' when none. */
+  titleDetail: string;
+  /**
+   * The tenant_ai_usages row this read wrote, or undefined when no AI call was
+   * made. Handed to the browser so the save can link it to the new record.
+   */
+  usageId?: string;
 }
 
 /**
@@ -230,9 +277,14 @@ export async function runAutofill(input: {
    */
   companyId?: string | null;
   spec?: readonly FieldSpec[];
+  /**
+   * Batch / existing-record context for the usage row. The category and the
+   * page count are filled in here from `categoryKey` and `aiFiles`.
+   */
+  usageContext?: AiUsageContext | null;
 }): Promise<AutofillResult> {
   const fields = input.spec ?? await loadCategoryFieldSpec(db, input.categoryKey);
-  if (fields.length === 0) return { fields: {}, holderName: '', fieldCount: 0 };
+  if (fields.length === 0) return { fields: {}, holderName: '', fieldCount: 0, searchText: '', titleDetail: '' };
 
   const display = categoryDisplay(input.categoryKey);
   const result = await extractCategoryFields({
@@ -240,13 +292,29 @@ export async function runAutofill(input: {
     category: {
       moduleName: display?.moduleName ?? input.categoryKey.moduleKey,
       documentName: display?.documentName ?? input.categoryKey.documentKey,
+      // Picks up the sub-category's own reading notes (CATEGORY_PROMPT_NOTES).
+      documentKey: input.categoryKey.documentKey,
     },
     fields,
-  }, input.tenantId, input.userId, input.companyId ?? null);
+  }, input.tenantId, input.userId, input.companyId ?? null, {
+    ...(input.usageContext || {}),
+    moduleKey: input.categoryKey.moduleKey,
+    documentKey: input.categoryKey.documentKey,
+    pageCount: input.aiFiles.length,
+    fileCount: input.usageContext?.fileCount ?? 1,
+  });
+
+  // "Warranty 12 months from purchase" names no date; compute the ones the
+  // document only states as a period, never over one it printed.
+  const read = result?.fields ?? {};
+  const derived = deriveDates(read, new Set(fields.map((f) => f.fieldKey)));
 
   return {
-    fields: result?.fields ?? {},
+    fields: { ...read, ...derived },
     holderName: typeof result?.holderName === 'string' ? result.holderName.trim() : '',
     fieldCount: fields.length,
+    searchText: Array.isArray(result?.searchKeywords) ? result.searchKeywords.join('\n') : '',
+    titleDetail: typeof result?.titleDetail === 'string' ? result.titleDetail : '',
+    usageId: typeof result?.usageId === 'string' ? result.usageId : undefined,
   };
 }

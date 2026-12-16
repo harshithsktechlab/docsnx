@@ -3,8 +3,9 @@ import type { InferSelectModel } from 'drizzle-orm';
 import { db, withTenant } from '@/lib/db';
 import { tenants, subscriptionPlans, creditTransactions } from '@/db/schema';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
-import { CREDIT_REASONS, type CreditReason } from '@/lib/creditLedger';
+import { CREDIT_REASONS, POOL_LABELS, planCreditGrant, type CreditPool, type CreditReason } from '@/lib/creditLedger';
 import { axesCovered, planColumnsForAxis, widenAccountType } from '@/lib/billingAxis';
+import { isUnpaidTrial, trialConversionValues } from '@/lib/trial';
 
 /**
  * Single source of truth for "apply a subscription plan to a tenant".
@@ -49,16 +50,21 @@ export function planExpiry(plan: SubscriptionPlan, from?: Date | string | null):
 export function newTenantPlanValues(plan: SubscriptionPlan | null | undefined): {
   subscriptionPlanId: string | null;
   subscriptionExpiry: Date | null;
+  /** The PERSONAL pool (`tenants.ai_credits_balance`). */
   aiCreditsBalance: number;
+  /** The BUSINESS pool. */
+  aiCreditsBalanceBusiness: number;
 } {
   if (!plan) {
-    return { subscriptionPlanId: null, subscriptionExpiry: null, aiCreditsBalance: 0 };
+    return { subscriptionPlanId: null, subscriptionExpiry: null, aiCreditsBalance: 0, aiCreditsBalanceBusiness: 0 };
   }
 
+  const grant = planCreditGrant(plan);
   return {
     subscriptionPlanId: plan.id,
     subscriptionExpiry: planExpiry(plan),
-    aiCreditsBalance: plan.aiCredits ?? 0,
+    aiCreditsBalance: grant.personal,
+    aiCreditsBalanceBusiness: grant.business,
   };
 }
 
@@ -67,9 +73,34 @@ export function newTenantPlanValues(plan: SubscriptionPlan | null | undefined): 
  * than read-modify-writing it in JS, so concurrent grants cannot lose an update.
  * Floored at zero so a negative amount can never leave the balance below zero.
  */
-export function creditBalanceDelta(amount: number) {
+/**
+ * Takes the tenant row's lock for the rest of the transaction, BEFORE the
+ * balance is read.
+ *
+ * Every credit writer here reads the balance, updates it, and records
+ * `after − before` in the ledger. Without the lock two concurrent writers both
+ * read the same `before`: on 25 Sep ten Power Scans running side by side each
+ * deducted 10 but were recorded as −20 or −30, so the tenant's ledger stopped
+ * adding up to its balance. With it the second writer waits, then reads the
+ * first one's result.
+ */
+async function lockTenantRow(tx: any, tenantId: string) {
+  await tx.execute(sql`SELECT 1 FROM tenants WHERE id = ${tenantId} FOR UPDATE`);
+}
+
+/** The `tenants` column holding a pool's balance. */
+export function poolColumn(pool: CreditPool) {
+  return pool === 'business' ? tenants.aiCreditsBalanceBusiness : tenants.aiCreditsBalance;
+}
+
+/** The `tenants` field name of a pool's balance, for `.set()` / `.returning()` / `columns`. */
+export function poolField(pool: CreditPool): 'aiCreditsBalance' | 'aiCreditsBalanceBusiness' {
+  return pool === 'business' ? 'aiCreditsBalanceBusiness' : 'aiCreditsBalance';
+}
+
+export function creditBalanceDelta(amount: number, pool: CreditPool = 'personal') {
   const delta = Math.trunc(amount);
-  return sql`GREATEST(${tenants.aiCreditsBalance} + ${delta}, 0)`;
+  return sql`GREATEST(${poolColumn(pool)} + ${delta}, 0)`;
 }
 
 /**
@@ -101,10 +132,16 @@ export async function recordCreditMovement(
     userId?: string | null;
     /**
      * Which workspace the movement belongs to. NULL = the household, and NULL
-     * is also correct for every GRANT: a plan or add-on tops up the ONE shared
-     * wallet and belongs to no single workspace. Only spends carry a company.
+     * is also correct for every GRANT: a plan or add-on tops up a pool and
+     * belongs to no single workspace. Only spends carry a company.
      */
     companyId?: string | null;
+    /**
+     * Which POOL moved. `balanceAfter` is that pool's running total, so it must
+     * come from the same statement that moved THAT pool. Defaults to personal,
+     * the pool the one wallet became.
+     */
+    pool?: CreditPool;
   }
 ): Promise<void> {
   if (!opts.amount) return;
@@ -114,6 +151,7 @@ export async function recordCreditMovement(
       tenantId: opts.tenantId,
       userId: opts.userId ?? null,
       companyId: opts.companyId ?? null,
+      pool: opts.pool ?? 'personal',
       amount: Math.trunc(opts.amount),
       balanceAfter: opts.balanceAfter,
       reason: opts.reason,
@@ -142,22 +180,28 @@ export async function adjustTenantCredits(
     reason?: CreditReason;
     /** Ledger sentence. Falls back to `details`, which is already human-readable. */
     ledgerDescription?: string;
+    /** Which pool to move. Defaults to personal — add-on credits land there. */
+    pool?: CreditPool;
   }
 ): Promise<number> {
+  const pool = opts.pool ?? 'personal';
+  const field = poolField(pool);
+
   // Read before write so the ledger can record the movement that actually
   // happened. `creditBalanceDelta` floors at zero, so a -1000 delta against a
   // balance of 100 moves -100; recording the REQUESTED -1000 would make the
   // ledger contradict the very column it explains.
+  await lockTenantRow(tx, opts.tenantId);
   const before = await tx.query.tenants.findFirst({
     where: eq(tenants.id, opts.tenantId),
-    columns: { aiCreditsBalance: true },
+    columns: { [field]: true },
   });
 
   const [updated] = await tx
     .update(tenants)
-    .set({ aiCreditsBalance: creditBalanceDelta(opts.amount), updatedAt: new Date() })
+    .set({ [field]: creditBalanceDelta(opts.amount, pool), updatedAt: new Date() })
     .where(eq(tenants.id, opts.tenantId))
-    .returning({ aiCreditsBalance: tenants.aiCreditsBalance });
+    .returning({ balance: poolColumn(pool) });
 
   await writeAudit({
     tenantId: opts.tenantId,
@@ -168,15 +212,16 @@ export async function adjustTenantCredits(
     entityId: opts.tenantId,
   }, tx);
 
-  const balance = updated?.aiCreditsBalance ?? 0;
+  const balance = updated?.balance ?? 0;
 
   await recordCreditMovement(tx, {
     tenantId: opts.tenantId,
     userId: opts.userId,
-    amount: balance - (before?.aiCreditsBalance ?? 0),
+    amount: balance - ((before as any)?.[field] ?? 0),
     balanceAfter: balance,
     reason: opts.reason ?? CREDIT_REASONS.admin_adjust,
     description: opts.ledgerDescription ?? opts.details,
+    pool,
   });
 
   return balance;
@@ -201,22 +246,27 @@ export async function setTenantCredits(
     userId?: string | null;
     /** Ledger sentence. Falls back to `details`, which is already human-readable. */
     ledgerDescription?: string;
+    /** Which pool to overwrite. Defaults to personal. */
+    pool?: CreditPool;
   }
 ): Promise<number> {
+  const pool = opts.pool ?? 'personal';
+  const field = poolField(pool);
   const balance = Math.max(0, Math.trunc(opts.balance));
 
   // An absolute set says nothing about how far the balance moved, which is what
   // the ledger records — so read the previous value first.
+  await lockTenantRow(tx, opts.tenantId);
   const before = await tx.query.tenants.findFirst({
     where: eq(tenants.id, opts.tenantId),
-    columns: { aiCreditsBalance: true },
+    columns: { [field]: true },
   });
 
   const [updated] = await tx
     .update(tenants)
-    .set({ aiCreditsBalance: balance, updatedAt: new Date() })
+    .set({ [field]: balance, updatedAt: new Date() })
     .where(eq(tenants.id, opts.tenantId))
-    .returning({ aiCreditsBalance: tenants.aiCreditsBalance });
+    .returning({ balance: poolColumn(pool) });
 
   await writeAudit({
     tenantId: opts.tenantId,
@@ -227,15 +277,16 @@ export async function setTenantCredits(
     entityId: opts.tenantId,
   }, tx);
 
-  const newBalance = updated?.aiCreditsBalance ?? 0;
+  const newBalance = updated?.balance ?? 0;
 
   await recordCreditMovement(tx, {
     tenantId: opts.tenantId,
     userId: opts.userId,
-    amount: newBalance - (before?.aiCreditsBalance ?? 0),
+    amount: newBalance - ((before as any)?.[field] ?? 0),
     balanceAfter: newBalance,
     reason: CREDIT_REASONS.admin_set,
     description: opts.ledgerDescription ?? opts.details,
+    pool,
   });
 
   return newBalance;
@@ -265,6 +316,13 @@ export async function setTenantCredits(
  * creation all key off `account_type`, and leaving it would hide the half just
  * paid for. Never narrows — that is `/api/account/erase`, a confirmed act.
  *
+ * ── FREE TRIALS ───────────────────────────────────────────────────────────
+ * With `trial`, the plan is applied unpaid until `trial.endsAt`: the same
+ * columns, limits and AI credits, plus the `trial_*` markers. WITHOUT it every
+ * call is a paid (or admin-granted) plan, so an account on an unpaid trial is
+ * converted here — see `trialConversionValues`. Whether the account MAY start a
+ * trial is decided by src/lib/account/startTrial.ts, not here.
+ *
  * Callers own idempotency — a payment webhook must not call this twice for the
  * same payment, or the tenant is credited twice.
  */
@@ -280,11 +338,19 @@ export async function applyPlanToTenant(
     reason?: string;
     /** Extra tenant columns to set in the same update (e.g. `isActive`, AMC dates). */
     extraTenantValues?: Record<string, unknown>;
+    /** Apply as a free trial ending then. Overrides `expiry`. */
+    trial?: { endsAt: Date };
   }
-): Promise<{ creditsGranted: number; expiry: Date | null }> {
-  const { tenantId, plan, userId, action, reason, extraTenantValues } = opts;
-  const expiry = opts.expiry !== undefined ? opts.expiry : planExpiry(plan);
-  const creditsGranted = plan.aiCredits ?? 0;
+): Promise<{ creditsGranted: number; expiry: Date | null; personal: number; business: number }> {
+  const { tenantId, plan, userId, action, reason, extraTenantValues, trial } = opts;
+  const expiry = trial
+    ? trial.endsAt
+    : opts.expiry !== undefined ? opts.expiry : planExpiry(plan);
+  // One grant, two pools: the plan names what goes to each, and a combined plan
+  // is the sum of the two it combines. `creditsGranted` stays the TOTAL, which is
+  // what callers show ("N AI credits granted").
+  const grant = planCreditGrant(plan);
+  const creditsGranted = grant.total;
 
   /**
    * The column pairs for every axis this plan covers, merged.
@@ -317,11 +383,31 @@ export async function applyPlanToTenant(
 
   // Read before write, as adjustTenantCredits does: the widening is a function
   // of what the tenant already is, and it is written only when it changes.
+  await lockTenantRow(tx, tenantId);
   const before = await tx.query.tenants.findFirst({
     where: eq(tenants.id, tenantId),
-    columns: { accountType: true },
+    columns: {
+      accountType: true,
+      subscriptionPlanId: true,
+      businessPlanId: true,
+      trialStartedAt: true,
+      trialConvertedAt: true,
+    },
   });
-  const widened = widenAccountType(before?.accountType, axesWritten);
+  // The first plan a tenant ever takes decides its type outright; a signup is
+  // 'personal' only as a placeholder. See `widenAccountType`. A trial is not a
+  // plan taken: the first PURCHASE after one decides the type the same way.
+  const neverSubscribed = !!before
+    && (isUnpaidTrial(before) || (!before.subscriptionPlanId && !before.businessPlanId));
+  const trialColumns = trial
+    ? {
+      trialPlanId: plan.id,
+      trialStartedAt: new Date(),
+      trialEndsAt: trial.endsAt,
+      trialConvertedAt: null,
+    }
+    : trialConversionValues(before, axesWritten);
+  const widened = widenAccountType(before?.accountType, axesWritten, { neverSubscribed });
   const accountTypeColumn = before?.accountType && widened !== before.accountType
     ? { accountType: widened }
     : {};
@@ -329,20 +415,27 @@ export async function applyPlanToTenant(
   const [updated] = await tx
     .update(tenants)
     .set({
+      ...trialColumns,
       ...axisColumns,
       ...accountTypeColumn,
-      ...(creditsGranted > 0 ? { aiCreditsBalance: creditBalanceDelta(creditsGranted) } : {}),
+      ...(grant.personal > 0 ? { aiCreditsBalance: creditBalanceDelta(grant.personal, 'personal') } : {}),
+      ...(grant.business > 0 ? { aiCreditsBalanceBusiness: creditBalanceDelta(grant.business, 'business') } : {}),
       ...(extraTenantValues || {}),
       updatedAt: new Date(),
     })
     .where(eq(tenants.id, tenantId))
-    .returning({ aiCreditsBalance: tenants.aiCreditsBalance });
+    .returning({
+      aiCreditsBalance: tenants.aiCreditsBalance,
+      aiCreditsBalanceBusiness: tenants.aiCreditsBalanceBusiness,
+    });
 
   const details = auditSentence('grant', {
-    kind: 'plan',
+    kind: trial ? 'free trial of plan' : 'plan',
     name: plan.name,
     note: [
-      `${creditsGranted} AI credits`,
+      grant.personal > 0 && grant.business > 0
+        ? `${creditsGranted} AI credits (${grant.personal} Personal + ${grant.business} Business)`
+        : `${creditsGranted} AI credits`,
       `expires ${expiry ? expiry.toISOString().slice(0, 10) : 'never'}`,
       reason,
     ].filter(Boolean).join(', '),
@@ -357,19 +450,34 @@ export async function applyPlanToTenant(
     entityId: tenantId,
   }, tx);
 
-  // `creditBalanceDelta` only ever adds here (creditsGranted > 0), so it cannot
-  // hit its zero floor and the granted amount IS the movement — no read-before-
-  // write needed, unlike adjustTenantCredits.
+  // `creditBalanceDelta` only ever adds here (each part > 0), so it cannot hit its
+  // zero floor and the granted amount IS the movement — no read-before-write
+  // needed, unlike adjustTenantCredits. One ledger row per pool that moved, each
+  // with THAT pool's balance from the same statement; a zero part writes nothing
+  // (`recordCreditMovement` drops it), so a Personal-only plan leaves one row.
+  const spread = grant.personal > 0 && grant.business > 0;
+  const ledgerReason = trial ? CREDIT_REASONS.trial_grant : CREDIT_REASONS.plan_grant;
+  const ledgerLabel = trial ? `Free trial of '${plan.name}'` : `Plan '${plan.name}'`;
   await recordCreditMovement(tx, {
     tenantId,
     userId,
-    amount: creditsGranted,
-    balanceAfter: updated?.aiCreditsBalance ?? creditsGranted,
-    reason: CREDIT_REASONS.plan_grant,
-    description: `Plan '${plan.name}' — ${creditsGranted.toLocaleString()} AI credits granted.`,
+    amount: grant.personal,
+    balanceAfter: updated?.aiCreditsBalance ?? grant.personal,
+    reason: ledgerReason,
+    description: `${ledgerLabel} — ${grant.personal.toLocaleString()} ${spread ? 'Personal ' : ''}AI credits granted.`,
+    pool: 'personal',
+  });
+  await recordCreditMovement(tx, {
+    tenantId,
+    userId,
+    amount: grant.business,
+    balanceAfter: updated?.aiCreditsBalanceBusiness ?? grant.business,
+    reason: ledgerReason,
+    description: `${ledgerLabel} — ${grant.business.toLocaleString()} ${spread ? 'Business ' : ''}AI credits granted.`,
+    pool: 'business',
   });
 
-  return { creditsGranted, expiry };
+  return { creditsGranted, expiry, personal: grant.personal, business: grant.business };
 }
 
 /**
@@ -400,37 +508,47 @@ export async function spendTenantCredits(
     userId?: string | null;
     /** The workspace that spent it. NULL = the household. Attribution only. */
     companyId?: string | null;
+    /**
+     * The pool the credits come OUT of. Normally the workspace's own
+     * (`poolForWorkspace`); the other one only when the member agreed to borrow.
+     * Defaults to personal.
+     */
+    pool?: CreditPool;
   }
 ): Promise<number | null> {
   const amount = Math.max(0, Math.ceil(opts.amount));
   if (!amount) return null;
+  const pool = opts.pool ?? 'personal';
+  const field = poolField(pool);
 
   try {
     return await withTenant(tenantId, async (tx) => {
+      await lockTenantRow(tx, tenantId);
       const before = await tx.query.tenants.findFirst({
         where: eq(tenants.id, tenantId),
-        columns: { aiCreditsBalance: true },
+        columns: { [field]: true },
       });
 
       const [updated] = await tx
         .update(tenants)
         .set({
-          aiCreditsBalance: sql`GREATEST(${tenants.aiCreditsBalance} - ${amount}, 0)`,
+          [field]: sql`GREATEST(${poolColumn(pool)} - ${amount}, 0)`,
           updatedAt: new Date(),
         })
         .where(eq(tenants.id, tenantId))
-        .returning({ aiCreditsBalance: tenants.aiCreditsBalance });
+        .returning({ balance: poolColumn(pool) });
 
-      const balance = updated?.aiCreditsBalance ?? 0;
+      const balance = updated?.balance ?? 0;
 
       await recordCreditMovement(tx, {
         tenantId,
         userId: opts.userId,
         companyId: opts.companyId,
-        amount: balance - (before?.aiCreditsBalance ?? 0),
+        amount: balance - ((before as any)?.[field] ?? 0),
         balanceAfter: balance,
         reason: opts.reason,
         description: opts.description,
+        pool,
       });
 
       return balance;
@@ -457,21 +575,47 @@ export async function spendTenantCredits(
  */
 export async function recordSignupGrant(
   tx: DbClient,
-  opts: { tenantId: string; amount: number; userId?: string | null; planName?: string | null }
+  opts: {
+    tenantId: string;
+    /** Credits seeded into the PERSONAL pool. */
+    amount: number;
+    /** Credits seeded into the BUSINESS pool. */
+    businessAmount?: number;
+    userId?: string | null;
+    planName?: string | null;
+  }
 ): Promise<void> {
-  const granted = opts.planName
-    ? `Workspace created on plan '${opts.planName}' — ${opts.amount.toLocaleString()} AI credits granted.`
-    : `Workspace created — ${opts.amount.toLocaleString()} AI credits granted.`;
+  const businessAmount = opts.businessAmount ?? 0;
+  const spread = opts.amount > 0 && businessAmount > 0;
+  const sentence = (credits: number, pool: CreditPool) => {
+    const label = spread ? `${POOL_LABELS[pool]} ` : '';
+    return opts.planName
+      ? `Workspace created on plan '${opts.planName}' — ${credits.toLocaleString()} ${label}AI credits granted.`
+      : `Workspace created — ${credits.toLocaleString()} ${label}AI credits granted.`;
+  };
+
+  if (opts.amount > 0 || businessAmount === 0) {
+    await recordCreditMovement(tx, {
+      tenantId: opts.tenantId,
+      userId: opts.userId,
+      amount: opts.amount,
+      balanceAfter: opts.amount,
+      reason: CREDIT_REASONS.signup_grant,
+      description: opts.amount > 0
+        ? sentence(opts.amount, 'personal')
+        : 'Workspace created with no plan — AI credits arrive with the first plan purchased.',
+      pool: 'personal',
+    });
+  }
 
   await recordCreditMovement(tx, {
     tenantId: opts.tenantId,
     userId: opts.userId,
-    amount: opts.amount,
-    balanceAfter: opts.amount,
+    amount: businessAmount,
+    balanceAfter: businessAmount,
     reason: CREDIT_REASONS.signup_grant,
-    description: opts.amount > 0
-      ? granted
-      : 'Workspace created with no plan — AI credits arrive with the first plan purchased.',
+    description: sentence(businessAmount, 'business'),
+    pool: 'business',
   });
 }
 

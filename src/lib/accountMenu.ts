@@ -24,9 +24,17 @@
  * /billing/credits bounce a non-admin to /dashboard, and /api/audit-logs
  * hard-gates on role. This module decides what is worth OFFERING; the server
  * decides what is allowed.
+ *
+ * ── MEMBERS IS HERE TOO, AND ALSO IN THE RAIL ──────────────────────────────
+ * The roster is a workspace page, not an account page, and it stays in the
+ * sidebar's and the More screen's Workspace group. It is repeated here because
+ * this menu is the one surface that is identical on every width, so an admin
+ * reaches Members from the same place on a phone as on a desktop.
  */
 
-export type AccountItemKey = 'billing' | 'credits' | 'settings' | 'audit' | 'expired';
+import { utilityNavPath } from './moduleRegistry';
+
+export type AccountItemKey = 'members' | 'billing' | 'credits' | 'settings' | 'audit' | 'expired' | 'account';
 
 export interface AccountItem {
   key: AccountItemKey;
@@ -92,6 +100,8 @@ function withWorkspace(
  *   Billing because they are the one who can pay; a member gets the lock screen
  *   instead, because /billing bounces anyone who is not a TENANT_ADMIN and the
  *   two redirects would otherwise ping-pong forever. Both keep Settings.
+ * @param trialEnded The lock is an ended free trial, which leaves billing alone:
+ *   no Settings row either. See `lockedPaths` in src/lib/workspaceLock.ts.
  * @param companyId The workspace these rows are being opened FROM, or null for
  *   the household. See `withWorkspace` — it is what stops the shell reading a
  *   company-less path as "the user went back to Personal".
@@ -100,12 +110,17 @@ export function accountMenuItems(
   viewer: AccountViewer | null | undefined,
   planLocked = false,
   companyId: string | null = null,
+  trialEnded = false,
 ): AccountItem[] {
   const role = viewer?.role;
 
   // The platform admin has no plan, no credits and no audit trail of their own:
   // the trail is tenant-owned and /api/audit-logs denies SUPER_ADMIN outright.
-  if (role === 'SUPER_ADMIN') return [];
+  // What they do have is a login, so their one row is their own account page
+  // (name, photo, password).
+  if (role === 'SUPER_ADMIN') {
+    return [{ key: 'account', name: 'My Account', path: '/admin/account' }];
+  }
 
   /** `/settings` from the household, `/settings?company=acme` from a company. */
   const here = (path: string, extra?: Record<string, string>) =>
@@ -129,13 +144,23 @@ export function accountMenuItems(
         // account, not a view of a workspace — and the workspace it would name
         // is the one the member has just been locked out of.
         : { key: 'expired', name: 'Plan Expired', path: PLAN_LOCK_PATH },
-      settings,
+      ...(trialEnded ? [] : [settings]),
     ];
   }
+
+  // A member's one row. Billing, Members and the audit trail are the admin's
+  // (their routes bounce anyone else), but /settings carries the member's own
+  // account — name, photo, mobile, password — so it has to be reachable.
+  // Matched on the real role rather than "anything but admin", so an unknown
+  // or missing role still gets nothing.
+  if (role === 'STANDARD') return [settings];
 
   if (role !== 'TENANT_ADMIN') return [];
 
   return [
+    // A real company route rather than `?company=`: unlike the four account
+    // pages, a company has a roster of its own (see `utilityNavPath`).
+    { key: 'members', name: 'Users', path: utilityNavPath('/users', companyId) },
     billing,
     { key: 'credits', name: 'AI Credits', path: here('/billing/credits') },
     settings,
@@ -146,8 +171,9 @@ export function accountMenuItems(
 /**
  * The two letters in the avatar.
  *
- * There is no avatar column in the schema, so initials ARE the person image.
- * '?' rather than an empty circle for the moment before /api/auth/me answers.
+ * Shown when the person has not uploaded a photo (`user_avatars`, 0080) — and
+ * while one is loading. '?' rather than an empty circle for the moment before
+ * /api/auth/me answers.
  */
 export function getInitials(name?: string | null): string {
   if (!name) return '?';

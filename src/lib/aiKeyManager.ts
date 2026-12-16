@@ -10,7 +10,7 @@ import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
 import { decryptField } from './fieldCrypto';
 import { spendTenantCredits } from './planProvisioning';
-import { AI_ACTION_TO_REASON, CREDIT_REASONS, formatCreditReason } from './creditLedger';
+import { AI_ACTION_TO_REASON, CREDIT_REASONS, POOL_LABELS, formatCreditReason, otherPool, poolForWorkspace, type CreditPool } from './creditLedger';
 import { DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_MODEL, getModelRates } from './aiModels';
 
 // ─── Error Codes ──────────────────────────────────────────────────────────────
@@ -27,7 +27,7 @@ export { AI_ERROR_CODES, AI_ERROR_MESSAGES, AI_STATUS };
 export type { AiErrorCode } from './aiErrors';
 
 // ─── Credit Costs (Dynamic) ───────────────────────────────────────────────────
-// Costs are now fetched dynamically from systemConfigs and multiplied by allowed members.
+// Costs are fetched dynamically from systemConfigs. One flat price per action.
 
 // ─── Error Classification ─────────────────────────────────────────────────────
 
@@ -251,7 +251,8 @@ export async function getAvailableKeys() {
   }
   if (resetPromises.length > 0) await Promise.all(resetPromises);
 
-  return keys.filter(k => k.dailyUsage < k.dailyLimit);
+  // The fallback key is the last resort, so a daily limit never removes it.
+  return keys.filter(k => k.isFallback || k.dailyUsage < k.dailyLimit);
 }
 
 // ─── Mark Key State ───────────────────────────────────────────────────────────
@@ -323,27 +324,158 @@ export function buildClientFromKey(key: any) {
 
 // ─── Record Tenant AI Usage ───────────────────────────────────────────────────
 
-export async function recordTenantAiUsage(tenantId: string, modelName: string, promptTokens: number, completionTokens: number) {
-  try {
-    // Rates come from the published price table in aiModels.ts, keyed by the
-    // exact model id. The previous substring sniffing ("does it contain gpt-4")
-    // hardcoded gemini-2.5-flash's prices as the default for everything else,
-    // so moving to any other model silently under-reported spend in
-    // tenant_ai_usages while the billing screens kept looking healthy.
-    const { input: inputRate, output: outputRate } = getModelRates(modelName);
+export interface TenantAiUsageEntry {
+  tenantId: string;
+  modelName: string;
+  promptTokens: number;
+  completionTokens: number;
+  /** Gemini thoughtsTokenCount — billed at the output rate. */
+  thinkingTokens?: number;
+  /** Already included in promptTokens; stored for visibility only. */
+  cachedTokens?: number;
+  action?: string | null;
+  userId?: string | null;
+  companyId?: string | null;
+  keySource: 'pool' | 'env' | 'tenant';
+  apiKeyId?: string | null;
+  creditsCharged?: number | null;
+  /** system_configs.usd_inr_rate as read for this call; null when unset. */
+  usdInrRate?: number | null;
+  /** system_configs.ai_cost_multiplier as read for this call. */
+  costMultiplier?: number | null;
+  /** What the call was about — see AiUsageContext. */
+  context?: AiUsageContext | null;
+}
 
-    const cost = (promptTokens * inputRate) + (completionTokens * outputRate);
-    
-    await db.insert(tenantAiUsages).values({
-      tenantId,
-      modelName,
-      promptTokens,
-      completionTokens,
-      cost: cost.toString(), // drizzle decimal expects string
-    });
+/**
+ * What an AI call was ABOUT, stamped onto its tenant_ai_usages row.
+ *
+ * Everything is optional: callers pass what they know at AI time. The saved
+ * record id is usually NOT known then — it is linked afterwards by
+ * src/lib/aiUsageLink.ts — except in edit mode, where the record exists.
+ */
+export interface AiUsageContext {
+  /** One Power Scan request; shared by its BULK_SCAN and FIELD_READ rows. */
+  batchId?: string | null;
+  moduleKey?: string | null;
+  documentKey?: string | null;
+  fileCount?: number | null;
+  pageCount?: number | null;
+  /** Only when the record already exists (edit mode). */
+  documentId?: string | null;
+}
+
+/**
+ * USD and INR cost of one call. Pure, so the arithmetic is testable without a
+ * database.
+ *
+ * Thinking tokens are priced at the OUTPUT rate: Google's price table lists
+ * output "including thinking tokens", and `candidatesTokenCount` excludes them.
+ * Leaving them out under-reported every Gemini 3 call.
+ */
+export function computeAiUsageCost(
+  modelName: string,
+  promptTokens: number,
+  completionTokens: number,
+  thinkingTokens: number,
+  usdInrRate: number | null | undefined,
+  costMultiplier: number | null | undefined = null,
+): { costUsd: number; costInr: number | null; finalCostInr: number | null } {
+  // Rates come from the published price table in aiModels.ts, keyed by the
+  // exact model id. The previous substring sniffing ("does it contain gpt-4")
+  // hardcoded gemini-2.5-flash's prices as the default for everything else,
+  // so moving to any other model silently under-reported spend in
+  // tenant_ai_usages while the billing screens kept looking healthy.
+  const { input: inputRate, output: outputRate } = getModelRates(modelName);
+  const costUsd = (promptTokens * inputRate) + ((completionTokens + thinkingTokens) * outputRate);
+  const costInr = usdInrRate && usdInrRate > 0 ? costUsd * usdInrRate : null;
+  // Final cost = Gemini INR × the owner's multiplier. No INR, no final cost:
+  // a multiplied NULL must stay NULL rather than become a fake zero.
+  const finalCostInr = costInr !== null && costMultiplier && costMultiplier > 0 ? costInr * costMultiplier : null;
+  return { costUsd, costInr, finalCostInr };
+}
+
+/** Parses system_configs.usd_inr_rate (a decimal string) into a usable rate or null. */
+export function parseUsdInrRate(value: unknown): number | null {
+  const n = typeof value === 'number' ? value : parseFloat(String(value ?? ''));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Same parsing for system_configs.ai_cost_multiplier (a positive decimal). */
+export const parseCostMultiplier = parseUsdInrRate;
+
+/** Non-negative integer or null — file/page counts from callers. */
+function countOrNull(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : null;
+}
+
+let warnedNoInrRate = false;
+
+/**
+ * Writes one tenant_ai_usages row and returns its id (null if the write
+ * failed — logging must never fail the AI call it describes). The id is what
+ * callers hand back to the browser so the row can be linked to the record the
+ * user eventually saves.
+ */
+export async function recordTenantAiUsage(entry: TenantAiUsageEntry): Promise<string | null> {
+  try {
+    const thinkingTokens = entry.thinkingTokens || 0;
+    const usdInrRate = parseUsdInrRate(entry.usdInrRate);
+    const costMultiplier = parseCostMultiplier(entry.costMultiplier);
+    const { costUsd, costInr, finalCostInr } = computeAiUsageCost(
+      entry.modelName,
+      entry.promptTokens,
+      entry.completionTokens,
+      thinkingTokens,
+      usdInrRate,
+      costMultiplier,
+    );
+    const ctx = entry.context || {};
+
+    if (usdInrRate === null && !warnedNoInrRate) {
+      warnedNoInrRate = true;
+      console.warn('[AI] system_configs.usd_inr_rate is not set — tenant_ai_usages.cost_inr is being written as NULL. Set it in Admin → AI Settings.');
+    }
+
+    const rows = await db.insert(tenantAiUsages).values({
+      tenantId: entry.tenantId,
+      modelName: entry.modelName,
+      promptTokens: entry.promptTokens,
+      completionTokens: entry.completionTokens,
+      thinkingTokens,
+      cachedTokens: entry.cachedTokens || 0,
+      cost: costUsd.toString(), // drizzle decimal expects string
+      action: entry.action ?? null,
+      userId: entry.userId ?? null,
+      companyId: entry.companyId ?? null,
+      keySource: entry.keySource,
+      apiKeyId: entry.apiKeyId ?? null,
+      creditsCharged: entry.creditsCharged ?? null,
+      usdInrRate: usdInrRate === null ? null : usdInrRate.toString(),
+      costInr: costInr === null ? null : costInr.toString(),
+      costMultiplier: costMultiplier === null ? null : costMultiplier.toString(),
+      finalCostInr: finalCostInr === null ? null : finalCostInr.toString(),
+      batchId: ctx.batchId || null,
+      moduleKey: ctx.moduleKey ? String(ctx.moduleKey).slice(0, 64) : null,
+      documentKey: ctx.documentKey ? String(ctx.documentKey).slice(0, 100) : null,
+      fileCount: countOrNull(ctx.fileCount),
+      pageCount: countOrNull(ctx.pageCount),
+      documentId: ctx.documentId || null,
+    }).returning({ id: tenantAiUsages.id });
+    return rows?.[0]?.id ?? null;
   } catch (err) {
     console.error('Error logging tenant AI usage:', err);
+    return null;
   }
+}
+
+/**
+ * Puts the usage row id on the callback's result as `usageId`, so the ai.js
+ * entry point can return it to the route and on to the browser. Only when a row
+ * was actually written.
+ */
+function attachUsageId(result: any, usageId: string | null) {
+  if (usageId && result && typeof result === 'object') result.usageId = usageId;
 }
 
 // ─── Execute With Rotation ────────────────────────────────────────────────────
@@ -352,8 +484,14 @@ export async function executeWithRotation(callFn: any) {
   const dbKeys = await getAvailableKeys();
   const envKey = process.env.GEMINI_API_KEY;
 
-  const keyPool = [...dbKeys];
-  if (envKey) {
+  // The fallback key always goes last, whatever its priority says. One set in
+  // Admin → AI Settings replaces GEMINI_API_KEY; without one (or with it
+  // switched off) the env key still covers.
+  const uiFallback = dbKeys.find(k => k.isFallback);
+  const keyPool = dbKeys.filter(k => !k.isFallback);
+  if (uiFallback) {
+    keyPool.push(uiFallback);
+  } else if (envKey) {
     const alreadyIn = dbKeys.some(k => (decryptField(k.apiKey) || k.apiKey) === envKey);
     if (!alreadyIn) {
       keyPool.push({
@@ -379,7 +517,7 @@ export async function executeWithRotation(callFn: any) {
   for (const keyEntry of keyPool) {
     const clientInfo = buildClientFromKey(keyEntry);
     const keyLabel = clientInfo.keyId
-      ? `key "${keyEntry.label || clientInfo.keyId.slice(0, 8)}"`
+      ? `${keyEntry.isFallback ? 'fallback key' : 'key'} "${keyEntry.label || clientInfo.keyId.slice(0, 8)}"`
       : 'env fallback key';
 
     try {
@@ -436,6 +574,73 @@ export async function executeWithRotation(callFn: any) {
   throw finalError;
 }
 
+// ─── Which pool pays ──────────────────────────────────────────────────────────
+
+/** How long a member's "yes, use the other pool" lasts. Short on purpose. */
+export const BORROW_CONSENT_MINUTES = 10;
+
+type PoolTenant = {
+  aiCreditsBalance: number;
+  aiCreditsBalanceBusiness: number;
+  aiBorrowFrom?: string | null;
+  aiBorrowBy?: string | null;
+  aiBorrowExpiresAt?: Date | string | null;
+};
+
+const balanceOf = (tenant: PoolTenant, pool: CreditPool) =>
+  (pool === 'business' ? tenant.aiCreditsBalanceBusiness : tenant.aiCreditsBalance) ?? 0;
+
+/**
+ * Picks the pool a platform-key call is paid from.
+ *
+ *   1. The workspace's own pool, when it covers the call.
+ *   2. Otherwise, if the OTHER pool covers it, that one — but ONLY when this very
+ *      member agreed to it a moment ago (`ai_borrow_*`, set by
+ *      POST /api/billing/credits/borrow). Without that agreement it throws
+ *      CREDIT_POOL_EMPTY, which the client turns into a question. Credits are
+ *      never taken from the other pool unasked.
+ *   3. Otherwise INSUFFICIENT_CREDITS, as before.
+ *
+ * The consent names the member and the pool, and expires on its own, so one
+ * person's "yes" never lets another's calls draw on the other pool and a stale
+ * one never lingers. A call with no `userId` (a system task) cannot borrow.
+ */
+export function choosePool(
+  tenant: PoolTenant,
+  companyId: string | null | undefined,
+  userId: string | null | undefined,
+  required: number,
+  now: Date = new Date(),
+): { pool: CreditPool; borrowed: boolean } {
+  const own = poolForWorkspace(companyId);
+  if (balanceOf(tenant, own) >= required) return { pool: own, borrowed: false };
+
+  const other = otherPool(own);
+  const otherBalance = balanceOf(tenant, other);
+  if (otherBalance < required) {
+    const err: any = new Error(AI_ERROR_MESSAGES.INSUFFICIENT_CREDITS);
+    err.errorCode = AI_ERROR_CODES.INSUFFICIENT_CREDITS;
+    throw err;
+  }
+
+  const expires = tenant.aiBorrowExpiresAt ? new Date(tenant.aiBorrowExpiresAt) : null;
+  const agreed = !!userId
+    && tenant.aiBorrowFrom === other
+    && tenant.aiBorrowBy === userId
+    && !!expires && expires > now;
+  if (agreed) return { pool: other, borrowed: true };
+
+  const err: any = new Error(
+    `The ${POOL_LABELS[own]} AI credits are used up, but ${otherBalance.toLocaleString()} ${POOL_LABELS[other]} credits can cover this. Confirm to use them.`,
+  );
+  err.errorCode = AI_ERROR_CODES.CREDIT_POOL_EMPTY;
+  /** The pool that would be spent — what the confirmation dialog names. */
+  err.borrowFrom = other;
+  err.required = required;
+  err.otherBalance = otherBalance;
+  throw err;
+}
+
 // ─── Execute Tenant Isolation With Cost Tracking ──────────────────────────────
 
 /**
@@ -459,6 +664,11 @@ export async function executeTenantWithRotation(
    * caller meant before companies existed.
    */
   companyId?: string | null,
+  /**
+   * What the call was about (batch, category, size, existing record). Stored
+   * on the usage row only — it changes nothing about cost or permission.
+   */
+  usageContext?: AiUsageContext | null,
 ) {
   if (!tenantId) {
     return executeWithRotation(callFn);
@@ -479,7 +689,7 @@ export async function executeTenantWithRotation(
   if (actionName === 'RECORD_ANALYSIS') baseCost = parseFloat(configRes?.aiCostRecordAnalysis as string) || 1.00;
   else if (actionName === 'CATEGORY_ANALYSIS') baseCost = parseFloat(configRes?.aiCostCategoryAnalysis as string) || 2.00;
   else if (actionName === 'PORTFOLIO_ANALYSIS') baseCost = parseFloat(configRes?.aiCostPortfolioAnalysis as string) || 5.00;
-  else if (actionName === 'BULK_SCAN') baseCost = parseFloat(configRes?.aiCostBulkScan as string) || 10.00;
+  else if (actionName === 'BULK_SCAN' || actionName === 'FIELD_READ') baseCost = parseFloat(configRes?.aiCostBulkScan as string) || 10.00;
   /**
    * Naming ONE document's sub-category — no field extraction, no grouping.
    *
@@ -496,8 +706,12 @@ export async function executeTenantWithRotation(
     baseCost = (parseFloat(configRes?.aiCostBulkScan as string) || 10.00) / 10;
   }
 
-  const multiplier = (tenant.maxMembers || 1) + (tenant.extraMembers || 0);
-  const requiredCredits = Math.ceil(baseCost * multiplier);
+  // A flat price per action: it does not scale with the workspace's seats. What
+  // an action costs us is tokens, which seats do not change. (It used to be
+  // `base × seat allowance`; ledger rows written then say "× N members".)
+  const requiredCredits = Math.ceil(baseCost);
+  const usdInrRate = parseUsdInrRate(configRes?.usdInrRate);
+  const costMultiplier = parseCostMultiplier(configRes?.aiCostMultiplier);
 
 
   // 2. If tenant has custom key configured, execute with it (no credit cost)
@@ -520,7 +734,23 @@ export async function executeTenantWithRotation(
 
       // Track usage metrics
       if (result && typeof result === 'object' && result.promptTokens !== undefined) {
-        await recordTenantAiUsage(tenantId, clientInfo.model, result.promptTokens, result.completionTokens || 0);
+        const usageId = await recordTenantAiUsage({
+          tenantId,
+          modelName: clientInfo.model,
+          promptTokens: result.promptTokens,
+          completionTokens: result.completionTokens || 0,
+          thinkingTokens: result.thinkingTokens || 0,
+          cachedTokens: result.cachedTokens || 0,
+          action: actionName,
+          userId,
+          companyId,
+          keySource: 'tenant',
+          creditsCharged: 0,
+          usdInrRate,
+          costMultiplier,
+          context: usageContext,
+        });
+        attachUsageId(result, usageId);
       }
       
       return result;
@@ -530,12 +760,10 @@ export async function executeTenantWithRotation(
     }
   }
 
-  // 3. Check Credit Balance for platform pool
-  if (tenant.aiCreditsBalance < requiredCredits) {
-    const err: any = new Error(AI_ERROR_MESSAGES.INSUFFICIENT_CREDITS);
-    err.errorCode = AI_ERROR_CODES.INSUFFICIENT_CREDITS;
-    throw err;
-  }
+  // 3. Check Credit Balance for platform pool — the workspace's OWN pool first.
+  // The household spends Personal credits and a company spends Business ones.
+  // Another pool is only ever touched with a member's say-so (see below).
+  const { pool: spendPool, borrowed } = choosePool(tenant, companyId, userId, requiredCredits);
 
   // 4. Fallback to platform-wide key rotation pool
   return await executeWithRotation(async (clientInfo: any) => {
@@ -543,7 +771,25 @@ export async function executeTenantWithRotation(
     
     // Log usage metrics for this tenant using platform key
     if (result && typeof result === 'object' && result.promptTokens !== undefined) {
-      await recordTenantAiUsage(tenantId, clientInfo.model, result.promptTokens, result.completionTokens || 0);
+      const usageId = await recordTenantAiUsage({
+        tenantId,
+        modelName: clientInfo.model,
+        promptTokens: result.promptTokens,
+        completionTokens: result.completionTokens || 0,
+        thinkingTokens: result.thinkingTokens || 0,
+        cachedTokens: result.cachedTokens || 0,
+        action: actionName,
+        userId,
+        companyId,
+        // A null keyId is the GEMINI_API_KEY env fallback, not an api_keys row.
+        keySource: clientInfo.keyId ? 'pool' : 'env',
+        apiKeyId: clientInfo.keyId ?? null,
+        creditsCharged: requiredCredits,
+        usdInrRate,
+        costMultiplier,
+        context: usageContext,
+      });
+      attachUsageId(result, usageId);
     }
     
     // Deduct credits on success, and record the spend in the same transaction
@@ -555,9 +801,10 @@ export async function executeTenantWithRotation(
     await spendTenantCredits(tenantId, {
       amount: requiredCredits,
       reason: AI_ACTION_TO_REASON[actionName] ?? CREDIT_REASONS.spend_record_analysis,
-      description: `${formatCreditReason(AI_ACTION_TO_REASON[actionName] ?? actionName)} — ${Math.ceil(requiredCredits)} credits (${baseCost} base × ${multiplier} members).`,
+      description: `${formatCreditReason(AI_ACTION_TO_REASON[actionName] ?? actionName)} — ${Math.ceil(requiredCredits)} credits${borrowed ? ` (borrowed from ${POOL_LABELS[spendPool]} credits)` : ''}.`,
       userId,
       companyId,
+      pool: spendPool,
     });
 
     return result;

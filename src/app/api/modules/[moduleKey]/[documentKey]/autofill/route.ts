@@ -20,6 +20,16 @@
  * /api/documents/autofill so the two cannot drift on page caps, size limits or
  * how a read name resolves to a member.
  *
+ * ── IT CAN QUESTION THE PICK ───────────────────────────────────────────────
+ * The add forms send `checkCategory=1`. Then, before the (expensive) field read,
+ * the document is CLASSIFIED — one cheap DOC_CLASSIFY on the pages already in
+ * hand — and when it clearly belongs somewhere else the route answers with a
+ * `mismatch` instead of fields. The browser asks the user; their answer is
+ * either "read it against the category you found" (re-sent with
+ * `skipCategoryCheck=1`, so the classify is not billed twice) or "file it under
+ * this module's Other". The rule for "clearly" is records/categoryMismatch.ts.
+ * Never sent on an edit: an existing record is not silently re-filed.
+ *
  * ── IT WRITES NOTHING ──────────────────────────────────────────────────────
  * No record, no attachment, no audit row — the form is still unsaved, and the
  * user may discard everything this returns. The file is processed in a scratch
@@ -42,16 +52,22 @@
 import { NextResponse } from 'next/server';
 import { canonicalCategory } from '@/lib/categoryMirrors';
 import { db } from '@/lib/db';
-import { withCategory } from '@/lib/records/handler';
+import { documentManagerContext, withCategory } from '@/lib/records/handler';
+import { catchAllFor, MODULE_OTHER_KEY } from '@/lib/documentCategories';
+import { classifyDocument } from '@/lib/ai';
+import { judgeCategoryFit } from '@/lib/records/categoryMismatch';
 import { loadCategoryFieldSpec } from '@/lib/records/categorySpec';
+import { resolveCategory } from '@/lib/documentCategoryResolver';
+import { subCategoryTitle, withoutReadTitle } from '@/lib/records/autoTitle';
 import { isAcceptedUpload, uploadTypeError } from '@/lib/records/uploadTypes';
 import { refreshUploadLimit } from '@/lib/records/uploadLimitLoader';
 import { AI_ERROR_CODES, AI_ERROR_MESSAGES } from '@/lib/aiKeyManager';
 import { driveReauthResponse, storageLimitResponse } from '@/lib/uploadErrors';
 import {
-  AI_STATUS, MAX_BYTES, matchHolderByName, pagesForAi, runAutofill,
-  UNREADABLE_FILE_MESSAGE,
+  AI_STATUS, MAX_BYTES, matchHolderByName, pagesForAi, pdfPasswordFrom,
+  pdfPasswordResponse, runAutofill, UNREADABLE_FILE_MESSAGE,
 } from '@/lib/records/autofillRun';
+import { linkAiUsageToExistingDocument, setAiUsageCategory } from '@/lib/aiUsageLink';
 
 export const dynamic = 'force-dynamic';
 
@@ -93,7 +109,9 @@ export async function POST(req: Request, { params }: Params) {
         return NextResponse.json({ error: 'This category has no fields to fill' }, { status: 400 });
       }
 
-      const { aiFiles, pagesTotal, unreadable } = await pagesForAi(upload);
+      const { aiFiles, pagesTotal, unreadable } = await pagesForAi(upload, {
+        pdfPassword: pdfPasswordFrom(form),
+      });
       if (aiFiles.length === 0) {
         return NextResponse.json({
           // See the sibling route: a file with nothing readable in it gets the
@@ -104,14 +122,108 @@ export async function POST(req: Request, { params }: Params) {
         }, { status: 422 });
       }
 
+      // ── Does it belong here at all? ─────────────────────────────────────
+      const usageIds: string[] = [];
+      if (form.get('checkCategory') === '1' && form.get('skipCategoryCheck') !== '1') {
+        const scope = companyId ? 'business' : 'personal';
+        // Best effort. A classifier that answered with something unparseable is
+        // not a reason to refuse the read the user asked for — it falls back to
+        // exactly what this route did before it checked. Anything else (an empty
+        // credit balance, a retired model) would fail the read too, so it
+        // surfaces as it always did.
+        let proposal: Awaited<ReturnType<typeof classifyDocument>> | null = null;
+        try {
+          proposal = await classifyDocument(
+            aiFiles, user.tenantId, user.id, scope, companyId,
+            { fileCount: 1, pageCount: aiFiles.length },
+          );
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          console.error(`Autofill ${moduleKey}/${documentKey}: unparseable classify response`, error);
+        }
+        if (proposal) {
+          if (proposal.usageId) {
+            usageIds.push(proposal.usageId);
+            await setAiUsageCategory(user.tenantId, proposal.usageId, proposal.moduleKey, proposal.documentKey);
+            await linkAiUsageToExistingDocument(user.tenantId, proposal.usageId, form.get('recordId'));
+          }
+
+          const fit = judgeCategoryFit({
+            selected: categoryKey,
+            detected: { moduleKey: proposal.moduleKey, documentKey: proposal.documentKey },
+            alternatives: proposal.alternatives ?? [],
+          });
+
+          if (fit === 'mismatch') {
+            const [detected, selected] = await Promise.all([
+              resolveCategory(db, null, { moduleKey: proposal.moduleKey, documentKey: proposal.documentKey }),
+              resolveCategory(db, null, categoryKey),
+            ]);
+            // "Other" of the category the user picked: its module's own Other, or
+            // the workspace's catch-all if the module somehow has none.
+            const otherCategory = await resolveCategory(db, null, {
+              moduleKey: categoryKey.moduleKey, documentKey: MODULE_OTHER_KEY,
+            }) ?? await resolveCategory(db, null, catchAllFor(scope));
+
+            // Drift between the taxonomy and the master list: say nothing rather
+            // than ask a question the form cannot answer.
+            if (detected && selected && otherCategory) {
+              const ctx = await documentManagerContext(user, 'add', companyId);
+              const detectedPermitted = ctx.keys.some(
+                (k) => k.moduleKey === detected.moduleKey && k.documentKey === detected.documentKey,
+              );
+              const names = (c: typeof detected) => ({
+                id: c.id,
+                moduleKey: c.moduleKey,
+                documentKey: c.documentKey,
+                moduleName: c.moduleName,
+                documentName: c.documentName,
+              });
+              return NextResponse.json({
+                success: true,
+                mismatch: {
+                  selected: names(selected),
+                  detected: names(detected),
+                  detectedPermitted,
+                  otherCategory: names(otherCategory),
+                },
+                fields: {},
+                title: subCategoryTitle(detected.documentName, proposal.holderName) || proposal.title,
+                holderId: await matchHolderByName(proposal.holderName, user.tenantId, companyId),
+                holderName: proposal.holderName,
+                pagesRead: aiFiles.length,
+                pagesTotal,
+                usageIds,
+              });
+            }
+          }
+        }
+      }
+
       const result = await runAutofill({
         aiFiles, categoryKey, spec, tenantId: user.tenantId, userId: user.id, companyId,
       });
 
+      // Editing a record that already exists: link the read to it now. A new
+      // record is linked when the form saves, from `usageIds` below.
+      if (result.usageId) {
+        await linkAiUsageToExistingDocument(user.tenantId, result.usageId, form.get('recordId'));
+      }
+
+      // The sub-category's display name, for the title. Looked up rather than
+      // taken from the URL: an operator may have renamed it.
+      const category = await resolveCategory(db, null, categoryKey);
+
       return NextResponse.json({
         success: true,
-        /** fieldKey → value, keyed exactly as the form's inputs are. */
-        fields: result.fields,
+        /**
+         * fieldKey → value, keyed exactly as the form's inputs are. Without
+         * `document_title`: the read copies it off the page heading
+         * ("INCOME TAX DEPARTMENT"), and `title` below is the document's name.
+         */
+        fields: withoutReadTitle(result.fields),
+        /** "<Sub-category> - <Detail> - <Holder>", for the title input if it is empty. */
+        title: subCategoryTitle(category?.documentName, result.holderName, result.titleDetail),
         /**
          * Pre-selects "Belongs to" when the name on the document is one
          * member's, unambiguously. '' means the user chooses.
@@ -126,6 +238,16 @@ export async function POST(req: Request, { params }: Params) {
         /** How many pages were actually sent, so the UI can say a long PDF was truncated. */
         pagesRead: aiFiles.length,
         pagesTotal,
+        /**
+         * Words read off the document, for the keyword index. The form posts it
+         * back with the save; the vault hashes it and keeps no text.
+         */
+        searchText: result.searchText,
+        /**
+         * The usage row(s) this read wrote. The form posts them back with the
+         * save so the AI cost is attributed to the record that is created.
+         */
+        usageIds: result.usageId ? [...usageIds, result.usageId] : usageIds,
       });
     } catch (error: any) {
       // An unusable Google Drive grant is the tenant's to fix, not a fault here.
@@ -133,6 +255,10 @@ export async function POST(req: Request, { params }: Params) {
       if (outOfSpace) return outOfSpace;
       const reauth = driveReauthResponse(error);
       if (reauth) return reauth;
+
+      // A locked PDF: the form asks for its password and sends the file again.
+      const locked = pdfPasswordResponse(error);
+      if (locked) return NextResponse.json(locked.body, { status: locked.status });
 
       // A model that returned something other than JSON is a failed read, not a
       // 500 — the form still works, the user just types the fields in.
@@ -150,6 +276,7 @@ export async function POST(req: Request, { params }: Params) {
       return NextResponse.json({
         error: error?.message || AI_ERROR_MESSAGES[errorCode as keyof typeof AI_ERROR_MESSAGES] || 'Could not read this document',
         errorCode,
+        ...(errorCode === AI_ERROR_CODES.CREDIT_POOL_EMPTY ? { borrowFrom: error?.borrowFrom, required: error?.required, otherBalance: error?.otherBalance } : {}),
       }, { status });
     }
   });

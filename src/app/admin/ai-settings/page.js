@@ -21,7 +21,6 @@ import {
   Activity,
   Clock,
   Server,
-  RefreshCw,
   Save,
   X,
   Shield,
@@ -102,6 +101,8 @@ export default function AISettingsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  // Whether the server has GEMINI_API_KEY; null until the keys have loaded.
+  const [envFallback, setEnvFallback] = useState(null);
   // Add/Edit modal state
   const [showAddForm, setShowAddForm] = useState(false);
   const [editKey, setEditKey] = useState(null);
@@ -114,6 +115,7 @@ export default function AISettingsPage() {
     model: DEFAULT_GEMINI_MODEL,
     dailyLimit: 1500,
     priority: 0,
+    isFallback: false,
   });
 
   const [saving, setSaving] = useState(false);
@@ -126,14 +128,91 @@ export default function AISettingsPage() {
     aiCostRecordAnalysis: 1,
     aiCostCategoryAnalysis: 2,
     aiCostPortfolioAnalysis: 5,
-    aiCostBulkScan: 10
+    aiCostBulkScan: 10,
+    // Kept as the typed string: '' means "not set", and cost_inr stays NULL.
+    usdInrRate: '',
+    aiCostMultiplier: '2'
   });
   const [aiCostsSaving, setAiCostsSaving] = useState(false);
+  // The active (sellable) plans, with the credits input held as the typed string.
+  // Trials and retired plans are inactive and deliberately not listed here.
+  const [planCredits, setPlanCredits] = useState([]);
+  const [planCreditsLoading, setPlanCreditsLoading] = useState(true);
+  const [planCreditsSaving, setPlanCreditsSaving] = useState(false);
 
   useEffect(() => {
     fetchKeys();
     fetchBillingProfile();
+    fetchPlanCredits();
   }, []);
+
+  const fetchPlanCredits = async () => {
+    try {
+      const { json: data } = await apiCall('/api/admin/plans');
+      if (data.success && Array.isArray(data.plans)) {
+        // Personal, Business, then the combined plan that is the sum of the two.
+        const order = { personal: 0, business: 1, both: 2 };
+        setPlanCredits(data.plans.filter(plan => plan.isActive).sort((a, b) => (order[a.appliesTo] ?? 9) - (order[b.appliesTo] ?? 9)).map(plan => ({
+          id: plan.id,
+          name: plan.name,
+          appliesTo: plan.appliesTo,
+          isActive: plan.isActive,
+          isDefault: plan.isDefault,
+          saved: plan.aiCredits ?? 0,
+          value: String(plan.aiCredits ?? 0),
+        })));
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setPlanCreditsLoading(false);
+    }
+  };
+
+  // The combined plan is never typed: it is the Personal plan's credits plus the
+  // Business plan's, re-derived by the server. Shown live so the sum is visible
+  // before saving.
+  const personalPlan = planCredits.find(plan => plan.appliesTo === 'personal');
+  const businessPlan = planCredits.find(plan => plan.appliesTo === 'business');
+  const wholeCredits = (plan) => (plan && Number.isInteger(Number(plan.value)) && plan.value.trim() !== '' ? Number(plan.value) : 0);
+  const comboCredits = wholeCredits(personalPlan) + wholeCredits(businessPlan);
+
+  const changedPlanCredits = planCredits.filter(plan => plan.appliesTo !== 'both' && plan.value.trim() !== String(plan.saved));
+
+  const handleSavePlanCredits = async (e) => {
+    e.preventDefault();
+    if (changedPlanCredits.length === 0) return;
+
+    const payload = [];
+    for (const plan of changedPlanCredits) {
+      const credits = Number(plan.value);
+      if (plan.value.trim() === '' || !Number.isInteger(credits) || credits < 0) {
+        toast.error(`Enter a whole number of credits (0 or more) for ${plan.name}`);
+        return;
+      }
+      payload.push({ id: plan.id, aiCredits: credits });
+    }
+
+    setPlanCreditsSaving(true);
+    try {
+      const { res, json } = await apiCall('/api/admin/plans/credits', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plans: payload })
+      }, { subject: 'plan credits', action: 'updating the plan credits' });
+      if (res.ok) {
+        toast.success('Plan credits updated');
+        await fetchPlanCredits();
+      } else {
+        toast.error(json.error || 'Failed to update plan credits');
+      }
+    } catch (err) {
+      console.error('[admin/ai-settings] handler threw', err);
+      toast.error('Something went wrong. Please try again.');
+    } finally {
+      setPlanCreditsSaving(false);
+    }
+  };
 
   const fetchBillingProfile = async () => {
     try {
@@ -144,7 +223,9 @@ export default function AISettingsPage() {
           aiCostRecordAnalysis: parseFloat(data.config.aiCostRecordAnalysis) || 1.00,
           aiCostCategoryAnalysis: parseFloat(data.config.aiCostCategoryAnalysis) || 2.00,
           aiCostPortfolioAnalysis: parseFloat(data.config.aiCostPortfolioAnalysis) || 5.00,
-          aiCostBulkScan: parseFloat(data.config.aiCostBulkScan) || 10.00
+          aiCostBulkScan: parseFloat(data.config.aiCostBulkScan) || 10.00,
+          usdInrRate: data.config.usdInrRate != null ? String(parseFloat(data.config.usdInrRate)) : '',
+          aiCostMultiplier: data.config.aiCostMultiplier != null ? String(parseFloat(data.config.aiCostMultiplier)) : '2'
         });
       }
     } catch (e) {
@@ -157,6 +238,7 @@ export default function AISettingsPage() {
       const { json: data } = await apiCall('/api/admin/ai-keys');
       if (data.success) {
         setKeys(data.keys || []);
+        setEnvFallback(!!data.envFallbackConfigured);
       } else {
         setError(data.error || 'Failed to load API keys.');
       }
@@ -172,7 +254,7 @@ export default function AISettingsPage() {
     }
   };
 
-  const openAddForm = () => {
+  const openAddForm = ({ isFallback = false } = {}) => {
     setFormData({
       label: '',
       provider: 'gemini',
@@ -180,6 +262,7 @@ export default function AISettingsPage() {
       model: DEFAULT_GEMINI_MODEL,
       dailyLimit: 1500,
       priority: 0,
+      isFallback,
     });
     setEditKey(null);
     setShowKeyValue(false);
@@ -194,6 +277,7 @@ export default function AISettingsPage() {
       model: k.model,
       dailyLimit: k.dailyLimit,
       priority: k.priority,
+      isFallback: !!k.isFallback,
     });
     setEditKey(k);
     setShowKeyValue(false);
@@ -245,8 +329,9 @@ export default function AISettingsPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...billingProfile, ...aiCosts })
       }, { subject: 'AI costs', action: 'updating the AI action costs' });
-      if (res.ok) toast.success('AI action base costs updated');
-      else toast.error(json.error || 'Failed to update AI action costs');
+      if (res.ok) {
+        toast.success('AI action base costs updated');
+      } else toast.error(json.error || 'Failed to update AI action costs');
     } catch (e) {
       // Transport failures are values now, not throws — `apiCall` and
       // `postUpload` return them. So reaching this catch means a bug in the
@@ -306,6 +391,7 @@ export default function AISettingsPage() {
           model: formData.model,
           dailyLimit: formData.dailyLimit,
           priority: formData.priority,
+          isFallback: formData.isFallback,
           }),
         });
         if (data.success) {
@@ -375,6 +461,19 @@ export default function AISettingsPage() {
     }
   };
 
+  const handleDismissError = async (key) => {
+    const { json: data } = await apiCall(`/api/admin/ai-keys/${key.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clearError: true }),
+    });
+    if (data.success) {
+      setKeys(prev => prev.map(k => (k.id === key.id ? { ...k, lastError: null } : k)));
+    } else {
+      toast.error(data.error || 'Failed to dismiss the error.');
+    }
+  };
+
   const handleTestKey = async (key) => {
     setTestingId(key.id);
     // clear old test result
@@ -391,6 +490,10 @@ export default function AISettingsPage() {
         timeoutMs: 120_000,
       });
       setTestResults(prev => ({ ...prev, [key.id]: data }));
+      // The server cleared the old error on success; drop it from the card too.
+      if (data.success) {
+        setKeys(prev => prev.map(k => (k.id === key.id ? { ...k, errorCount: 0, lastError: null } : k)));
+      }
     } catch (err) {
       console.error('[admin/ai-settings] key test threw', err);
       setTestResults(prev => ({
@@ -403,6 +506,159 @@ export default function AISettingsPage() {
   };
 
   const modelOptions = formData.provider === 'gemini' ? GEMINI_MODELS : OPENAI_MODELS;
+  const poolKeys = keys.filter(k => !k.isFallback);
+  const fallbackKey = keys.find(k => k.isFallback);
+  const uncoveredNote = envFallback
+    ? 'The server’s .env key is being used as the fallback.'
+    : 'There is no fallback: if every key above fails, AI features stop working.';
+
+  const renderKeyCard = (key, isPrimary = false) => {
+    const pStyle = PROVIDER_COLORS[key.provider] || PROVIDER_COLORS.gemini;
+    const testResult = testResults[key.id];
+    return (
+      <Card
+        key={key.id}
+        className={`border-border/50 bg-card backdrop-blur shadow-glass border-l-4 border-l-${key.provider === 'openai' ? 'emerald-500' : 'blue-500'} ${key.isActive ? '' : 'opacity-60'} transition-opacity duration-250 animate-fade-in`}
+      >
+        <CardContent className="p-6 flex flex-col gap-4">
+          {/* Header Row */}
+          <div className="flex flex-col md:flex-row justify-between items-start gap-4">
+            <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-extrabold text-foreground text-base truncate">
+                  {key.label}
+                </span>
+                <Badge variant="outline" className={`${pStyle.bg} ${pStyle.border} ${pStyle.text} font-bold text-xs`}>
+                  {pStyle.label}
+                </Badge>
+                <StatusBadge isActive={key.isActive} errorCount={key.errorCount} />
+                {isPrimary && (
+                  <Badge variant="secondary" className="bg-primary/10 text-primary hover:bg-primary/15 border-transparent text-xs font-bold">
+                    ⚡ Primary
+                  </Badge>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
+                <span className="flex items-center gap-1">
+                  <Brain size={12} /> {key.model}
+                </span>
+                <span className="flex items-center gap-1 font-mono">
+                  <Shield size={12} /> {key.apiKey}
+                </span>
+                {!key.isFallback && (
+                  <span className="flex items-center gap-1">
+                    <Activity size={12} /> Priority: {key.priority}
+                  </span>
+                )}
+                {key.lastUsedAt && (
+                  <span className="flex items-center gap-1">
+                    <Clock size={12} /> Last used: {new Date(key.lastUsedAt).toLocaleString()}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Action buttons */}
+            <div className="flex items-center gap-1.5 w-full md:w-auto flex-shrink-0">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handleTestKey(key)}
+                disabled={testingId === key.id}
+                className="h-8 text-xs gap-1 font-bold"
+              >
+                {testingId === key.id ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />}
+                <span>Test</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => openEditForm(key)}
+                className="h-8 w-8 text-muted-foreground hover:text-foreground"
+              >
+                <Edit2 size={13} />
+              </Button>
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => handleToggleActive(key)}
+                className={`h-8 w-8 ${key.isActive ? 'text-emerald-500 hover:text-emerald-600' : 'text-muted-foreground hover:text-foreground'}`}
+              >
+                {key.isActive ? <ToggleRight size={16} /> : <ToggleLeft size={16} />}
+              </Button>
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => handleDelete(key)}
+                className="h-8 w-8 text-red-500 hover:text-red-600 hover:bg-red-500/10 border-red-500/20"
+              >
+                <Trash2 size={13} />
+              </Button>
+            </div>
+          </div>
+
+          {/* Usage Bar */}
+          {key.isFallback ? (
+            <span className="text-xs text-muted-foreground">
+              Used today: {key.dailyUsage} · no daily limit
+            </span>
+          ) : (
+            <div className="flex flex-col gap-1">
+              <span className="text-xs text-muted-foreground uppercase font-bold tracking-wider">
+                Daily Usage Limit
+              </span>
+              <UsageBar used={key.dailyUsage} limit={key.dailyLimit} />
+            </div>
+          )}
+
+          {/* Test Result */}
+          {testResult && (
+            <div className={`p-4 rounded-xl border flex flex-col gap-1.5 ${
+              testResult.success 
+                ? 'bg-emerald-500/5 border-emerald-500/20 text-emerald-600 dark:text-emerald-400' 
+                : 'bg-red-500/5 border-red-500/20 text-red-600 dark:text-red-400'
+            }`}>
+              <div className="flex items-center gap-2">
+                {testResult.success
+                  ? <CheckCircle size={14} className="text-emerald-500" />
+                  : <XCircle size={14} className="text-red-500" />
+                }
+                <span className="text-xs font-bold">
+                  {testResult.success ? `✓ Key Connection Success — ${testResult.latencyMs}ms` : 'Test Connection Failed'}
+                </span>
+              </div>
+              <p className="text-xs text-muted-foreground pl-5 leading-relaxed">
+                {/* `errorMessage` is the route's own classified sentence;
+                    `error` is what apiCall synthesises when the route never
+                    answered. Without the fallback a non-200 renders an empty
+                    line under "Test Connection Failed", which is exactly what
+                    hid the 405 this button used to provoke. */}
+                {testResult.success ? testResult.testResult : (testResult.errorMessage || testResult.error)}
+              </p>
+            </div>
+          )}
+
+          {/* Last Error */}
+          {key.lastError && key.errorCount > 0 && (
+            <div className="flex items-start gap-2 p-3 rounded-lg bg-red-500/5 border border-red-500/15 text-xs text-muted-foreground">
+              <div className="flex-1 min-w-0 break-words">
+                <span className="text-red-500 font-bold mr-1">Last connection error:</span> {key.lastError}
+              </div>
+              <button
+                type="button"
+                onClick={() => handleDismissError(key)}
+                aria-label="Dismiss error"
+                title="Dismiss"
+                className="flex-shrink-0 text-muted-foreground hover:text-foreground transition-colors"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    );
+  };
 
   return (
     <PageContainer width="narrow">
@@ -414,7 +670,7 @@ export default function AISettingsPage() {
           <p className="text-muted-foreground text-sm">Manage LLM endpoint credentials for OCR and document understanding</p>
         </div>
         <Button 
-          onClick={openAddForm} 
+          onClick={() => openAddForm()} 
           className="flex items-center gap-2 h-10 px-4"
         >
           <Plus size={16} />
@@ -435,7 +691,11 @@ export default function AISettingsPage() {
           <DialogHeader>
             <DialogTitle className="text-lg font-bold flex items-center gap-2 text-foreground">
               <Key className="text-primary" size={20} />
-              <span>{editKey ? 'Edit API Key Configuration' : 'Add New API Endpoint Key'}</span>
+              <span>
+                {formData.isFallback
+                  ? (editKey ? 'Edit Fallback API Key' : 'Set Fallback API Key')
+                  : (editKey ? 'Edit API Key Configuration' : 'Add New API Endpoint Key')}
+              </span>
             </DialogTitle>
           </DialogHeader>
 
@@ -503,38 +763,44 @@ export default function AISettingsPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="dailyLimit">Daily Request Limit</Label>
-                <Input
-                  id="dailyLimit"
-                  type="number"
-                  min={1}
-                  value={formData.dailyLimit}
-                  onChange={e => setFormData(prev => ({ ...prev, dailyLimit: parseInt(e.target.value) || 1500 }))}
-                  disabled={saving}
-                  className="h-11 rounded-xl"
-                />
-                <p className="text-xs text-muted-foreground mt-0.5 leading-tight">
-                  {formData.provider === 'openai' ? 'OpenAI: check plan limit' : 'Gemini free tier: ~1500/day'}
-                </p>
+            {formData.isFallback ? (
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                The fallback key is tried only after every other key has failed or reached its limit. It has no daily limit or priority.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="dailyLimit">Daily Request Limit</Label>
+                  <Input
+                    id="dailyLimit"
+                    type="number"
+                    min={1}
+                    value={formData.dailyLimit}
+                    onChange={e => setFormData(prev => ({ ...prev, dailyLimit: parseInt(e.target.value) || 1500 }))}
+                    disabled={saving}
+                    className="h-11 rounded-xl"
+                  />
+                  <p className="text-xs text-muted-foreground mt-0.5 leading-tight">
+                    {formData.provider === 'openai' ? 'OpenAI: check plan limit' : 'Gemini free tier: ~1500/day'}
+                  </p>
+                </div>
+                <div className="flex flex-col gap-2">
+                  <Label htmlFor="priority">Priority (0 = highest)</Label>
+                  <Input
+                    id="priority"
+                    type="number"
+                    min={0}
+                    value={formData.priority}
+                    onChange={e => setFormData(prev => ({ ...prev, priority: parseInt(e.target.value) || 0 }))}
+                    disabled={saving}
+                    className="h-11 rounded-xl"
+                  />
+                  <p className="text-xs text-muted-foreground mt-0.5 leading-tight">
+                    Lower priority values are rotated and used first
+                  </p>
+                </div>
               </div>
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="priority">Priority (0 = highest)</Label>
-                <Input
-                  id="priority"
-                  type="number"
-                  min={0}
-                  value={formData.priority}
-                  onChange={e => setFormData(prev => ({ ...prev, priority: parseInt(e.target.value) || 0 }))}
-                  disabled={saving}
-                  className="h-11 rounded-xl"
-                />
-                <p className="text-xs text-muted-foreground mt-0.5 leading-tight">
-                  Lower priority values are rotated and used first
-                </p>
-              </div>
-            </div>
+            )}
 
             <DialogFooter className="mt-4 gap-2">
               <Button 
@@ -548,7 +814,7 @@ export default function AISettingsPage() {
               </Button>
               <Button type="submit" disabled={saving} className="gap-1.5 rounded-xl font-bold px-6 shadow-md">
                 {saving ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
-                <span>{editKey ? 'Save Changes' : 'Add Key'}</span>
+                <span>{editKey ? 'Save Changes' : formData.isFallback ? 'Set Fallback Key' : 'Add Key'}</span>
               </Button>
             </DialogFooter>
           </form>
@@ -562,7 +828,7 @@ export default function AISettingsPage() {
             <Skeleton key={i} className="h-32 w-full rounded-xl" />
           ))}
         </div>
-      ) : keys.length === 0 ? (
+      ) : poolKeys.length === 0 ? (
         <Card className="border-dashed border-border p-12 text-center animate-fade-in">
           <CardContent className="flex flex-col items-center justify-center gap-4 p-0 text-muted-foreground">
             <Key size={40} className="text-faint" />
@@ -570,152 +836,25 @@ export default function AISettingsPage() {
             <p className="text-sm max-w-md">
               Add Gemini or OpenAI API keys to enable AI scanning and parsing. The system will rotate active keys automatically.
             </p>
-            <Button onClick={openAddForm} className="gap-1.5">
+            <Button onClick={() => openAddForm()} className="gap-1.5">
               <Plus size={16} /> Add Your First API Key
             </Button>
           </CardContent>
         </Card>
       ) : (
         <div className="flex flex-col gap-4">
-          {keys.map((key, index) => {
-            const pStyle = PROVIDER_COLORS[key.provider] || PROVIDER_COLORS.gemini;
-            const testResult = testResults[key.id];
-            return (
-              <Card
-                key={key.id}
-                className={`border-border/50 bg-card backdrop-blur shadow-glass border-l-4 border-l-${key.provider === 'openai' ? 'emerald-500' : 'blue-500'} ${key.isActive ? '' : 'opacity-60'} transition-opacity duration-250 animate-fade-in`}
-              >
-                <CardContent className="p-6 flex flex-col gap-4">
-                  {/* Header Row */}
-                  <div className="flex flex-col md:flex-row justify-between items-start gap-4">
-                    <div className="flex-1 min-w-0 flex flex-col gap-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-extrabold text-foreground text-base truncate">
-                          {key.label}
-                        </span>
-                        <Badge variant="outline" className={`${pStyle.bg} ${pStyle.border} ${pStyle.text} font-bold text-xs`}>
-                          {pStyle.label}
-                        </Badge>
-                        <StatusBadge isActive={key.isActive} errorCount={key.errorCount} />
-                        {index === 0 && key.isActive && (
-                          <Badge variant="secondary" className="bg-primary/10 text-primary hover:bg-primary/15 border-transparent text-xs font-bold">
-                            ⚡ Primary
-                          </Badge>
-                        )}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
-                        <span className="flex items-center gap-1">
-                          <Brain size={12} /> {key.model}
-                        </span>
-                        <span className="flex items-center gap-1 font-mono">
-                          <Shield size={12} /> {key.apiKey}
-                        </span>
-                        <span className="flex items-center gap-1">
-                          <Activity size={12} /> Priority: {key.priority}
-                        </span>
-                        {key.lastUsedAt && (
-                          <span className="flex items-center gap-1">
-                            <Clock size={12} /> Last used: {new Date(key.lastUsedAt).toLocaleString()}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Action buttons */}
-                    <div className="flex items-center gap-1.5 w-full md:w-auto flex-shrink-0">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleTestKey(key)}
-                        disabled={testingId === key.id}
-                        className="h-8 text-xs gap-1 font-bold"
-                      >
-                        {testingId === key.id ? <Loader2 size={13} className="animate-spin" /> : <Zap size={13} />}
-                        <span>Test</span>
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="icon"
-                        onClick={() => openEditForm(key)}
-                        className="h-8 w-8 text-muted-foreground hover:text-foreground"
-                      >
-                        <Edit2 size={13} />
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="icon"
-                        onClick={() => handleToggleActive(key)}
-                        className={`h-8 w-8 ${key.isActive ? 'text-emerald-500 hover:text-emerald-600' : 'text-muted-foreground hover:text-foreground'}`}
-                      >
-                        {key.isActive ? <ToggleRight size={16} /> : <ToggleLeft size={16} />}
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="icon"
-                        onClick={() => handleDelete(key)}
-                        className="h-8 w-8 text-red-500 hover:text-red-600 hover:bg-red-500/10 border-red-500/20"
-                      >
-                        <Trash2 size={13} />
-                      </Button>
-                    </div>
-                  </div>
-
-                  {/* Usage Bar */}
-                  <div className="flex flex-col gap-1">
-                    <span className="text-xs text-muted-foreground uppercase font-bold tracking-wider">
-                      Daily Usage Limit
-                    </span>
-                    <UsageBar used={key.dailyUsage} limit={key.dailyLimit} />
-                  </div>
-
-                  {/* Test Result */}
-                  {testResult && (
-                    <div className={`p-4 rounded-xl border flex flex-col gap-1.5 ${
-                      testResult.success 
-                        ? 'bg-emerald-500/5 border-emerald-500/20 text-emerald-600 dark:text-emerald-400' 
-                        : 'bg-red-500/5 border-red-500/20 text-red-600 dark:text-red-400'
-                    }`}>
-                      <div className="flex items-center gap-2">
-                        {testResult.success
-                          ? <CheckCircle size={14} className="text-emerald-500" />
-                          : <XCircle size={14} className="text-red-500" />
-                        }
-                        <span className="text-xs font-bold">
-                          {testResult.success ? `✓ Key Connection Success — ${testResult.latencyMs}ms` : 'Test Connection Failed'}
-                        </span>
-                      </div>
-                      <p className="text-xs text-muted-foreground pl-5 leading-relaxed">
-                        {/* `errorMessage` is the route's own classified sentence;
-                            `error` is what apiCall synthesises when the route never
-                            answered. Without the fallback a non-200 renders an empty
-                            line under "Test Connection Failed", which is exactly what
-                            hid the 405 this button used to provoke. */}
-                        {testResult.success ? testResult.testResult : (testResult.errorMessage || testResult.error)}
-                      </p>
-                    </div>
-                  )}
-
-                  {/* Last Error */}
-                  {key.lastError && key.errorCount > 0 && (
-                    <div className="p-3 rounded-lg bg-red-500/5 border border-red-500/15 text-xs text-muted-foreground">
-                      <span className="text-red-500 font-bold mr-1">Last connection error:</span> {key.lastError}
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-            );
-          })}
+          {poolKeys.map((key, index) => renderKeyCard(key, index === 0 && key.isActive))}
         </div>
       )}
 
       {/* Summary Stats */}
-      {keys.length > 0 && (
+      {poolKeys.length > 0 && (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mt-4 animate-fade-in stagger-2">
           {[
-            { label: 'Total Keys', value: keys.length, icon: Key, color: 'text-indigo-400 bg-indigo-500/10' },
-            { label: 'Active Keys', value: keys.filter(k => k.isActive).length, icon: CheckCircle, color: 'text-emerald-500 bg-emerald-500/10' },
-            { label: 'Total Capacity', value: keys.filter(k => k.isActive).reduce((a, k) => a + k.dailyLimit, 0).toLocaleString(), icon: Server, color: 'text-amber-500 bg-amber-500/10' },
-            { label: 'Used Today', value: keys.reduce((a, k) => a + k.dailyUsage, 0).toLocaleString(), icon: Activity, color: 'text-primary bg-primary/10' },
+            { label: 'Total Keys', value: poolKeys.length, icon: Key, color: 'text-indigo-400 bg-indigo-500/10' },
+            { label: 'Active Keys', value: poolKeys.filter(k => k.isActive).length, icon: CheckCircle, color: 'text-emerald-500 bg-emerald-500/10' },
+            { label: 'Total Capacity', value: poolKeys.filter(k => k.isActive).reduce((a, k) => a + k.dailyLimit, 0).toLocaleString(), icon: Server, color: 'text-amber-500 bg-amber-500/10' },
+            { label: 'Used Today', value: poolKeys.reduce((a, k) => a + k.dailyUsage, 0).toLocaleString(), icon: Activity, color: 'text-primary bg-primary/10' },
           ].map(stat => (
             <Card key={stat.label} className="border-border/50 bg-card backdrop-blur shadow-glass p-4 flex items-center gap-3.5">
               <span className={`w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0 ${stat.color}`}>
@@ -730,6 +869,38 @@ export default function AISettingsPage() {
         </div>
       )}
 
+      {/* Fallback Key — hidden until loaded, so it never claims "none" wrongly */}
+      {!loading && envFallback !== null && (
+        <Card className="border-border/50 bg-card backdrop-blur shadow-glass mt-4 animate-fade-in stagger-3">
+          <CardHeader>
+            <CardTitle className="text-xl font-bold flex items-center gap-2">
+              <Shield size={20} className="text-primary" />
+              Fallback API Key
+            </CardTitle>
+            <CardDescription>
+              The last resort, tried only after every other key has failed or reached its limit. A key set here replaces the one in the server&apos;s .env file.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            {fallbackKey ? (
+              <>
+                {renderKeyCard(fallbackKey)}
+                {!fallbackKey.isActive && (
+                  <p className="text-sm text-muted-foreground">This key is switched off. {uncoveredNote}</p>
+                )}
+              </>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-sm text-muted-foreground">No fallback key is set here. {uncoveredNote}</p>
+                <Button onClick={() => openAddForm({ isFallback: true })} className="gap-1.5">
+                  <Plus size={16} /> Set Fallback Key
+                </Button>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       {/* AI Action Base Costs Form */}
       <Card className="border-border/50 bg-card backdrop-blur shadow-glass mt-4 animate-fade-in stagger-3">
         <CardHeader>
@@ -738,7 +909,7 @@ export default function AISettingsPage() {
             AI Action Base Costs
           </CardTitle>
           <CardDescription>
-            Configure the base credit cost for each AI action. The final cost deducted from a tenant&apos;s balance will be (Base Cost × Allowed Members).
+            Configure the base credit cost for each AI action. The final cost deducted from a tenant&apos;s balance will be (Base Cost × Allowed Users).
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -793,10 +964,115 @@ export default function AISettingsPage() {
                 />
               </div>
             </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 border-t border-border/50 pt-4">
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="usdInrRate">USD → INR Rate (₹ per $1)</Label>
+                <Input
+                  id="usdInrRate"
+                  type="number"
+                  min="0"
+                  step="0.0001"
+                  placeholder="Not set"
+                  value={aiCosts.usdInrRate}
+                  onChange={(e) => setAiCosts(prev => ({ ...prev, usdInrRate: e.target.value }))}
+                  disabled={aiCostsSaving}
+                />
+              </div>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="aiCostMultiplier">Final Cost Multiplier (×)</Label>
+                <Input
+                  id="aiCostMultiplier"
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  value={aiCosts.aiCostMultiplier}
+                  onChange={(e) => setAiCosts(prev => ({ ...prev, aiCostMultiplier: e.target.value }))}
+                  disabled={aiCostsSaving}
+                />
+              </div>
+              <p className="text-xs text-muted-foreground md:col-span-2 lg:col-span-2 self-end">
+                The rate records the rupee (Gemini) cost of every AI call; the multiplier turns it into our final cost (final ₹ = Gemini ₹ × multiplier). Each call keeps the values in force when it ran, so changing them does not alter past figures. Leave the rate blank to stop recording INR.
+              </p>
+            </div>
             <div className="flex justify-end pt-2">
               <Button type="submit" disabled={aiCostsSaving}>
                 {aiCostsSaving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Settings className="w-4 h-4 mr-2" />}
                 Save AI Costs
+              </Button>
+            </div>
+          </form>
+        </CardContent>
+      </Card>
+
+      {/* AI Credits By Plan */}
+      <Card className="border-border/50 bg-card backdrop-blur shadow-glass mt-4 animate-fade-in stagger-3">
+        <CardHeader>
+          <CardTitle className="text-xl font-bold flex items-center gap-2">
+            <Zap size={20} className="text-primary" />
+            AI Credits By Plan
+          </CardTitle>
+          <CardDescription>
+            The AI credits each plan adds when it is bought, renewed or assigned. Personal credits are spent by the personal workspace and Business credits by the companies, from separate balances. The Personal + Business plan is always the sum of the two. Changes apply to future grants only; existing balances are not touched.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={handleSavePlanCredits} className="flex flex-col gap-5">
+            {planCreditsLoading ? (
+              <Skeleton className="h-32 w-full" />
+            ) : planCredits.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No plans found.</p>
+            ) : (
+              <div className="flex flex-col divide-y divide-border/50">
+                {planCredits.map(plan => {
+                  const isCombo = plan.appliesTo === 'both';
+                  const changed = !isCombo && plan.value.trim() !== String(plan.saved);
+                  return (
+                    <div key={plan.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                      <div className="flex flex-col gap-1 min-w-0">
+                        <span className="font-semibold truncate">{plan.name}</span>
+                        <div className="flex items-center gap-2">
+                          <Badge variant="outline" className="capitalize">
+                            {plan.appliesTo === 'both' ? 'Personal + Business' : plan.appliesTo}
+                          </Badge>
+                          <Badge variant="success">
+                            Active
+                          </Badge>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Label htmlFor={`planCredits-${plan.id}`} className="sr-only">
+                          AI credits for {plan.name}
+                        </Label>
+                        <Input
+                          id={`planCredits-${plan.id}`}
+                          type="number"
+                          min="0"
+                          step="1"
+                          className="w-32"
+                          value={isCombo ? String(comboCredits) : plan.value}
+                          readOnly={isCombo}
+                          onChange={(e) => {
+                            if (isCombo) return;
+                            const value = e.target.value;
+                            setPlanCredits(prev => prev.map(p => p.id === plan.id ? { ...p, value } : p));
+                          }}
+                          disabled={planCreditsSaving || isCombo}
+                        />
+                        <span className="text-xs text-muted-foreground w-40">
+                          {isCombo
+                            ? `= ${wholeCredits(personalPlan).toLocaleString()} Personal + ${wholeCredits(businessPlan).toLocaleString()} Business`
+                            : changed ? `was ${plan.saved.toLocaleString()}` : 'credits'}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            <div className="flex justify-end pt-2">
+              <Button type="submit" disabled={planCreditsSaving || changedPlanCredits.length === 0}>
+                {planCreditsSaving ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <Save className="w-4 h-4 mr-2" />}
+                Save Plan Credits
               </Button>
             </div>
           </form>

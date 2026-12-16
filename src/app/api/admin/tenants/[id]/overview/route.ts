@@ -4,13 +4,14 @@ import {
   tenants, users, documents, passwords, subscriptionPlans, addons, tenantAddons,
   payments, invoices, discountCodes, discountUsages, creditTransactions, tenantAiUsages,
 } from '@/db/schema';
-import { and, count, desc, eq, isNull, isNotNull, sum, sql } from 'drizzle-orm';
+import { and, count, desc, eq, isNull, isNotNull, ne, sum, sql } from 'drizzle-orm';
 import { getUserFromRequest } from '@/lib/auth';
 import { checkStorageLimit } from '@/lib/storage';
 import { DOCUMENT_CATEGORY_MODULES, UNCATEGORIZED } from '@/lib/documentCategories';
 import { visibleDocument } from '@/lib/records/documentVisibility';
 import { getDefaultPlan } from '@/lib/planProvisioning';
 import { serverError } from '@/lib/routeError';
+import { seatAllowance } from '@/lib/account/seatCounts';
 
 export const dynamic = 'force-dynamic';
 
@@ -53,7 +54,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
       where: eq(tenants.id, tenantId),
       columns: {
         id: true, name: true, isActive: true, createdAt: true, updatedAt: true,
-        aiProvider: true, aiModel: true, aiCreditsBalance: true,
+        aiProvider: true, aiModel: true, aiCreditsBalance: true, aiCreditsBalanceBusiness: true,
         // Which axes this tenant has, for the default-plan fallback below.
         accountType: true,
         subscriptionPlanId: true, subscriptionExpiry: true,
@@ -74,8 +75,8 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
     const [
       members, recordTotals, credentialTotal, moduleRows,
       plan, defaultPlan, tenantAddonRows,
-      paymentRows, invoiceRows, promoRows, creditRows, aiUsageRows,
-      latestCycleRow, storageData,
+      paymentRows, invoiceRows, promoRows, creditRows, aiUsageRows, aiUsageByActionRows,
+      latestCycleRow, storageData, [ledgerTotals], seats,
     ] = await Promise.all([
       db.select({
         id: users.id,
@@ -94,7 +95,8 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
       db.select({
         records: count(),
         files: sql<number>`count(*) filter (where ${documents.filePath} is not null or ${documents.fileDriveId} is not null)`.mapWith(Number),
-        bytes: sum(documents.fileSize).mapWith(Number),
+        // Photo attachments (0069) included, matching checkStorageLimit.
+        bytes: sql<number>`coalesce(sum(${documents.fileSize}), 0) + coalesce(sum(${documents.attachmentSize}), 0)`.mapWith(Number),
       })
         .from(documents)
         .where(and(eq(documents.tenantId, tenantId), visibleDocument())),
@@ -199,6 +201,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         id: creditTransactions.id,
         amount: creditTransactions.amount,
         balanceAfter: creditTransactions.balanceAfter,
+        pool: creditTransactions.pool,
         reason: creditTransactions.reason,
         description: creditTransactions.description,
         createdAt: creditTransactions.createdAt,
@@ -212,12 +215,30 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         modelName: tenantAiUsages.modelName,
         promptTokens: sum(tenantAiUsages.promptTokens).mapWith(Number),
         completionTokens: sum(tenantAiUsages.completionTokens).mapWith(Number),
+        thinkingTokens: sum(tenantAiUsages.thinkingTokens).mapWith(Number),
         cost: sum(tenantAiUsages.cost).mapWith(Number),
+        costInr: sum(tenantAiUsages.costInr).mapWith(Number),
         calls: count(),
       })
         .from(tenantAiUsages)
         .where(eq(tenantAiUsages.tenantId, tenantId))
         .groupBy(tenantAiUsages.modelName),
+
+      // Same rows by AI task. `action` is NULL on rows written before 0075;
+      // they group together and the page labels them "Before tracking".
+      db.select({
+        action: tenantAiUsages.action,
+        promptTokens: sum(tenantAiUsages.promptTokens).mapWith(Number),
+        completionTokens: sum(tenantAiUsages.completionTokens).mapWith(Number),
+        thinkingTokens: sum(tenantAiUsages.thinkingTokens).mapWith(Number),
+        cost: sum(tenantAiUsages.cost).mapWith(Number),
+        costInr: sum(tenantAiUsages.costInr).mapWith(Number),
+        creditsCharged: sum(tenantAiUsages.creditsCharged).mapWith(Number),
+        calls: count(),
+      })
+        .from(tenantAiUsages)
+        .where(eq(tenantAiUsages.tenantId, tenantId))
+        .groupBy(tenantAiUsages.action),
 
       // `tenants` carries no billing-cycle column, so the cycle of record is
       // whatever the last captured plan payment was taken on.
@@ -232,12 +253,20 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         .limit(1),
 
       checkStorageLimit(tenantId, 0),
+
+      // Everything ever received vs. used, from the append-only ledger.
+      db.select({
+        granted: sql<number>`COALESCE(SUM(CASE WHEN ${creditTransactions.amount} > 0 THEN ${creditTransactions.amount} ELSE 0 END), 0)`.mapWith(Number),
+        used: sql<number>`COALESCE(SUM(CASE WHEN ${creditTransactions.amount} < 0 THEN -${creditTransactions.amount} ELSE 0 END), 0)`.mapWith(Number),
+      })
+        .from(creditTransactions)
+        // A move between the tenant's own pools is neither received nor used.
+        .where(and(eq(creditTransactions.tenantId, tenantId), ne(creditTransactions.reason, 'pool_split'))),
+
+      seatAllowance(tenantId, 'personal'),
     ]);
 
     const effectivePlan = plan ?? defaultPlan ?? null;
-    const liveAddons = tenantAddonRows.filter(
-      (a) => a.isActive && (!a.expiresAt || new Date(a.expiresAt) > new Date()),
-    );
     const owner = members.find((m) => m.role === 'TENANT_ADMIN') ?? null;
 
     const totals = recordTotals[0] ?? { records: 0, files: 0, bytes: 0 };
@@ -302,8 +331,15 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
       // Seats granted by the plan plus every LIVE add-on — an expired add-on
       // still shows in the list above but must not inflate the entitlement.
       entitlements: {
-        maxMembers: liveAddons.reduce((n, a) => n + (a.extraMembers || 0), effectivePlan?.maxMembers ?? 1),
-        aiCreditsBalance: tenant.aiCreditsBalance,
+        // The same allowance POST /api/users enforces.
+        maxMembers: seats,
+        /** Both pools together; the split follows. */
+        aiCreditsBalance: tenant.aiCreditsBalance + tenant.aiCreditsBalanceBusiness,
+        aiCreditsPersonal: tenant.aiCreditsBalance,
+        aiCreditsBusiness: tenant.aiCreditsBalanceBusiness,
+        /** Ledger totals that explain the balance: received − used = balance. */
+        creditsGranted: ledgerTotals?.granted ?? 0,
+        creditsUsed: ledgerTotals?.used ?? 0,
         planAiCredits: effectivePlan?.aiCredits ?? 0,
         storage: {
           currentBytes: storageData.currentBytes,
@@ -316,8 +352,14 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
       promoCodes: promoRows,
       payments: paymentRows,
       invoices: invoiceRows,
-      credits: { balance: tenant.aiCreditsBalance, transactions: creditRows },
+      credits: {
+        balance: tenant.aiCreditsBalance + tenant.aiCreditsBalanceBusiness,
+        personal: tenant.aiCreditsBalance,
+        business: tenant.aiCreditsBalanceBusiness,
+        transactions: creditRows,
+      },
       aiUsage: aiUsageRows,
+      aiUsageByAction: aiUsageByActionRows,
       records: {
         total: Number(totals.records) || 0,
         files: Number(totals.files) || 0,

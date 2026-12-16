@@ -6,6 +6,7 @@ import {
   DOCUMENT_CATEGORY_SEED,
   MODULE_COLORS,
   UNCATEGORIZED,
+  CATCH_ALL_MODULE_KEYS,
   buildAiCategoryList,
   isSeededCategory,
   taxonomyOf,
@@ -34,17 +35,37 @@ import { maskSensitiveText } from '../src/lib/aiPrivacyMasker';
  * plus module 15 `other` holding the single global catch-all. 0023 retired the
  * 15 per-module `miscellaneous` buckets 0017 had added.
  */
-/** Personal modules 1..13 then the catch-all. `business` (16) left in 0050. */
-const EXPECTED_PERSONAL_COUNTS = [8, 10, 6, 8, 4, 6, 4, 4, 5, 2, 2, 3, 4, 1];
-/** Business modules 101..114, added by 0050. */
-const EXPECTED_BUSINESS_COUNTS = [8, 7, 8, 7, 7, 6, 7, 7, 5, 5, 5, 4, 4, 4];
+/**
+ * Personal modules 1..14 then the catch-all. `business` (16) left in 0050;
+ * `travel` (14) arrived in 0065. Bank & Investments gained `locker_items` in
+ * 0070, which also removed the one-day `wealth` module 0069 had added.
+ * Warranty & AMC gained `purchase_bills` in 0073, and Bank & Investments
+ * `precious_metals_purchases` in 0074. 0084 gave every module but the
+ * catch-all its own `other`. Insurance gained `corporate_health_insurance` in
+ * 0103.
+ */
+const EXPECTED_PERSONAL_COUNTS = [9, 13, 8, 9, 5, 7, 6, 5, 6, 4, 3, 4, 5, 7, 1];
+/**
+ * Business modules 101..114, added by 0050, 115 `biz_travel` by 0065, and the
+ * company catch-all 116 `biz_other` by 0067.
+ */
+const EXPECTED_BUSINESS_COUNTS = [9, 8, 9, 8, 8, 7, 8, 9, 6, 6, 6, 5, 8, 5, 7, 1];
 const EXPECTED_MODULE_COUNTS = [...EXPECTED_PERSONAL_COUNTS, ...EXPECTED_BUSINESS_COUNTS];
-const TOTAL_PERSONAL = 67;
-const TOTAL_BUSINESS = 84;
+const TOTAL_PERSONAL = 92;
+const TOTAL_BUSINESS = 110;
 const TOTAL_SUBCATEGORIES = TOTAL_PERSONAL + TOTAL_BUSINESS;
 
 const MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0023_master_taxonomy_realignment.sql');
 const BUSINESS_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0050_business_accounts.sql');
+const TRAVEL_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0065_travel_tickets_module.sql');
+const BIZ_OTHER_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0067_business_others_catch_all.sql');
+const WEALTH_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0069_wealth_module.sql');
+const FOLD_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0070_fold_wealth_into_bank.sql');
+const PURCHASE_BILLS_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0073_purchase_bills_category.sql');
+const PRECIOUS_METALS_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0074_precious_metals_purchases.sql');
+const MODULE_OTHER_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0084_module_other_subcategories.sql');
+const SALES_MARKETING_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0095_sales_marketing_subcategories.sql');
+const RESUME_CV_MIGRATION_PATH = join(__dirname, '..', 'drizzle', '0096_resume_cv_subcategories.sql');
 
 /**
  * 0036 reaped the 15 tombstones 0023 left behind, once 0035 had removed their
@@ -63,11 +84,11 @@ const DROP_BUSINESS_PATH = join(
 
 describe('Document category taxonomy', () => {
   describe('Module structure', () => {
-    it('has 28 modules — 14 personal (1..15, less the retired 14) and 14 business (101..114)', () => {
-      expect(DOCUMENT_CATEGORY_MODULES).toHaveLength(28);
+    it('has 31 modules — 15 personal (1..15) and 16 business (101..116)', () => {
+      expect(DOCUMENT_CATEGORY_MODULES).toHaveLength(31);
       expect(DOCUMENT_CATEGORY_MODULES.map((m) => m.moduleNo)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15,
-        ...Array.from({ length: 14 }, (_, i) => 101 + i),
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ...Array.from({ length: 16 }, (_, i) => 101 + i),
       ]);
     });
 
@@ -77,7 +98,7 @@ describe('Document category taxonomy', () => {
       );
     });
 
-    it('has 151 sub-categories in total', () => {
+    it('has 201 sub-categories in total', () => {
       const total = DOCUMENT_CATEGORY_MODULES.reduce((n, m) => n + m.subCategories.length, 0);
       expect(total).toBe(TOTAL_SUBCATEGORIES);
       expect(EXPECTED_MODULE_COUNTS.reduce((a, b) => a + b, 0)).toBe(TOTAL_SUBCATEGORIES);
@@ -131,7 +152,7 @@ describe('Document category taxonomy', () => {
   });
 
   describe('Seed rows', () => {
-    it('is the 82 master-table rows plus the catch-all', () => {
+    it('is the master-table rows plus the catch-all', () => {
       expect(DOCUMENT_CATEGORY_SEED).toHaveLength(TOTAL_SUBCATEGORIES);
       expect(DOCUMENT_CATEGORY_SEED.some(
         (r) => r.moduleKey === UNCATEGORIZED.moduleKey
@@ -162,7 +183,7 @@ describe('Document category taxonomy', () => {
     });
   });
 
-  describe('Migration parity (drizzle/0023 then drizzle/0050)', () => {
+  describe('Migration parity (drizzle/0023, 0050, 0065, …, 0103)', () => {
     // 0023 carries one row per category: the OLD (module_key, document_key) it is
     // matched on, and the NEW module_no / module_key / module_name /
     // document_key / sort_order it is rewritten to. Those new values ARE the
@@ -204,6 +225,16 @@ describe('Document category taxonomy', () => {
       sortOrder: Number(m[6]),
     }));
 
+    /** 0065 adds the two travel modules in the same row shape as 0050. */
+    const travelSql = readFileSync(TRAVEL_MIGRATION_PATH, 'utf8');
+    const travelRows = Array.from(travelSql.matchAll(bizRowRe)).map((m) => ({
+      moduleNo: Number(m[1]),
+      moduleKey: m[2],
+      moduleName: m[3].replace(/''/g, "'"),
+      documentKey: m[4],
+      sortOrder: Number(m[6]),
+    }));
+
     it('accounts for all 98 pre-0023 rows', () => {
       // 83 survivors + the 15 miscellaneous buckets it retires. A row missing
       // here keeps a dead module_key and vanishes from every dropdown, which is
@@ -223,13 +254,238 @@ describe('Document category taxonomy', () => {
       expect(businessSql).not.toMatch(/DELETE\s+FROM\s+"?document_categories/i);
     });
 
+    /** 0067 adds the company catch-all, same row shape again. */
+    const bizOtherSql = readFileSync(BIZ_OTHER_MIGRATION_PATH, 'utf8');
+    const bizOtherRows = Array.from(bizOtherSql.matchAll(bizRowRe)).map((m) => ({
+      moduleNo: Number(m[1]),
+      moduleKey: m[2],
+      moduleName: m[3].replace(/''/g, "'"),
+      documentKey: m[4],
+      sortOrder: Number(m[6]),
+    }));
+
+    it('adds the company catch-all additively in 0067', () => {
+      expect(bizOtherRows).toEqual([{
+        moduleNo: 116, moduleKey: 'biz_other', moduleName: 'Others',
+        documentKey: 'uncategorized', sortOrder: 116001,
+      }]);
+      expect(bizOtherSql).toContain('ON CONFLICT ("module_key","document_key") DO NOTHING');
+      expect(bizOtherSql).not.toMatch(/UPDATE\s+"?document_categories|DELETE\s+FROM/i);
+    });
+
+    /** 0069 adds Wealth & Valuables, same row shape again. */
+    const wealthSql = readFileSync(WEALTH_MIGRATION_PATH, 'utf8');
+    const wealthRows = Array.from(wealthSql.matchAll(bizRowRe)).map((m) => ({
+      moduleNo: Number(m[1]),
+      moduleKey: m[2],
+      moduleName: m[3].replace(/''/g, "'"),
+      documentKey: m[4],
+      sortOrder: Number(m[6]),
+    }));
+
+    /** 0070 deletes 0069's two rows and adds the item category under Bank. */
+    const foldSql = readFileSync(FOLD_MIGRATION_PATH, 'utf8');
+    const foldRows = Array.from(foldSql.matchAll(bizRowRe)).map((m) => ({
+      moduleNo: Number(m[1]),
+      moduleKey: m[2],
+      moduleName: m[3].replace(/''/g, "'"),
+      documentKey: m[4],
+      sortOrder: Number(m[6]),
+    }));
+
+    it('folds the wealth module into Bank & Investments in 0070, guarded', () => {
+      expect(foldRows).toEqual([{
+        moduleNo: 2, moduleKey: 'bank_investments', moduleName: 'Bank & Investments',
+        documentKey: 'locker_items', sortOrder: 2011,
+      }]);
+      // The delete is refused while anything is filed there — 0055's standard.
+      expect(foldSql).toMatch(/RAISE EXCEPTION[\s\S]*?wealth module/);
+      expect(foldSql).toContain(`DELETE FROM "document_categories" WHERE "module_key" = 'wealth'`);
+    });
+
+    it('adds the wealth module additively in 0069', () => {
+      expect(wealthRows.map((r) => r.documentKey)).toEqual(['bank_lockers', 'locker_items']);
+      expect(wealthSql).toContain('ON CONFLICT ("module_key","document_key") DO NOTHING');
+      expect(wealthSql).not.toMatch(/UPDATE\s+"?document_categories|DELETE\s+FROM/i);
+    });
+
+    /** 0073 adds the purchase bills category under Warranty & AMC, same row shape. */
+    const purchaseSql = readFileSync(PURCHASE_BILLS_MIGRATION_PATH, 'utf8');
+    const purchaseRows = Array.from(purchaseSql.matchAll(bizRowRe)).map((m) => ({
+      moduleNo: Number(m[1]),
+      moduleKey: m[2],
+      moduleName: m[3].replace(/''/g, "'"),
+      documentKey: m[4],
+      sortOrder: Number(m[6]),
+    }));
+
+    it('adds purchase bills additively in 0073', () => {
+      expect(purchaseRows).toEqual([{
+        moduleNo: 10, moduleKey: 'warranty_amc', moduleName: 'Warranty & AMC',
+        documentKey: 'purchase_bills', sortOrder: 10003,
+      }]);
+      expect(purchaseSql).toContain('ON CONFLICT ("module_key","document_key") DO NOTHING');
+      expect(purchaseSql).not.toMatch(/UPDATE\s+"?document_categories|DELETE\s+FROM/i);
+    });
+
+    /** 0074 adds gold / silver / diamond purchases under Bank & Investments. */
+    const preciousSql = readFileSync(PRECIOUS_METALS_MIGRATION_PATH, 'utf8');
+    const preciousRows = Array.from(preciousSql.matchAll(bizRowRe)).map((m) => ({
+      moduleNo: Number(m[1]),
+      moduleKey: m[2],
+      moduleName: m[3].replace(/''/g, "'"),
+      documentKey: m[4],
+      sortOrder: Number(m[6]),
+    }));
+
+    it('adds gold / silver / diamond purchases additively in 0074', () => {
+      expect(preciousRows).toEqual([{
+        moduleNo: 2, moduleKey: 'bank_investments', moduleName: 'Bank & Investments',
+        documentKey: 'precious_metals_purchases', sortOrder: 2012,
+      }]);
+      expect(preciousSql).toContain('ON CONFLICT ("module_key","document_key") DO NOTHING');
+      expect(preciousSql).not.toMatch(/UPDATE\s+"?document_categories|DELETE\s+FROM/i);
+    });
+
+    /** 0084 gives every module but the two catch-alls its own `other`. */
+    const otherSql = readFileSync(MODULE_OTHER_MIGRATION_PATH, 'utf8');
+    const otherRows = Array.from(otherSql.matchAll(bizRowRe)).map((m) => ({
+      moduleNo: Number(m[1]),
+      moduleKey: m[2],
+      moduleName: m[3].replace(/''/g, "'"),
+      documentKey: m[4],
+      sortOrder: Number(m[6]),
+    }));
+
+    it('adds a module Other to all 29 modules additively in 0084', () => {
+      expect(otherRows).toHaveLength(29);
+      expect(otherRows.every((r) => r.documentKey === 'other')).toBe(true);
+      expect(otherRows.map((r) => r.moduleKey)).not.toEqual(
+        expect.arrayContaining(CATCH_ALL_MODULE_KEYS as string[]));
+      expect(otherSql).toContain('ON CONFLICT ("module_key","document_key") DO NOTHING');
+      expect(otherSql).not.toMatch(/UPDATE\s+"?document_categories|DELETE\s+FROM/i);
+    });
+
+    it("ends every module but the catch-alls with its own 'other'", () => {
+      for (const m of DOCUMENT_CATEGORY_MODULES) {
+        if (CATCH_ALL_MODULE_KEYS.includes(m.moduleKey)) continue;
+        expect(m.subCategories.at(-1)?.documentKey, m.moduleKey).toBe('other');
+      }
+    });
+
+    /**
+     * 0095 replaces Sales & Marketing's contract-style sub-categories with
+     * collateral ones: seven additive rows, `other` moved to the end, and the
+     * four old keys RETIRED (is_active = false) — never deleted or renamed.
+     */
+    const salesSql = readFileSync(SALES_MARKETING_MIGRATION_PATH, 'utf8');
+    const salesRows = Array.from(salesSql.matchAll(bizRowRe)).map((m) => ({
+      moduleNo: Number(m[1]),
+      moduleKey: m[2],
+      moduleName: m[3].replace(/''/g, "'"),
+      documentKey: m[4],
+      sortOrder: Number(m[6]),
+    }));
+    const SALES_RETIRED = [
+      'sales_agreements', 'marketing_collateral_approvals',
+      'customer_contracts_slas', 'warranty_documents',
+    ];
+    const SALES_OTHER_SORT = 113008;
+
+    /**
+     * 0096 adds `employment/resume_cv` and `biz_hr/resumes_cvs` additively and
+     * moves each module's `other` after its new row.
+     */
+    const resumeSql = readFileSync(RESUME_CV_MIGRATION_PATH, 'utf8');
+    const resumeRows = Array.from(resumeSql.matchAll(bizRowRe)).map((m) => ({
+      moduleNo: Number(m[1]),
+      moduleKey: m[2],
+      moduleName: m[3].replace(/''/g, "'"),
+      documentKey: m[4],
+      sortOrder: Number(m[6]),
+    }));
+    const RESUME_OTHER_SORT: Record<string, number> = { employment: 7006, biz_hr: 108009 };
+
+    it('adds the resume / CV rows additively in 0096 and moves `other` after them', () => {
+      expect(resumeRows.map((r) => `${r.moduleKey}/${r.documentKey}`)).toEqual([
+        'employment/resume_cv', 'biz_hr/resumes_cvs',
+      ]);
+      expect(resumeSql).toContain('ON CONFLICT ("module_key","document_key") DO NOTHING');
+      expect(resumeSql).not.toMatch(/DELETE\s+FROM/i);
+    });
+
+    /** 0103 adds corporate health insurance and moves `insurance/other` after it. */
+    const corporateSql = readFileSync(
+      join(__dirname, '..', 'drizzle', '0103_corporate_health_insurance.sql'), 'utf8');
+    // Module 3 only: the same migration also adds the derived client row.
+    const corporateRows = Array.from(corporateSql.matchAll(bizRowRe))
+      .filter((m) => m[2] === 'insurance')
+      .map((m) => ({
+        moduleNo: Number(m[1]),
+        moduleKey: m[2],
+        moduleName: m[3].replace(/''/g, "'"),
+        documentKey: m[4],
+        sortOrder: Number(m[6]),
+      }));
+    const CORPORATE_OTHER_SORT = 3008;
+
+    it('adds corporate health insurance additively in 0103', () => {
+      expect(corporateRows.map((r) => r.documentKey)).toEqual(['corporate_health_insurance']);
+      expect(corporateSql).toContain('ON CONFLICT ("module_key","document_key") DO NOTHING');
+      expect(corporateSql).not.toMatch(/DELETE\s+FROM/i);
+    });
+
+    it('retires the four old Sales & Marketing keys in 0095 without deleting them', () => {
+      expect(salesRows.map((r) => r.documentKey)).toEqual([
+        'company_profile', 'pitch_deck', 'marketing_deck', 'marketing_materials',
+        'brochures_catalogs', 'case_studies_testimonials', 'price_lists_quotations',
+      ]);
+      expect(salesSql).toContain('ON CONFLICT ("module_key","document_key") DO NOTHING');
+      expect(salesSql).not.toMatch(/DELETE\s+FROM/i);
+      expect(salesSql).toMatch(/SET "is_active" = false/);
+      for (const key of SALES_RETIRED) expect(salesSql).toContain(`'${key}'`);
+      // The TS constant must not list a retired key, or the seed would revive it.
+      const sales = DOCUMENT_CATEGORY_MODULES.find((m) => m.moduleKey === 'biz_sales')!;
+      const keys = sales.subCategories.map((s) => s.documentKey);
+      for (const key of SALES_RETIRED) expect(keys).not.toContain(key);
+      expect(sales.subCategories.at(-1)?.documentKey).toBe('other');
+    });
+
+    it('adds the two travel modules additively in 0065', () => {
+      expect(travelRows).toHaveLength(12);
+      expect([...new Set(travelRows.map((r) => r.moduleKey))]).toEqual(['travel', 'biz_travel']);
+      expect(travelSql).toContain('ON CONFLICT ("module_key","document_key") DO NOTHING');
+      expect(travelSql).not.toMatch(/UPDATE\s+"?document_categories|DELETE\s+FROM/i);
+    });
+
     it('re-keys every surviving category exactly as the TS constant states', () => {
       const actual = [
         // 0023's survivors, less the module 0050 retires...
         ...surviving.filter((r) => r.moduleKey !== 'business'),
-        // ...plus the business taxonomy it inserts.
+        // ...plus the business taxonomy it inserts, and 0065's travel modules.
         ...businessRows,
+        ...travelRows,
+        ...bizOtherRows,
+        // 0069's rows were deleted by 0070, which adds its own.
+        ...foldRows,
+        ...purchaseRows,
+        ...preciousRows,
+        ...otherRows,
+        // 0095 adds seven Sales & Marketing rows; the four it retires and the
+        // `other` sort position it moves are reconciled just below.
+        ...salesRows,
+        // 0096 adds the two resume / CV rows; the `other` moves are reconciled below.
+        ...resumeRows,
+        // 0103; its `other` move is reconciled below.
+        ...corporateRows,
       ]
+        .filter((r) => !(r.moduleKey === 'biz_sales' && SALES_RETIRED.includes(r.documentKey)))
+        .map((r) => (r.moduleKey === 'biz_sales' && r.documentKey === 'other'
+          ? { ...r, sortOrder: SALES_OTHER_SORT } : r))
+        .map((r) => (r.documentKey === 'other' && RESUME_OTHER_SORT[r.moduleKey]
+          ? { ...r, sortOrder: RESUME_OTHER_SORT[r.moduleKey] } : r))
+        .map((r) => (r.moduleKey === 'insurance' && r.documentKey === 'other'
+          ? { ...r, sortOrder: CORPORATE_OTHER_SORT } : r))
         .map((r) => ({
           moduleNo: r.moduleNo,
           moduleKey: r.moduleKey,
@@ -402,7 +658,7 @@ describe('Document category taxonomy', () => {
       // `other` is deliberately absent as a numbered module — it is rendered as
       // a Fallback stanza so the model reads it as a last resort, not a peer.
       for (const m of DOCUMENT_CATEGORY_MODULES) {
-        if (m.moduleKey === UNCATEGORIZED.moduleKey) {
+        if (CATCH_ALL_MODULE_KEYS.includes(m.moduleKey)) {
           expect(list).not.toContain(`Module ${m.moduleNo} —`);
           continue;
         }
@@ -419,20 +675,18 @@ describe('Document category taxonomy', () => {
     });
 
     it('renders every category line as - "<documentKey>": <documentName>', () => {
-      // Asserted per list, not over the concatenation: the catch-all renders as
-      // a Fallback stanza in BOTH lists — correctly, since a scan of either kind
-      // can fail to classify — so a combined count would double it.
+      // Asserted per list, not over the concatenation: each list renders its OWN
+      // catch-all as a Fallback stanza — `other` for a household, `biz_other`
+      // for a company (0067).
       for (const [scope, text] of [
         ['personal', personalList],
         ['business', businessList],
       ] as const) {
         const lines = text.split('\n').filter((l) => l.trim().startsWith('- '));
-        // Every seeded row of THIS taxonomy, less the mirror addresses (which
-        // are not destinations), plus the shared catch-all.
+        // Every seeded row of THIS taxonomy, its catch-all included, less the
+        // mirror addresses (which are not destinations).
         const expected = DOCUMENT_CATEGORY_SEED.filter(
-          (r) => !isMirrorAlias(r)
-            && (taxonomyOf(r.moduleKey) === scope
-              || r.moduleKey === UNCATEGORIZED.moduleKey),
+          (r) => !isMirrorAlias(r) && taxonomyOf(r.moduleKey) === scope,
         ).length;
         expect(lines, scope).toHaveLength(expected);
         for (const line of lines) {
@@ -455,7 +709,7 @@ describe('Document category taxonomy', () => {
         // plus the single Fallback stanza that stands in for it.
         const numbered = DOCUMENT_CATEGORY_MODULES.filter(
           (m) => taxonomyOf(m.moduleKey) === scope
-            && m.moduleKey !== UNCATEGORIZED.moduleKey,
+            && !CATCH_ALL_MODULE_KEYS.includes(m.moduleKey),
         ).length;
         expect(headings, scope).toHaveLength(numbered + 1);
         for (const line of headings) {

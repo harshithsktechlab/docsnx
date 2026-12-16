@@ -2,12 +2,14 @@ import { NextResponse } from 'next/server';
 import { db } from '@/lib/db';
 import { profiles, users } from '@/db/schema';
 import { eq, and } from 'drizzle-orm';
-import { getUserFromRequest, hasPermission } from '@/lib/auth';
+import { getUserFromRequest, hasPermission, hasPersonalAccess } from '@/lib/auth';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { serverError } from '@/lib/routeError';
+import { loadProfileIdDocuments } from '@/lib/profileIdDocuments';
 import {
   encryptJsonKeys, decryptJsonKeys, PROFILE_LEGAL_KEYS,
 } from '@/lib/records/jsonFieldCrypto';
+import { requireTrialNotEnded } from '@/lib/planGate';
 
 // Legal identifiers (PAN/Aadhaar/passport) are stored encrypted in legalDetails.
 // The key list and the two helpers moved to jsonFieldCrypto.ts when
@@ -27,6 +29,9 @@ export async function GET(req: Request) {
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    // An ended free trial leaves billing only.
+    const trialGate = requireTrialNotEnded(user);
+    if (trialGate) return trialGate;
 
     const { searchParams } = new URL(req.url);
     const targetUserId = searchParams.get('userId') || user.id;
@@ -35,6 +40,13 @@ export async function GET(req: Request) {
     if (targetUserId !== user.id) {
       const allowed = await hasPermission(user, 'profiles', 'view');
       if (!allowed) {
+        return NextResponse.json({ error: 'Forbidden. Viewing other profiles denied.' }, { status: 403 });
+      }
+      // Someone else's profile holds their legal IDs (PAN, Aadhaar, passport) —
+      // household-half data. `profiles` is seeded to business members too, for
+      // their OWN profile, so the permission alone cannot tell the halves apart;
+      // a business-scope member must not read another person's.
+      if (!hasPersonalAccess(user)) {
         return NextResponse.json({ error: 'Forbidden. Viewing other profiles denied.' }, { status: 403 });
       }
     }
@@ -64,7 +76,23 @@ export async function GET(req: Request) {
       profile = newProfile;
     }
 
-    return NextResponse.json({ success: true, profile: decryptProfileForClient(profile) });
+    // The Legal / ID tab's files are the Document Manager's identity records.
+    // A failure here must not take the rest of the profile down with it.
+    let idDocuments = null;
+    try {
+      const plainLegal = decryptJsonKeys(profile.legalDetails || {}, PROFILE_LEGAL_KEYS) as Record<string, any>;
+      const loaded = await loadProfileIdDocuments(
+        user, targetUserId, plainLegal, (profile.personalDetails || {}) as Record<string, any>,
+      );
+      idDocuments = loaded.idDocuments;
+      if (loaded.backfilled) {
+        profile = (await db.query.profiles.findFirst({ where: eq(profiles.userId, targetUserId) })) ?? profile;
+      }
+    } catch (err) {
+      console.error('[profile] could not load ID documents:', err);
+    }
+
+    return NextResponse.json({ success: true, profile: decryptProfileForClient(profile), idDocuments });
   } catch (error) {
     return serverError(error, 'loading profile');
   }
@@ -76,6 +104,9 @@ export async function PUT(req: Request) {
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
+    // An ended free trial leaves billing only.
+    const trialGate = requireTrialNotEnded(user);
+    if (trialGate) return trialGate;
 
     const { userId, personalDetails, educationDetails, shoppingDetails, legalDetails } = await req.json();
     const targetUserId = userId || user.id;
@@ -93,17 +124,15 @@ export async function PUT(req: Request) {
       targetName = targetUser.name ?? null;
 
       const allowed = await hasPermission(user, 'profiles', 'edit');
-      if (!allowed) {
+      if (!allowed || !hasPersonalAccess(user)) {
         return NextResponse.json({ error: 'Forbidden. Modifying other profiles denied.' }, { status: 403 });
       }
-    } else {
-      // Standard users need permission to edit their own profile if permissions block it,
-      // but usually editing their own profile is allowed. Let's verify standard permissions.
-      const allowed = await hasPermission(user, 'profiles', 'edit');
-      if (!allowed && user.role === 'STANDARD') {
-        return NextResponse.json({ error: 'Forbidden. Editing denied.' }, { status: 403 });
-      }
     }
+    // Editing your OWN profile needs no permission row. `profiles/edit` governs
+    // other people's details (the branch above). It used to gate this too, and
+    // the default "Contributor" level has canEdit=false — so nearly every member
+    // got "Forbidden. Editing denied." saving their own DOB, education or IDs.
+    // The target is the session's user here, so there is nothing to widen.
 
     // Encrypt legal identifiers (PAN/Aadhaar/passport) before persisting.
     const encLegal = legalDetails !== undefined ? encryptLegal(legalDetails) : undefined;

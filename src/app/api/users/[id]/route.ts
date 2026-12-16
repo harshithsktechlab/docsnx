@@ -5,15 +5,19 @@ import { users, profiles, permissions, companies } from '@/db/schema';
 import { eq, and, count, inArray, isNull } from 'drizzle-orm';
 import { getUserFromRequest, hashPassword } from '@/lib/auth';
 import { requireActivePlan } from '@/lib/planGate';
-import { toDialString } from '@/lib/phone';
-import { validateUserContacts } from '@/lib/userContactValidation';
+import { toDialString, isBlankPhone } from '@/lib/phone';
+import { contactEditProblem } from '@/lib/userContactValidation';
 import {
   isDuplicatePhone, DUPLICATE_PHONE_MESSAGE,
   isDuplicateEmail, DUPLICATE_EMAIL_MESSAGE,
 } from '@/lib/dbErrors';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { serverError } from '@/lib/routeError';
+import { isWhatsAppEnabled } from '@/lib/whatsapp';
+import { canReceiveInvite, grantsAccess, sendMemberInvite } from '@/lib/memberInvite';
 import { workspaceMemberScope } from '@/lib/account/workspaceMemberScope';
+import { hasOtherLiveSeats, omitUserSecrets, sharedIdentityResponse } from '@/lib/account/sharedIdentity';
+import { maskPendingSeat } from '@/lib/account/attachExisting';
 import { companyAccess } from '@/db/schema';
 import { companySeatCap, seatPredicate } from '@/lib/account/seatCounts';
 import {
@@ -56,7 +60,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 
-    const { passwordHash, ...safeUser } = user;
+    const safeUser = maskPendingSeat(omitUserSecrets(user));
     return NextResponse.json({ success: true, user: safeUser });
   } catch (error) {
     return serverError(error, 'loading user details');
@@ -106,6 +110,21 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
       companyIds: reqCompanyIds,
     } = await req.json();
 
+    // ── THE ROLE MUST BE ONE A TENANT ADMIN MAY GRANT ───────────────────────
+    // POST /api/users has always refused SUPER_ADMIN; this route took any value
+    // of the enum, so an admin could promote a seat into the platform role and
+    // from there reach every tenant. Only the two tenant roles are grantable,
+    // and not on a seat that is still an unanswered invitation — the person has
+    // not agreed to join yet, let alone as an admin.
+    if (role !== undefined && currentUser.role === 'TENANT_ADMIN') {
+      if (role !== 'STANDARD' && role !== 'TENANT_ADMIN') {
+        return NextResponse.json({ error: 'That role cannot be assigned.' }, { status: 400 });
+      }
+      if (role !== targetUser.role && targetUser.membershipStatus === 'pending') {
+        return NextResponse.json({ error: 'Their role can be changed once they accept the invitation.' }, { status: 400 });
+      }
+    }
+
     // ── VALIDATE THE CONTACTS THIS EDIT WOULD LEAVE BEHIND ─────────────────
     // A PATCH-shaped body, so each field is only being changed if it was sent.
     // The check has to run against the MERGED result rather than the payload:
@@ -117,20 +136,54 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
     // Optional for a member, so '' is a deliberate clear, not a missing field.
     const cleanEmail = email !== undefined ? (String(email || '').trim().toLowerCase() || null) : undefined;
 
-    const contactCheck = validateUserContacts({
+    // The merged result is checked by the same rules PATCH /api/account/profile
+    // applies to a person editing themselves.
+    const mergedPhone = phoneNumber !== undefined ? phoneNumber : targetUser.phoneNumber;
+    const mergedEmail = cleanEmail !== undefined ? cleanEmail : targetUser.email;
+    const contactProblem = contactEditProblem({
       role: effectiveRole,
-      email: cleanEmail !== undefined ? cleanEmail : targetUser.email,
-      phoneNumber: phoneNumber !== undefined ? phoneNumber : targetUser.phoneNumber,
+      email: mergedEmail,
+      phoneNumber: mergedPhone,
+      signInDisabled: !!targetUser.signInDisabledAt,
     });
-    if (!contactCheck.isValid) {
-      const errorMsg = contactCheck.errors.phoneNumber || contactCheck.errors.email || 'Invalid contact details';
-      return NextResponse.json({ error: errorMsg }, { status: 400 });
+    if (contactProblem) {
+      return NextResponse.json({ error: contactProblem }, { status: 400 });
+    }
+
+    /**
+     * ── ACCESS GIVEN LATER TURNS SIGN-IN ON (0071) ──────────────────────────
+     * A member added with no access, and never invited, who is now given
+     * something to view: that is the admin giving access, so sign-in turns on
+     * and the invite goes out — no second trip to "Give access". A member the
+     * admin has already invited (or switched off afterwards) is left alone:
+     * their sign-in state is a decision someone already made.
+     */
+    const autoEnable = effectiveRole === 'STANDARD'
+      && Boolean(targetUser.signInDisabledAt)
+      && !targetUser.activatedAt
+      && !targetUser.invitedAt
+      && Array.isArray(reqPermissions) && grantsAccess(reqPermissions)
+      && canReceiveInvite(
+        { email: mergedEmail, phoneNumber: isBlankPhone(mergedPhone) ? null : mergedPhone },
+        await isWhatsAppEnabled(),
+      );
+
+    // ── A PERSON WHO BELONGS ELSEWHERE OWNS THEIR OWN SIGN-IN (0082) ────────
+    // Password, email and mobile are shared by every seat the person holds, so
+    // an admin changing them here would change them for the person's other
+    // accounts too. Unchanged values pass — the details dialog re-sends them.
+    const changesCredentials = Boolean(password)
+      || (phoneNumber !== undefined && toDialString(phoneNumber) !== (targetUser.phoneDial ?? null))
+      || (cleanEmail !== undefined && cleanEmail !== targetUser.email);
+    if (changesCredentials && await hasOtherLiveSeats(targetUser)) {
+      return sharedIdentityResponse();
     }
 
     const updateData: any = {};
+    if (autoEnable) updateData.signInDisabledAt = null;
     if (name) updateData.name = name;
     if (phoneNumber !== undefined) {
-      updateData.phoneNumber = phoneNumber;
+      updateData.phoneNumber = isBlankPhone(phoneNumber) ? null : phoneNumber;
       // Always in the same breath as phoneNumber. Updating one without the
       // other would leave this member signing in with their OLD number.
       updateData.phoneDial = toDialString(phoneNumber);
@@ -153,6 +206,8 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
 
     if (password) {
       updateData.passwordHash = await hashPassword(password);
+      // An admin-set password is a usable one: not waiting on /activate (0071).
+      if (!targetUser.activatedAt) updateData.activatedAt = new Date();
     }
 
     /**
@@ -205,7 +260,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
       grantCompanyIds = valid.map((c: any) => c.id);
       if (grantCompanyIds.length === 0) {
         return NextResponse.json({
-          error: 'A member has to work on at least one company.',
+          error: 'A user has to work on at least one company.',
         }, { status: 400 });
       }
 
@@ -240,7 +295,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
             const name = valid.find((c: any) => c.id === companyId)?.name;
             return NextResponse.json({
               error: `${name || 'That company'} is full. Your plan allows ${seatCap} `
-                + 'member(s) per company. Upgrade or buy an add-on to add more.',
+                + 'user(s) per company. Upgrade or buy an add-on to add more.',
             }, { status: 403 });
           }
         }
@@ -330,7 +385,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
         userId: currentUser.id,
         action: ACTIONS.user.update,
         details: auditSentence('update', {
-          kind: 'member',
+          kind: 'user',
           name: targetUser.name,
           note: editsCompanies
             ? `details, permissions and the ${grantCompanyIds.length} compan${grantCompanyIds.length === 1 ? 'y' : 'ies'} they work on`
@@ -344,8 +399,20 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
       return user;
     });
 
-    const { passwordHash: _, ...safeUser } = updatedUser;
-    return NextResponse.json({ success: true, user: safeUser });
+    const invite = autoEnable
+      ? await sendMemberInvite({
+        tenantId: currentUser.tenantId,
+        actor: currentUser,
+        member: {
+          id: updatedUser.id, name: updatedUser.name,
+          email: updatedUser.email, phoneNumber: updatedUser.phoneNumber,
+        },
+        req,
+      })
+      : null;
+
+    const safeUser = maskPendingSeat(omitUserSecrets(updatedUser));
+    return NextResponse.json({ success: true, user: safeUser, invite });
   } catch (error) {
     if (isDuplicatePhone(error)) {
       return NextResponse.json({ error: DUPLICATE_PHONE_MESSAGE }, { status: 400 });
@@ -455,7 +522,7 @@ export async function DELETE(req: Request, { params }: { params: Promise<{ id: s
     const isHolder = targetUser.role === 'STANDARD';
     if (isHolder && !parsed.success) {
       return NextResponse.json(
-        { error: "Choose whether to keep or delete this member's records before removing them." },
+        { error: "Choose whether to keep or delete this user's records before removing them." },
         { status: 400 },
       );
     }
@@ -479,7 +546,7 @@ export async function DELETE(req: Request, { params }: { params: Promise<{ id: s
         userId: currentUser.id,
         action: ACTIONS.user.delete,
         details: auditSentence('delete', {
-          kind: 'member',
+          kind: 'user',
           name: targetUser.name,
           note: mode === 'delete'
             ? `${removed.counts.documents} record(s) and ${removed.counts.passwords} password(s) `
@@ -500,7 +567,7 @@ export async function DELETE(req: Request, { params }: { params: Promise<{ id: s
 
     return NextResponse.json({
       success: true,
-      message: 'Member removed successfully',
+      message: 'User removed successfully',
       deleted: outcome.counts,
     });
   } catch (error) {

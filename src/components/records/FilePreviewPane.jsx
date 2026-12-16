@@ -1,10 +1,15 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import { AlertCircle, ChevronLeft, ChevronRight, FileText, Loader2 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import {
+  AlertCircle, ChevronLeft, ChevronRight, FileText, Loader2, Maximize, RotateCcw, RotateCw, Save,
+  ZoomIn, ZoomOut,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { fetchRecordBlob } from '@/lib/sharePrintHelper';
 import { canDisplayPdf, previewKind } from '@/lib/records/inlineRender';
+import { rotateImageUrl } from '@/lib/records/rotateImage';
 
 /**
  * ╔══════════════════════════════════════════════════════════════════════════╗
@@ -58,12 +63,39 @@ export default function FilePreviewPane({
    *  Document Manager offers a download there, which is the only way to read a
    *  .docx or .xlsx at all. */
   fallbackAction = null,
+  /** The turn saved on the record (0 | 90 | 180 | 270, degrees clockwise). */
+  rotation = 0,
+  /**
+   * Saves a new turn: `(degrees) => Promise`, rejecting on failure. Omit it and
+   * the buttons still turn the image for this session, but nothing is
+   * remembered — a picked `File` has no record to remember it on, and a member
+   * who may only view one should not rewrite it for everyone else.
+   */
+  onRotate = /** @type {((degrees: number) => Promise<unknown>) | undefined} */ (undefined),
+  /**
+   * Makes a turn PERMANENT: `(degrees) => Promise<{ mode: 'file' | 'view' }>`,
+   * rejecting on failure (see `applyRotation`). When given it replaces
+   * `onRotate`: the buttons only turn a DRAFT, and a "Save rotation" button
+   * rewrites the stored file so download and print come out upright too.
+   * `mode: 'view'` means the type could not be rewritten and only the display
+   * preference was kept.
+   */
+  onSaveRotation = /** @type {((degrees: number) => Promise<{ mode?: string } | void>) | undefined} */ (undefined),
+  /** A modal with room to spare: give a PDF most of the viewport's height
+   *  instead of the 350px minimum, which showed a whole page as a postage stamp. */
+  tall = false,
 }) {
   const [url, setUrl] = useState('');
   const [text, setText] = useState('');
   const [servedType, setServedType] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  // The bytes behind `url`, so a draft PDF turn can be made without fetching a
+  // blob: URL back (which a connect-src policy may refuse).
+  const [blob, setBlob] = useState(null);
+  // Bumped after a save so the stored file is fetched again, now turned.
+  const [reloadKey, setReloadKey] = useState(0);
+  const [saving, setSaving] = useState(false);
 
   const isFile = source?.kind === 'file';
   const file = isFile ? source.file : null;
@@ -103,6 +135,145 @@ export default function FilePreviewPane({
     page: Math.min(pageCount, Math.max(1, next)),
   });
 
+  const kind = previewKind(servedType);
+
+  /**
+   * ── ZOOM (images only) ────────────────────────────────────────────────────
+   *
+   * 0 = the whole image fitted inside the frame; otherwise a multiple of the
+   * frame's width, scrolled inside it. A full-page scan (an e-Aadhaar PDF is
+   * stored as one A4 JPEG) is mostly small print, which fitting to the frame
+   * shows too small to read, so the member can step in. Keyed to the document
+   * like the page and the turn: zoom made on one must not follow into the next.
+   */
+  const [zoomState, setZoomState] = useState({ key: sourceKey, level: 0 });
+  const zoom = zoomState.key === sourceKey ? zoomState.level : 0;
+  const setZoom = (level) => setZoomState({ key: sourceKey, level });
+  const zoomIn = () => setZoom(ZOOM_STEPS[Math.min(ZOOM_STEPS.length - 1, ZOOM_STEPS.indexOf(zoom) + 1)]);
+  const zoomOut = () => setZoom(ZOOM_STEPS[Math.max(0, ZOOM_STEPS.indexOf(zoom) - 1)]);
+
+  /**
+   * ── THE TURN: SAVED ON THE RECORD, KEYED TO ITS DOCUMENT ──────────────────
+   *
+   * Same keying as the page above, for the same reason: a turn made on one
+   * document must not follow the member into the next. `rotation` is the saved
+   * value; `turnState` only exists once they have pressed a button.
+   */
+  const saved = normaliseTurn(rotation);
+  const [turnState, setTurnState] = useState({ key: sourceKey, deg: saved });
+  const deg = turnState.key === sourceKey ? turnState.deg : saved;
+  // The last value the server confirmed, to fall back to when a save fails.
+  const confirmed = useRef({ key: sourceKey, deg: saved });
+  // Saves go out one at a time, in order, so a fast double press cannot land
+  // the older value last.
+  const saveChain = useRef(Promise.resolve());
+  if (confirmed.current.key !== sourceKey) confirmed.current = { key: sourceKey, deg: saved };
+
+  // Set when the server could only keep the turn as a display preference (a
+  // HEIC, a TIFF…): `deg` is then already saved, so there is nothing to offer.
+  const [viewSaved, setViewSaved] = useState({ key: '', deg: 0 });
+  const baseline = viewSaved.key === sourceKey ? viewSaved.deg : 0;
+  const canSave = Boolean(onSaveRotation) && !isFile;
+  const dirty = canSave && deg !== baseline;
+
+  const save = async () => {
+    if (!canSave || saving || !dirty) return;
+    const forKey = sourceKey;
+    const forDeg = deg;
+    setSaving(true);
+    try {
+      const outcome = await onSaveRotation(forDeg);
+      if (outcome?.mode === 'view') {
+        setViewSaved({ key: forKey, deg: forDeg });
+        toast.message('Saved for viewing only', {
+          id: 'preview-rotation',
+          description: 'This file type cannot be rotated permanently, so downloads stay as scanned.',
+        });
+      } else {
+        setTurnState({ key: forKey, deg: 0 });
+        setViewSaved({ key: forKey, deg: 0 });
+        setReloadKey((k) => k + 1);
+        toast.success('Rotation saved to the file', { id: 'preview-rotation' });
+      }
+    } catch (err) {
+      toast.error(err?.message || 'Could not save the rotation', { id: 'preview-rotation' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const turn = (delta) => {
+    const next = normaliseTurn(deg + delta);
+    setTurnState({ key: sourceKey, deg: next });
+    // With a Save button the turn is a draft: nothing is remembered until it is
+    // pressed. Without one, the old behaviour — remembered as it is made.
+    if (!onRotate || onSaveRotation) return;
+    const forKey = sourceKey;
+    saveChain.current = saveChain.current
+      .then(() => onRotate(next))
+      .then(() => { confirmed.current = { key: forKey, deg: next }; })
+      .catch(() => {
+        toast.error('Could not save the rotation', { id: 'preview-rotation' });
+        if (confirmed.current.key === forKey) {
+          setTurnState({ key: forKey, deg: confirmed.current.deg });
+        }
+      });
+  };
+
+  // The turned image, made once per (image, turn). Until it is ready — or if
+  // this browser cannot make it — the original is shown rather than nothing.
+  const [turned, setTurned] = useState({ src: '', deg: 0, out: '' });
+  useEffect(() => {
+    if (kind !== 'image' || !url || deg === 0) return undefined;
+    let cancelled = false;
+    let made = '';
+    rotateImageUrl(url, deg)
+      .then((out) => {
+        if (cancelled) {
+          if (out !== url) URL.revokeObjectURL(out);
+          return;
+        }
+        made = out;
+        setTurned({ src: url, deg, out });
+      })
+      .catch(() => {
+        if (!cancelled) toast.error('This image is too large to rotate here', { id: 'preview-rotation' });
+      });
+    return () => {
+      cancelled = true;
+      if (made && made !== url) URL.revokeObjectURL(made);
+    };
+  }, [kind, url, deg]);
+  const shownUrl = deg !== 0 && turned.src === url && turned.deg === deg ? turned.out : url;
+
+  // The same for a PDF, turned by setting each page's /Rotate (pdf-lib, loaded
+  // only when a PDF is actually turned). The server uses the very same function
+  // to make it permanent, so what is previewed here is what gets stored.
+  const [turnedPdf, setTurnedPdf] = useState({ src: '', deg: 0, out: '' });
+  useEffect(() => {
+    if (kind !== 'pdf' || !url || !blob || deg === 0) return undefined;
+    let cancelled = false;
+    let made = '';
+    (async () => {
+      const { rotatePdfBytes } = await import('@/lib/records/rotatePdf');
+      const out = await rotatePdfBytes(new Uint8Array(await blob.arrayBuffer()), deg);
+      const objectUrl = URL.createObjectURL(new Blob([out], { type: 'application/pdf' }));
+      if (cancelled) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+      made = objectUrl;
+      setTurnedPdf({ src: url, deg, out: objectUrl });
+    })().catch(() => {
+      if (!cancelled) toast.error('This PDF could not be rotated here', { id: 'preview-rotation' });
+    });
+    return () => {
+      cancelled = true;
+      if (made) URL.revokeObjectURL(made);
+    };
+  }, [kind, url, blob, deg]);
+  const shownPdfUrl = deg !== 0 && turnedPdf.src === url && turnedPdf.deg === deg ? turnedPdf.out : url;
+
   useEffect(() => {
     if (!renderable) {
       setUrl('');
@@ -141,6 +312,7 @@ export default function FilePreviewPane({
       }
 
       objectUrl = URL.createObjectURL(file);
+      setBlob(file);
       setUrl(objectUrl);
       setLoading(false);
       return () => {
@@ -163,6 +335,7 @@ export default function FilePreviewPane({
           return;
         }
         objectUrl = made.url || '';
+        setBlob(made.blob || null);
         setUrl(made.url || '');
         setText(made.text || '');
         setServedType(made.mimeType || '');
@@ -180,7 +353,7 @@ export default function FilePreviewPane({
       if (objectUrl) URL.revokeObjectURL(objectUrl);
       setUrl('');
     };
-  }, [renderable, isFile, file, filePath, page]);
+  }, [renderable, isFile, file, filePath, page, reloadKey]);
 
   const frame = `flex flex-col overflow-hidden rounded-xl bg-background/25 p-3 ${className}`;
   const centred = 'flex flex-1 items-center justify-center overflow-auto';
@@ -215,6 +388,94 @@ export default function FilePreviewPane({
       </Button>
     </div>
   ) : null;
+
+  /** Rotate left / right — images and PDFs; a text preview has nothing to turn.
+   *  With `onSaveRotation`, a Save button appears once there is a turn to keep. */
+  const turnBar = (
+    <div className="mt-2 flex shrink-0 items-center justify-center gap-1">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-7 gap-1 px-2"
+        aria-label="Rotate left"
+        title="Rotate left"
+        disabled={saving}
+        onClick={() => turn(-90)}
+      >
+        <RotateCcw size={14} />
+        <span className="text-xs">Rotate left</span>
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className="h-7 gap-1 px-2"
+        aria-label="Rotate right"
+        title="Rotate right"
+        disabled={saving}
+        onClick={() => turn(90)}
+      >
+        <RotateCw size={14} />
+        <span className="text-xs">Rotate right</span>
+      </Button>
+      {kind === 'image' && (
+        <>
+          <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2"
+            aria-label="Zoom out"
+            title="Zoom out"
+            disabled={zoom === 0}
+            onClick={zoomOut}
+          >
+            <ZoomOut size={14} />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2"
+            aria-label="Fit to window"
+            title="Fit the whole page in the window"
+            disabled={zoom === 0}
+            onClick={() => setZoom(0)}
+          >
+            <Maximize size={14} />
+            <span className="text-xs">Fit</span>
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2"
+            aria-label="Zoom in"
+            title="Zoom in"
+            disabled={zoom === ZOOM_STEPS[ZOOM_STEPS.length - 1]}
+            onClick={zoomIn}
+          >
+            <ZoomIn size={14} />
+          </Button>
+        </>
+      )}
+      {dirty && (
+        <Button
+          type="button"
+          size="sm"
+          className="ml-2 h-7 gap-1 px-3"
+          disabled={saving}
+          title="Rotate the stored file so downloads and prints are upright too"
+          onClick={save}
+        >
+          {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+          <span className="text-xs">{saving ? 'Saving…' : 'Save rotation'}</span>
+        </Button>
+      )}
+    </div>
+  );
 
   if (!source) {
     return (
@@ -261,14 +522,33 @@ export default function FilePreviewPane({
     );
   }
 
-  const kind = previewKind(servedType);
-
   if (kind === 'image') {
+    const fitted = zoom === 0;
     return (
-      <div className={frame}>
-        <div className={centred}>
-          <img src={url} alt={name} className="max-h-full max-w-full rounded-lg object-contain shadow" />
+      <div
+        className={frame}
+        // The same definite height the PDF gets, or `max-h-full` below has
+        // nothing to resolve against and a tall page overflows instead of fitting.
+        style={tall ? { height: 'max(380px, calc(100vh - 320px))', maxHeight: 'none' } : undefined}
+      >
+        {/* `m-auto` on the image rather than centring the box: a centred flex box
+            clips the top and left of anything larger than itself, which is
+            exactly what a zoomed page is. */}
+        <div className="flex min-h-0 flex-1 overflow-auto">
+          <img
+            src={shownUrl}
+            alt={name}
+            title={fitted ? 'Click to enlarge' : 'Click to fit the page'}
+            onClick={() => setZoom(fitted ? ZOOM_STEPS[1] : 0)}
+            className={`m-auto shrink-0 rounded-lg shadow ${
+              fitted ? 'max-h-full max-w-full cursor-zoom-in object-contain' : 'h-auto max-w-none cursor-zoom-out'
+            }`}
+            style={fitted
+              ? (tall ? undefined : { maxHeight: '65vh' })
+              : { width: `${zoom * 100}%` }}
+          />
         </div>
+        {turnBar}
         {pager}
       </div>
     );
@@ -276,12 +556,20 @@ export default function FilePreviewPane({
 
   if (kind === 'pdf') {
     return (
-      <div className={frame}>
+      <div
+        className={frame}
+        // A definite height, or `h-full` inside the min-height-only flex frame
+        // resolves to the 350px minimum and the browser shrinks a whole page into
+        // it. `view=FitH` opens at page width so text is legible, and the page
+        // scrolls inside the frame.
+        style={tall ? { height: 'max(380px, calc(100vh - 320px))', maxHeight: 'none' } : undefined}
+      >
         <iframe
-          src={`${url}#toolbar=0`}
+          src={`${shownPdfUrl}#toolbar=0&view=FitH`}
           title={`Preview: ${name}`}
-          className="h-full w-full flex-1 rounded-lg border-none shadow"
+          className="min-h-0 w-full flex-1 rounded-lg border-none shadow"
         />
+        {turnBar}
         {pager}
       </div>
     );
@@ -316,6 +604,15 @@ export default function FilePreviewPane({
       {pager}
     </div>
   );
+}
+
+/** Zoom levels: 0 is "fit the whole image", the rest are multiples of the frame width. */
+const ZOOM_STEPS = [0, 1, 1.5, 2, 3];
+
+/** Any number of degrees as one of 0 | 90 | 180 | 270. Junk is upright. */
+function normaliseTurn(degrees) {
+  const n = Math.round(Number(degrees) / 90);
+  return Number.isFinite(n) ? (((n % 4) + 4) % 4) * 90 : 0;
 }
 
 /** Bytes as something a person reads without counting zeroes. */

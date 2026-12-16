@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { hasDriveFileScope } from '../googleDrive';
+import { getStorageReadiness, notReadyMessage } from '../storageDrives/readiness';
 
 /**
  * Which storage path a tenant's records take.
@@ -41,9 +42,12 @@ export function usesVault(tenant: VaultModeTenant | null | undefined): boolean {
 /**
  * Gate for any route that stores a file.
  *
- * Google Drive is mandatory: DocsNX holds metadata and nothing else, so without
- * a grant there is genuinely nowhere for the bytes to go. Returns a response to
- * return directly, or null to proceed.
+ * Storing needs Google Drive: DocsNX holds metadata and nothing else, so without
+ * a grant there is genuinely nowhere for the bytes to go. Drive is optional at
+ * sign-up, so this is where a skipped workspace is told — the client turns the
+ * `DRIVE_NOT_CONNECTED` body into a "Connect Google Drive" prompt
+ * (src/lib/driveConnectPrompt.ts). Returns a response to return directly, or
+ * null to proceed.
  *
  *   const blocked = requireDriveConnected(user.tenant);
  *   if (blocked) return blocked;
@@ -79,6 +83,56 @@ export function requireDriveConnected(
       error: message,
       retryable: false,
       reconnectUrl: '/settings?connect=google',
+    },
+    { status: 400 }
+  );
+}
+
+/* ------------------------------------------------------------------ *
+ * Workspace-aware gates
+ *
+ * The functions above read only the tenant row, which can describe nothing but
+ * the original Google grant. A workspace can now write to OneDrive, or to its
+ * own drive, so these ask the workspace.
+ * ------------------------------------------------------------------ */
+
+/**
+ * `usesVault`, for a workspace. True when it has a usable drive to store into.
+ * Also honours the tenant's `vaultMode: 'db'` opt-out, as `getVaultMode` does.
+ */
+export async function usesVaultFor(
+  tenant: (VaultModeTenant & { id: string }) | null | undefined,
+  companyId: string | null | undefined
+): Promise<boolean> {
+  if (!tenant) return false;
+  if (tenant.vaultMode === 'db') return false;
+  return (await getStorageReadiness(tenant, companyId)).ready;
+}
+
+/**
+ * `requireDriveConnected`, for a workspace: a response to return directly when
+ * the workspace has nowhere to store files, or null to proceed. Same body shape,
+ * so the client keeps one contract for "your drive needs attention".
+ */
+export async function requireStorageConnected(
+  tenant: (VaultModeTenant & { id: string }) | null | undefined,
+  companyId: string | null | undefined
+): Promise<NextResponse | null> {
+  if (!tenant) return requireDriveConnected(tenant);
+  const readiness = await getStorageReadiness(tenant, companyId);
+  if (readiness.ready) return null;
+
+  const message = notReadyMessage(readiness);
+  return NextResponse.json(
+    {
+      success: false,
+      status: 'DRIVE_NOT_CONNECTED',
+      message,
+      error: message,
+      retryable: false,
+      // The company's own Settings when the gap is the company's, so the link
+      // lands where the fix is.
+      reconnectUrl: companyId ? `/settings?company=${companyId}&connect=storage` : '/settings?connect=storage',
     },
     { status: 400 }
   );

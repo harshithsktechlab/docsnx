@@ -142,7 +142,7 @@ vi.mock('@/lib/documentCategoryResolver', () => ({
     id: 'cat-1', moduleKey: 'identity', documentKey: 'pan_card', documentName: 'PAN Card',
   })),
 }));
-vi.mock('@/lib/vault/vaultMode', () => ({ usesVault: () => true }));
+vi.mock('@/lib/vault/vaultMode', () => ({ usesVault: () => true, usesVaultFor: async () => true }));
 vi.mock('@/lib/profileUpdater', () => ({ autoUpdateProfile: vi.fn(async () => {}) }));
 vi.mock('@/lib/audit', async () => ({
   writeAudit: vi.fn(async () => {}),

@@ -8,6 +8,9 @@ import {
   sanitizeReturnTo,
   signOAuthState,
 } from '@/lib/googleDrive';
+import { isTrialEnded } from '@/lib/trial';
+import { companyOfTenant } from '@/lib/storageDrives/connections';
+import { signStorageOAuthState } from '@/lib/storageDrives/oauthState';
 
 export const dynamic = 'force-dynamic';
 
@@ -41,6 +44,12 @@ export async function GET(req: Request) {
     return NextResponse.redirect(new URL('/login', getRequestOrigin(req)));
   }
 
+  // An ended free trial leaves billing only — a browser navigation, so it is
+  // sent there rather than answered with a 402 body.
+  if (isTrialEnded(user.tenant)) {
+    return NextResponse.redirect(new URL('/billing?expired=1', getRequestOrigin(req)));
+  }
+
   const { searchParams } = new URL(req.url);
   const returnTo = sanitizeReturnTo(searchParams.get('returnTo'));
 
@@ -50,6 +59,17 @@ export async function GET(req: Request) {
 
   if (!isGoogleOAuthConfigured()) {
     return backTo(req, returnTo, 'not_configured');
+  }
+
+  // A company's OWN drive, or a reconnect that must not move new files, carries
+  // more than the original Personal flow's state can say. Everything else is the
+  // flow exactly as it was.
+  const companyId = searchParams.get('companyId');
+  const activate = searchParams.get('activate') !== '0';
+  const replace = searchParams.get('replace') === '1';
+  const extended = Boolean(companyId) || !activate || replace;
+  if (companyId && !(await companyOfTenant(user.tenantId, companyId))) {
+    return backTo(req, returnTo, 'forbidden');
   }
 
   const oauth2Client = getGoogleOAuthClient(req);
@@ -80,12 +100,23 @@ export async function GET(req: Request) {
     // `origin` travels with the flow so the callback can return the admin to the
     // host they started on. The callback itself always runs on the registered
     // redirect host, which may not be this one.
-    state: signOAuthState({
-      tenantId: user.tenantId,
-      userId: user.id,
-      returnTo,
-      origin: getRequestOrigin(req),
-    }),
+    state: extended
+      ? signStorageOAuthState({
+        tenantId: user.tenantId,
+        userId: user.id,
+        returnTo,
+        origin: getRequestOrigin(req),
+        provider: 'google_drive',
+        companyId: companyId || null,
+        activate,
+        replace,
+      })
+      : signOAuthState({
+        tenantId: user.tenantId,
+        userId: user.id,
+        returnTo,
+        origin: getRequestOrigin(req),
+      }),
   });
 
   return NextResponse.redirect(authorizationUrl);

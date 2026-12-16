@@ -449,6 +449,363 @@
       "when": 1786061450000,
       "tag": "0063_user_sign_in_disabled",
       "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1786061451000,
+      "tag": "0064_email_provider",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1786061452000,
+      "tag": "0065_travel_tickets_module",
+      "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1786061453000,
+      "tag": "0066_document_holders",
+      "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1786061454000,
+      "tag": "0067_business_others_catch_all",
+      "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "7",
+      "when": 1786061455000,
+      "tag": "0068_document_custom_subcategory",
+      "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1786061456000,
+      "tag": "0069_wealth_module",
+      "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "7",
+      "when": 1786061457000,
+      "tag": "0070_fold_wealth_into_bank",
+      "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1786061458000,
+      "tag": "0071_member_activation",
+      "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1786061459000,
+      "tag": "0072_discount_multi_restrict",
+      "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1786061460000,
+      "tag": "0073_purchase_bills_category",
+      "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1786061461000,
+      "tag": "0074_precious_metals_purchases",
+      "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1786062461000,
+      "tag": "0075_ai_usage_detail",
+      "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "7",
+      "when": 1786063461000,
+      "tag": "0076_ai_usage_attribution",
+      "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "7",
+      "when": 1786064461000,
+      "tag": "0077_manual_grant_payments",
+      "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "7",
+      "when": 1786065461000,
+      "tag": "0078_credit_ledger_reconcile",
+      "breakpoints": true
+    },
+    {
+      "idx": 79,
+      "version": "7",
+      "when": 1786066461000,
+      "tag": "0079_payment_method_coupon_free",
+      "breakpoints": true
+    },
+    {
+      "idx": 80,
+      "version": "7",
+      "when": 1786067461000,
+      "tag": "0080_user_avatars",
+      "breakpoints": true
+    },
+    {
+      "idx": 81,
+      "version": "7",
+      "when": 1786068461000,
+      "tag": "0081_identities",
+      "breakpoints": true
+    },
+    {
+      "idx": 82,
+      "version": "7",
+      "when": 1786069461000,
+      "tag": "0082_shared_identity_memberships",
+      "breakpoints": true
+    },
+    {
+      "idx": 83,
+      "version": "7",
+      "when": 1786070461000,
+      "tag": "0083_ai_analysis_permission",
+      "breakpoints": true
+    },
+    {
+      "idx": 84,
+      "version": "7",
+      "when": 1786070521000,
+      "tag": "0084_module_other_subcategories",
+      "breakpoints": true
+    },
+    {
+      "idx": 85,
+      "version": "7",
+      "when": 1786156921000,
+      "tag": "0085_document_rotation",
+      "breakpoints": true
+    },
+    {
+      "idx": 86,
+      "version": "7",
+      "when": 1786243321000,
+      "tag": "0086_credit_pools",
+      "breakpoints": true
+    },
+    {
+      "idx": 87,
+      "version": "7",
+      "when": 1786329721000,
+      "tag": "0087_search_keyword_tracking",
+      "breakpoints": true
+    },
+    {
+      "idx": 88,
+      "version": "7",
+      "when": 1786416121000,
+      "tag": "0088_search_keywords_single_table",
+      "breakpoints": true
+    },
+    {
+      "idx": 89,
+      "version": "7",
+      "when": 1786502521000,
+      "tag": "0089_tenant_personal_workspace_name",
+      "breakpoints": true
+    },
+    {
+      "idx": 90,
+      "version": "7",
+      "when": 1786588921000,
+      "tag": "0090_system_config_profile_field_options",
+      "breakpoints": true
+    },
+    {
+      "idx": 91,
+      "version": "7",
+      "when": 1786675321000,
+      "tag": "0091_app_branding",
+      "breakpoints": true
+    },
+    {
+      "idx": 92,
+      "version": "7",
+      "when": 1786675322000,
+      "tag": "0092_rename_member_seat_to_user",
+      "breakpoints": true
+    },
+    {
+      "idx": 93,
+      "version": "7",
+      "when": 1786675323000,
+      "tag": "0093_password_reset_otps",
+      "breakpoints": true
+    },
+    {
+      "idx": 94,
+      "version": "7",
+      "when": 1786761723000,
+      "tag": "0094_scan_limits",
+      "breakpoints": true
+    },
+    {
+      "idx": 95,
+      "version": "7",
+      "when": 1786848123000,
+      "tag": "0095_sales_marketing_subcategories",
+      "breakpoints": true
+    },
+    {
+      "idx": 96,
+      "version": "7",
+      "when": 1786934523000,
+      "tag": "0096_resume_cv_subcategories",
+      "breakpoints": true
+    },
+    {
+      "idx": 97,
+      "version": "7",
+      "when": 1787020923000,
+      "tag": "0097_client_documents",
+      "breakpoints": true
+    },
+    {
+      "idx": 98,
+      "version": "7",
+      "when": 1787107323000,
+      "tag": "0098_client_document_categories",
+      "breakpoints": true
+    },
+    {
+      "idx": 99,
+      "version": "7",
+      "when": 1787193723000,
+      "tag": "0099_client_type_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 100,
+      "version": "7",
+      "when": 1787280123000,
+      "tag": "0100_client_documents_member_permissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 101,
+      "version": "7",
+      "when": 1787366523000,
+      "tag": "0101_free_trial",
+      "breakpoints": true
+    },
+    {
+      "idx": 102,
+      "version": "7",
+      "when": 1787452923000,
+      "tag": "0102_ai_fallback_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 103,
+      "version": "7",
+      "when": 1787539323000,
+      "tag": "0103_corporate_health_insurance",
+      "breakpoints": true
+    },
+    {
+      "idx": 104,
+      "version": "7",
+      "when": 1787625723000,
+      "tag": "0104_email_sync",
+      "breakpoints": true
+    },
+    {
+      "idx": 105,
+      "version": "7",
+      "when": 1787712123000,
+      "tag": "0105_email_connection_shares",
+      "breakpoints": true
+    },
+    {
+      "idx": 106,
+      "version": "7",
+      "when": 1787798523000,
+      "tag": "0106_storage_connections",
+      "breakpoints": true
+    },
+    {
+      "idx": 107,
+      "version": "7",
+      "when": 1787884923000,
+      "tag": "0107_drop_unused_pointer_columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 108,
+      "version": "7",
+      "when": 1787971323000,
+      "tag": "0108_storage_migrations",
+      "breakpoints": true
+    },
+    {
+      "idx": 109,
+      "version": "7",
+      "when": 1788057723000,
+      "tag": "0109_storage_migration_files",
+      "breakpoints": true
+    },
+    {
+      "idx": 110,
+      "version": "7",
+      "when": 1788144123000,
+      "tag": "0110_storage_migration_scope",
+      "breakpoints": true
+    },
+    {
+      "idx": 111,
+      "version": "7",
+      "when": 1788230523000,
+      "tag": "0111_migration_limit",
+      "breakpoints": true
+    },
+    {
+      "idx": 112,
+      "version": "7",
+      "when": 1788316923000,
+      "tag": "0112_old_drive_cleanup",
+      "breakpoints": true
+    },
+    {
+      "idx": 113,
+      "version": "7",
+      "when": 1788403323000,
+      "tag": "0113_replaced_connections",
+      "breakpoints": true
+    },
+    {
+      "idx": 114,
+      "version": "7",
+      "when": 1788489723000,
+      "tag": "0114_cleanup_source_key_length",
+      "breakpoints": true
     }
   ]
 }

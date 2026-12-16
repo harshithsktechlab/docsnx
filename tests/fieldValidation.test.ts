@@ -127,6 +127,15 @@ describe('dates', () => {
     const d = spec({ fieldKey: 'issue_date', fieldLabel: 'Issue Date', dataType: 'date', validation: {} });
     expect(validateField(d, 'not a date')).toMatch(/valid date/i);
   });
+
+  it('reads a slashed date day-first and refuses half-typed or impossible ones', () => {
+    const d = spec({ fieldKey: 'issue_date', fieldLabel: 'Issue Date', dataType: 'date', validation: {} });
+    expect(validateField(d, '16/10/2026')).toBeNull();
+    // The engine's own parser reads both of these as real days.
+    expect(validateField(d, '05/10')).toMatch(/valid date/i);
+    expect(validateField(d, '02/31/2026')).toMatch(/valid date/i);
+    expect(validateField(d, '31/02/2026')).toMatch(/valid date/i);
+  });
 });
 
 describe('cross-field rules', () => {
@@ -181,6 +190,28 @@ describe('custom fields', () => {
     expect(normaliseCustomFields('not json')).toBeNull();
     expect(normaliseCustomFields([])).toBeNull();
     expect(normaliseCustomFields(undefined)).toBeNull();
+  });
+});
+
+describe('registration number', () => {
+  const reg = (over: Partial<FieldSpec> = {}) =>
+    spec({
+      fieldKey: 'registration_number',
+      fieldLabel: 'Registration Number',
+      validation: FIELD_FORMATS.registration_number,
+      ...over,
+    });
+
+  it('accepts numbers as registrars print them, separators included', () => {
+    for (const v of ['365/2021', 'B-12/2020', '123(A)/2019', 'MH 31 AB 1234', 'REG.0042_21']) {
+      expect(validateField(reg(), v), v).toBeNull();
+    }
+  });
+
+  it('still rejects junk', () => {
+    for (const v of ['/2021', '@@@@', '--', '12']) {
+      expect(validateField(reg(), v), v).not.toBeNull();
+    }
   });
 });
 

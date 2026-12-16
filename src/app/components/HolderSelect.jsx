@@ -24,17 +24,18 @@
  * added as a member, and the only way out was to abandon the half-filled
  * upload, walk to the Members screen, and start the document again.
  *
- * So the picker carries the way out. "+" opens the Members screen's add dialog
- * in a NEW TAB — deliberately not a navigation and deliberately not an
- * embedded quick-add form:
+ * So the picker carries the way out. "+" opens the Add User dialog right over
+ * the form, in the same window:
  *
- *   • a new tab because this form is never unmounted, so the attached file, the
- *     scan results and every typed field are still there when the user gets
- *     back. A same-tab navigation loses the file, and a File cannot be stashed
- *     and restored.
- *   • the real dialog rather than a cut-down copy because adding a member means
- *     a temporary password and a permission matrix, and a second, simpler,
- *     subtly-different add form is how those two drift apart.
+ *   • the form underneath is never unmounted, so the attached file, the scan
+ *     results and every typed field are exactly as they were when the dialog
+ *     closes. (Navigating away would lose the file — a File cannot be stashed
+ *     and restored — which is why this once opened a second browser tab.)
+ *   • the dialog is the Users screen's own (`AddMemberDialog`), not a cut-down
+ *     copy: adding a member means an invite and a permission matrix, and a
+ *     second, simpler, subtly-different add form is how those two drift apart.
+ *   • once the member exists this picker selects them, and every other picker
+ *     on the page gets them in its list.
  *
  * Admins only: `POST /api/users` is TENANT_ADMIN-gated, so for anyone else the
  * button is a promise the server would refuse. `canAddMembers` comes from
@@ -46,11 +47,12 @@
  * record from anyone.
  */
 import { useEffect, useRef, useState } from 'react';
-import { Building2, Check, Pencil, Plus, X } from 'lucide-react';
+import { Building2, Check, ChevronDown, Pencil, Plus, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
@@ -58,9 +60,10 @@ import {
   Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
 import { useParams } from 'next/navigation';
+import AddMemberDialog from '@/app/components/AddMemberDialog';
 import { useMembers } from '@/hooks/useMembers';
 import { apiCall } from '@/lib/net/apiRequest';
-import { indexMembers, normalizeName } from '@/lib/records/holderMatch';
+import { findMember, indexMembers } from '@/lib/records/holderMatch';
 import { companyNameMismatch, COMPANY_HOLDER } from '@/lib/records/holderScope';
 
 /** The "no particular member" sentinel. `<Select>` cannot hold an empty value. */
@@ -77,6 +80,24 @@ export function holderValue(holderId) {
 /** Turn the control's value into what the API expects. */
 export function holderPayload(value) {
   return value === ALL_MEMBERS ? '' : value;
+}
+
+/**
+ * ── SEVERAL MEMBERS (`multiple`) ───────────────────────────────────────────
+ * A marriage certificate belongs to two people, a family policy to three of
+ * five. With `multiple` the value is an ARRAY (drizzle/0066):
+ *
+ *   null / undefined  → nothing chosen yet (an untouched required picker)
+ *   []                → All members
+ *   [id, …]           → those members; the first is the primary holder
+ *
+ * Seed an edit form from a record with `holderValues(record)`.
+ */
+export function holderValues(record) {
+  if (!record) return [];
+  const ids = (record.holders || []).map((h) => h.id).filter(Boolean);
+  if (ids.length > 0) return ids;
+  return record.holderId ? [record.holderId] : [];
 }
 
 /** Said when the control is empty and the form has been asked to save. */
@@ -100,10 +121,10 @@ export const HOLDER_REQUIRED_MESSAGE = 'Choose who this record belongs to';
 export function unmatchedHolderError(scannedName, { compact = false } = {}) {
   const name = typeof scannedName === 'string' ? scannedName.trim() : '';
   if (compact) {
-    return name ? `“${name}” is not a member` : 'Pick who this belongs to';
+    return name ? `“${name}” is not a user` : 'Pick who this belongs to';
   }
   return name
-    ? `The scan read “${name}” — no member by that name. Choose one, or + to add them.`
+    ? `The scan read “${name}” — no user by that name. Choose one, or + to add them.`
     : `${HOLDER_REQUIRED_MESSAGE} — the scan found no name.`;
 }
 
@@ -149,8 +170,17 @@ export default function HolderSelect({
    * of the name being corrected — and the scan hint uses its short form.
    */
   compact = false,
+  /** Allow several members — see `holderValues`. The value becomes an array. */
+  multiple = false,
+  /**
+   * Company workspaces only: called with true while the scan read a name that
+   * is neither the company's nor a member's and nothing has been chosen yet, so
+   * the form can refuse to save until the user answers "Belongs to".
+   */
+  onNeedsChoiceChange,
 }) {
-  const { members, canAddMembers } = useMembers();
+  const { members, canAddMembers, refresh } = useMembers();
+  const [pickerOpen, setPickerOpen] = useState(false);
   /**
    * ── "BELONGS TO" MEANS SOMETHING ELSE IN A COMPANY ───────────────────────
    *
@@ -178,7 +208,7 @@ export default function HolderSelect({
   /**
    * The inline rename. `null` when not editing, else the draft name.
    *
-   * Inline for the same reason "+" opens a new tab rather than navigating: this
+   * Inline for the same reason "+" opens a dialog rather than navigating: this
    * form is never unmounted, and the attached file and scan results must still
    * be here when the name is fixed. The name typed at sign-up is often not the
    * one on the documents ("Acme" vs "Acme Pvt Ltd"), and before this there was
@@ -229,32 +259,58 @@ export default function HolderSelect({
    * sent them there is the one that fills itself in. Guarded on an EMPTY value:
    * a choice already made, by hand or by the scan, is never overwritten.
    *
-   * `indexMembers` maps a name two members share to `null`, and that is the
-   * right answer to act on — pick nobody rather than file a passport under the
-   * wrong sibling.
+   * The same rule the server matched with (`findMember`): exact, else the
+   * closest member, and a tie answers `null` — pick nobody rather than file a
+   * passport under the wrong sibling.
    */
+  const untouched = multiple ? value == null : !value;
   useEffect(() => {
-    if (!suggestedName || value) return;
-    const key = normalizeName(suggestedName);
-    if (!key) return;
-    const matched = indexMembers(members).get(key);
-    if (matched) onChangeRef.current(matched);
-  }, [members, suggestedName, value]);
+    if (!suggestedName || !untouched) return;
+    const matched = findMember(suggestedName, indexMembers(members));
+    if (matched) onChangeRef.current(multiple ? [matched] : matched);
+  }, [members, suggestedName, untouched, multiple]);
 
-  const openAddMember = () => {
-    const params = new URLSearchParams({ add: '1', close: '1' });
-    if (suggestedName) params.set('name', suggestedName);
-    // In a company, ITS Members screen: that is what adds the person to this
-    // company rather than to the household.
-    const path = companyId ? `/business/${companyId}/users` : '/users';
-    // window.open, not <a target="_blank">: the Members tab closes ITSELF once
-    // the member is added, and window.close() is only reliable for a window
-    // that a script opened. Called straight from the click, so it counts as a
-    // user gesture and is not treated as a pop-up.
-    const opened = window.open(`${path}?${params.toString()}`, '_blank');
-    // Blocked anyway? Then a same-tab navigation, which costs this form but
-    // does not strand the user with a button that does nothing.
-    if (!opened) window.location.assign(`${path}?${params.toString()}`);
+  /**
+   * ── A SCANNED NAME THAT IS NOBODY HERE ────────────────────────────────────
+   * In a company the picker normally defaults to the company. That default is
+   * right until the scan reads a name that is neither the company's nor any
+   * member's ("HSK TECHLAB PRIVATE LIMITED" in Redpluto's workspace): then the
+   * document most likely belongs to someone else, and filing it under the
+   * company without asking is the silent wrong answer.
+   *
+   * So while the value is still untouched, the control has no default and the
+   * form is told (`onNeedsChoiceChange`) to refuse the save. Picking the
+   * company — an explicit `COMPANY_HOLDER` — or a member answers it; renaming
+   * the company to the scanned name makes the names agree, which also answers it.
+   * A matched member is adopted by the effect above, so it is never "nobody".
+   *
+   * `value` is read the way the single picker reads it: for `multiple`, null is
+   * untouched, `[]` is the company and `[id]` a member. An edit form seeds 'all'
+   * for a null holder, which is a stored answer, not an untouched control.
+   */
+  const effectiveValue = companyId && multiple
+    ? (value == null ? '' : (value[0] || COMPANY_HOLDER))
+    : value;
+  const needsChoice = Boolean(companyId)
+    && !effectiveValue
+    && Boolean(companyNameMismatch(companyName, suggestedName));
+  const onNeedsChoiceChangeRef = useRef(onNeedsChoiceChange);
+  onNeedsChoiceChangeRef.current = onNeedsChoiceChange;
+  useEffect(() => {
+    onNeedsChoiceChangeRef.current?.(needsChoice);
+  }, [needsChoice]);
+
+  const [addOpen, setAddOpen] = useState(false);
+
+  /**
+   * The member was just created from the dialog. Put them in every picker's
+   * list, then — only if this picker is still untouched — choose them: the
+   * admin clicked "+" on THIS picker precisely to file the record under them.
+   * A choice already made is never overwritten.
+   */
+  const handleMemberCreated = async (user) => {
+    await refresh();
+    if (user?.id && untouched) onChangeRef.current(multiple ? [user.id] : user.id);
   };
 
   const startRename = (name) => {
@@ -295,6 +351,7 @@ export default function HolderSelect({
   };
 
   const addMemberButton = canAddMembers && (
+    <>
     <Button
       // type="button" is load-bearing: this control sits inside <form>s
       // whose submit handler saves the record, and a bare <button>
@@ -303,14 +360,126 @@ export default function HolderSelect({
       variant="outline"
       size="icon"
       className="h-10 w-10 shrink-0"
-      onClick={openAddMember}
+      onClick={() => setAddOpen(true)}
       disabled={disabled}
-      aria-label="Add a member"
-      title="Add a member"
+      aria-label="Add a user"
+      title="Add a user"
     >
       <Plus size={16} />
     </Button>
+    {/* Mounted only while open: the Power Scan grid renders one picker per
+        row, and a dialog (with its permission matrix) per row is waste. */}
+    {addOpen && (
+      <AddMemberDialog
+        open
+        onOpenChange={setAddOpen}
+        companyId={companyId || null}
+        workspaceName={companyName || null}
+        initialName={suggestedName}
+        onCreated={handleMemberCreated}
+      />
+    )}
+    </>
   );
+
+  if (companyId && multiple) {
+    // A company record keeps ONE optional member (the company is the owner),
+    // so the multi-member value is adapted to the single picker below:
+    // [] is the company, [id] that member.
+    const single = value == null ? '' : (value[0] || COMPANY_HOLDER);
+    return (
+      <HolderSelect
+        value={single}
+        onChange={(v) => onChange(!v || v === COMPANY_HOLDER || v === ALL_MEMBERS ? [] : [v])}
+        disabled={disabled} id={id} label={label} className={className}
+        required={required} error={error} suggestedName={suggestedName} compact={compact}
+      />
+    );
+  }
+
+  if (multiple) {
+    const chosen = Array.isArray(value) ? value : [];
+    const nameOf = new Map(members.map((m) => [m.id, m.name]));
+    const named = chosen.map((memberId) => nameOf.get(memberId)).filter(Boolean);
+    let summary = '';
+    if (value != null && chosen.length === 0) summary = 'All users';
+    else if (chosen.length > 0) {
+      // Names the members list knows; anyone else (still loading, or since
+      // removed) is counted rather than shown as an id.
+      summary = named.slice(0, 2).join(', ');
+      const extra = chosen.length - Math.min(named.length, 2);
+      if (extra > 0) summary = summary ? `${summary} +${extra}` : `${chosen.length} users`;
+    }
+    const toggle = (memberId, on) => {
+      const next = on
+        ? [...chosen.filter((x) => x !== memberId), memberId]
+        : chosen.filter((x) => x !== memberId);
+      // Unticking the last member is "nothing chosen" on a required picker,
+      // never a silent switch to All members.
+      onChange(next.length === 0 && required ? null : next);
+    };
+    return (
+      <div className={`flex flex-col gap-1.5 ${className}`}>
+        {label ? (
+          <Label htmlFor={id}>
+            {label}
+            {required && <span className="text-danger-text ml-0.5">*</span>}
+          </Label>
+        ) : null}
+        <div className="flex items-center gap-1.5">
+          <Button
+            // Not a submit: this sits inside record forms.
+            type="button"
+            id={id}
+            variant="outline"
+            disabled={disabled}
+            onClick={() => setPickerOpen(true)}
+            title={summary || undefined}
+            className={`h-10 flex-1 min-w-0 justify-between px-3 font-normal ${error ? 'border-destructive' : ''}`}
+          >
+            <span className={`truncate ${summary ? '' : 'text-muted-foreground'}`}>
+              {summary || 'Select users'}
+            </span>
+            <ChevronDown size={16} className="shrink-0 opacity-50" />
+          </Button>
+          {addMemberButton}
+        </div>
+        {error ? <p className="text-xs font-medium text-danger-text">{error}</p> : null}
+        <Dialog open={pickerOpen} onOpenChange={setPickerOpen}>
+          <DialogContent className="sm:max-w-sm">
+            <DialogHeader>
+              <DialogTitle>{label || 'Belongs to'}</DialogTitle>
+            </DialogHeader>
+            <div className="flex max-h-[60vh] flex-col gap-1 overflow-y-auto">
+              <label className="flex cursor-pointer items-center gap-3 rounded-md px-2 py-2 hover:bg-muted">
+                <Checkbox
+                  checked={value != null && chosen.length === 0}
+                  onCheckedChange={(on) => onChange(on ? [] : (required ? null : []))}
+                />
+                <span className="text-sm font-medium">All users</span>
+              </label>
+              <div className="my-1 border-t" />
+              {members.map((m) => (
+                <label
+                  key={m.id}
+                  className="flex cursor-pointer items-center gap-3 rounded-md px-2 py-2 hover:bg-muted"
+                >
+                  <Checkbox
+                    checked={chosen.includes(m.id)}
+                    onCheckedChange={(on) => toggle(m.id, Boolean(on))}
+                  />
+                  <span className="truncate text-sm">{m.name}</span>
+                </label>
+              ))}
+            </div>
+            <DialogFooter>
+              <Button type="button" onClick={() => setPickerOpen(false)}>Done</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      </div>
+    );
+  }
 
   if (companyId) {
     // `canAddMembers` is `role === 'TENANT_ADMIN'` — the same gate the rename
@@ -320,7 +489,13 @@ export default function HolderSelect({
     // Only worth saying while nothing explains the name: once a member is
     // picked (or auto-adopted), the name on the document is accounted for.
     const scannedOther = memberChosen ? null : companyNameMismatch(companyName, suggestedName);
-    const shownError = renameError || error;
+    // Nothing chosen and the scanned name is nobody here: no default, a prompt.
+    const shownError = renameError || error
+      || (needsChoice
+        ? (compact
+          ? 'Pick who this belongs to'
+          : 'This document doesn’t match this company or any user — choose who it belongs to.')
+        : '');
     const companyLabel = companyName || 'This company';
     const editingInline = renameDraft !== null && !compact;
 
@@ -344,7 +519,12 @@ export default function HolderSelect({
 
     return (
       <div className={`flex flex-col gap-1.5 ${className}`}>
-        {label ? <Label htmlFor={id}>{label}</Label> : null}
+        {label ? (
+          <Label htmlFor={id}>
+            {label}
+            {needsChoice && <span className="text-danger-text ml-0.5">*</span>}
+          </Label>
+        ) : null}
         {editingInline ? (
           <div className="flex items-center gap-1.5">
             {renameControls}
@@ -370,7 +550,9 @@ export default function HolderSelect({
               // what an untouched picker files the record under. 'all' is what
               // an edit form seeds for a null holder; in a company that is the
               // company too.
-              value={memberChosen ? value : COMPANY_HOLDER}
+              // '' (never undefined — that flips uncontrolled→controlled)
+              // shows the placeholder while a choice is still owed.
+              value={memberChosen ? value : (needsChoice ? '' : COMPANY_HOLDER)}
               onValueChange={onChange}
               disabled={disabled}
             >
@@ -383,7 +565,7 @@ export default function HolderSelect({
                 title={memberChosen ? undefined : companyLabel}
                 className={`flex-1 min-w-0 text-left [&>span]:min-w-0 ${shownError ? 'border-destructive' : ''}`}
               >
-                <SelectValue placeholder={companyLabel} />
+                <SelectValue placeholder={needsChoice ? 'Select who this belongs to' : companyLabel} />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={COMPANY_HOLDER}>
@@ -425,12 +607,15 @@ export default function HolderSelect({
                 >
                   Use as company name
                 </Button>
-                <Button
-                  type="button" variant="link" className="h-auto p-0 text-xs font-medium"
-                  onClick={openAddMember}
-                >
-                  Add as member
-                </Button>
+                {/* Gated like the "+": the dialog is mounted by `addMemberButton`. */}
+                {canAddMembers && (
+                  <Button
+                    type="button" variant="link" className="h-auto p-0 text-xs font-medium"
+                    onClick={() => setAddOpen(true)}
+                  >
+                    Add as user
+                  </Button>
+                )}
               </span>
             ) : null}
           </div>
@@ -503,10 +688,10 @@ export default function HolderSelect({
             id={id}
             className={`flex-1 min-w-0 ${error ? 'border-destructive' : ''}`}
           >
-            <SelectValue placeholder={required ? 'Select a member' : 'All members'} />
+            <SelectValue placeholder={required ? 'Select a user' : 'All users'} />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value={ALL_MEMBERS}>All members</SelectItem>
+            <SelectItem value={ALL_MEMBERS}>All users</SelectItem>
             {members.map((m) => (
               <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>
             ))}

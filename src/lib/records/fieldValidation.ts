@@ -35,6 +35,9 @@ import { ALERT_DAYS_FIELD_KEY, categoryRaisesReminder } from './reminderPolicy';
 // Also a leaf module with no imports, for the same reason and under the same
 // rule — see the header of ./linkedCards.ts.
 import { LINKED_CARDS_KEY, linkedCardsError } from './linkedCards';
+// Leaf too (0069): the pointer types' shape rules.
+import { memberRefError, recordLinkError } from './fieldRefs';
+import { displayToIso } from '@/lib/dateHelper';
 
 /** `fieldKey → message`. Empty object means the record is valid. */
 export type FieldErrors = Record<string, string>;
@@ -105,17 +108,44 @@ export const FORM_HIDDEN_KEYS: ReadonlySet<string> = new Set([
  * operator PROMOTES on /admin/document-fields brings the input with it.
  */
 export function formFields<
-  T extends { fieldKey: string; dataType?: string; isReminder?: boolean },
+  T extends { fieldKey: string; dataType?: string; isReminder?: boolean; isInherited?: boolean },
 >(
   specs: readonly T[] | null | undefined,
+  /**
+   * The values the record ALREADY holds — a stored record being edited, never
+   * the live input state. See "THE CATCH-ALL'S INHERITED FIELDS" below.
+   */
+  existing?: Readonly<Record<string, unknown>> | null,
 ): readonly T[] {
   const list = specs ?? [];
-  const wantsAlertDays = categoryRaisesReminder(list);
-  return list.filter((spec) => {
-    if (FORM_HIDDEN_KEYS.has(spec.fieldKey)) return false;
-    if (spec.fieldKey === ALERT_DAYS_FIELD_KEY) return wantsAlertDays;
-    return true;
-  });
+  // Judged on the fields a form would show: an inherited reminder date the
+  // catch-all only carries for sealing must not grow the alert box on Others.
+  const wantsAlertDays = categoryRaisesReminder(list.filter((spec) => !spec.isInherited));
+  const out: T[] = [];
+  for (const spec of list) {
+    if (FORM_HIDDEN_KEYS.has(spec.fieldKey)) continue;
+    if (spec.fieldKey === ALERT_DAYS_FIELD_KEY && !wantsAlertDays) continue;
+    /**
+     * ── THE CATCH-ALL'S INHERITED FIELDS ─────────────────────────────────────
+     * Others carries every category's fields so a stray account number stays
+     * sealed (FieldSpec.isInherited), and rendering them all was a form
+     * hundreds of boxes long. They are left off — UNLESS the record already
+     * holds a value for one. The forms post only the fields they render and a
+     * save REPLACES the body, so hiding a filled field would silently delete
+     * its value on the next save.
+     *
+     * A kept field comes back with the flag cleared, which makes this function
+     * idempotent: <CategoryFieldInputs> runs it again over the list a form
+     * already filtered, without the record, and must not drop what was kept.
+     */
+    if (spec.isInherited) {
+      if (isBlank(existing?.[spec.fieldKey])) continue;
+      out.push({ ...spec, isInherited: false });
+      continue;
+    }
+    out.push(spec);
+  }
+  return out;
 }
 
 /** Blank is blank: '' , null, undefined and a whitespace-only string. */
@@ -131,9 +161,22 @@ function startOfToday(): number {
   return now.getTime();
 }
 
-/** A date-only value, at midnight. NaN when unparseable. */
+/**
+ * A date-only value, at midnight. NaN when unparseable.
+ *
+ * A slashed date is read day-first and strictly (`displayToIso`): the engine's
+ * own parser reads `05/10/2026` as 10 May and rolls `02/31/2026` into March.
+ * A value with no four-digit year is refused outright — the engine would read
+ * a half-typed `05/10` as 10 May 2001.
+ */
 function dateValue(value: unknown): number {
-  const parsed = new Date(String(value));
+  const text = String(value).trim();
+  if (!/\d{4}/.test(text)) return Number.NaN;
+  if (/^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{4}$/.test(text)) {
+    const iso = displayToIso(text);
+    return iso === null ? Number.NaN : dateValue(iso);
+  }
+  const parsed = new Date(text);
   if (Number.isNaN(parsed.getTime())) return Number.NaN;
   parsed.setHours(0, 0, 0, 0);
   return parsed.getTime();
@@ -336,13 +379,30 @@ export function validateField(spec: FieldSpec, value: unknown): string | null {
         return `${spec.fieldLabel} must be a time like 14:30`;
       }
       break;
+    /**
+     * Pointers (0069). Only the SHAPE is judged here — this runs in the browser
+     * too, which cannot know who is a member. Membership and the link target's
+     * tenancy are checked by src/lib/records/fieldRefsServer.ts on write.
+     */
+    case 'member': {
+      const problem = memberRefError(spec.fieldLabel, text);
+      if (problem) return problem;
+      break;
+    }
+    case 'record_link': {
+      const problem = recordLinkError(spec.fieldLabel, text);
+      if (problem) return problem;
+      break;
+    }
     default:
       break;
   }
 
   // Not for a multiselect: `text` is the JSON array, so a pattern written for a
   // value would be tested against `["a","b"]` and fail every time.
-  if (rule.pattern && spec.dataType !== 'multiselect') {
+  // Nor for a pointer: a pattern written for a typed name would judge an id.
+  if (rule.pattern && spec.dataType !== 'multiselect'
+    && spec.dataType !== 'member' && spec.dataType !== 'record_link') {
     const regex = compile(rule.pattern);
     if (regex && !regex.test(text)) {
       return rule.message ?? `${spec.fieldLabel} is not in the expected format`;

@@ -63,12 +63,29 @@ describe('WORKSPACE_TABLES covers every partitioned table', () => {
    *   creditTransactions — SET NULL, and deliberately never deleted: it is the
    *     one wallet's running ledger, and removing rows from the middle of it
    *     would leave `balance_after` unable to reconcile.
+   *   tenantAiUsages     — SET NULL, kept for the same reason: it is the
+   *     platform's record of what each AI call cost (0075), the other half of
+   *     the credit ledger above, and the AI Usage page must still add up after
+   *     a workspace is gone.
    */
   const NOT_ROW_ERASED = new Set([
     'companyAccess',
     'companyProfiles',
     'auditLogs',
     'creditTransactions',
+    'tenantAiUsages',
+    // A person's mailbox, which may also serve other workspaces: handled by
+    // `releaseCompanyMailboxes` before the company row goes, never row-erased.
+    'emailConnections',
+    'emailConnectionShares',
+    // A company's own drive. Its folder is purged from the drive by
+    // `purgeExtraDrives` BEFORE the company row goes, and the row itself leaves
+    // with the company (ON DELETE CASCADE). Personal's rows are kept on purpose:
+    // erasing the personal workspace leaves the grant, as it does for Google.
+    'storageConnections',
+    // Which files a move left on a company's old drive. Goes with the company
+    // (ON DELETE CASCADE); the drive's own folder is purged by `purgeExtraDrives`.
+    'storageCleanups',
   ]);
 
   it('finds the partitioned tables in the schema at all', () => {
@@ -99,7 +116,7 @@ describe('WORKSPACE_TABLES covers every partitioned table', () => {
      * asserted — the cast keeps the runtime guard for the day someone widens the
      * list and the static proof disappears with it.
      */
-    const forbidden: unknown[] = [schema.creditTransactions, schema.auditLogs];
+    const forbidden: unknown[] = [schema.creditTransactions, schema.auditLogs, schema.tenantAiUsages];
     for (const entry of WORKSPACE_TABLES) {
       expect(
         forbidden.includes(entry.table as unknown),
@@ -288,10 +305,10 @@ describe('erasing a half clears that half\'s plan, and only that half\'s', () =>
 });
 
 describe('the erasure entry points are guarded', () => {
-  it('requires the typed workspace name on /api/account/erase', () => {
+  it('requires the typed mobile number on /api/account/erase', () => {
     const src = read('src/app/api/account/erase/route.ts');
     expect(src).toMatch(/role !== 'TENANT_ADMIN'/);
-    expect(src).toContain('confirm.trim() !== tenant.name.trim()');
+    expect(src).toContain('erasureConfirmMatches(confirm, user, tenant.name)');
     // The tenant is the session's, never the body's (AGENTS.md §6).
     expect(src).toContain('const tenantId = user.tenantId;');
     expect(src).not.toMatch(/body\.tenantId|parsed\.data\.tenantId/);

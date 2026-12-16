@@ -3,27 +3,26 @@
 import React, { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Users, Plus, Trash2, Edit2, CheckCircle, AlertCircle,
-  Loader2, Save, X, FileText, KeyRound, FolderOpen,
-  Copy, Check, Search, Shield, Zap, CreditCard, Sparkles,
-  Calendar, ToggleLeft, ToggleRight, Info, Ticket
+  Users, Plus, CheckCircle, AlertCircle,
+  Loader2, Save, X, FileText, KeyRound,
+  Search, Zap, CreditCard, Sparkles,
+  ToggleLeft, ToggleRight, Info, Ticket
 } from 'lucide-react';
 import { clientGetMe } from '@/lib/clientAuth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogBody } from '@/components/ui/dialog';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Separator } from '@/components/ui/separator';
 import { cn } from '@/lib/utils';
-import { storagePressure } from '@/lib/storagePressure';
 import { formatDate } from '@/lib/dateHelper';
-import { DEFAULT_GEMINI_MODEL } from '@/lib/aiModels';
+import { aiTaskLabel } from '@/lib/creditLedger';
 import PageContainer from '@/app/components/PageContainer';
 import { apiCall } from '@/lib/net/apiRequest';
+import TenantRow, { TenantListHeader } from './TenantRow';
 
 
 /**
@@ -89,9 +88,6 @@ export default function TenantsPage() {
   const [editTenant, setEditTenant] = useState(null);
   const [formData, setFormData] = useState({
     name: '',
-    apiKey: '',
-    aiProvider: 'gemini',
-    aiModel: DEFAULT_GEMINI_MODEL,
     subscriptionPlanId: '',
     subscriptionExpiry: '',
     isActive: true,
@@ -99,7 +95,6 @@ export default function TenantsPage() {
     adminName: '',
     adminEmail: '',
     adminPassword: '',
-    clearApiKey: false,
     billingName: '',
     billingGst: '',
     billingAddress: '',
@@ -137,6 +132,7 @@ export default function TenantsPage() {
   const [showCreditsModal, setShowCreditsModal] = useState(false);
   const [creditsTenant, setCreditsTenant] = useState(null);
   const [creditsMode, setCreditsMode] = useState('delta'); // 'delta' | 'set'
+  const [creditsPool, setCreditsPool] = useState('personal'); // 'personal' | 'business'
   const [creditsDelta, setCreditsDelta] = useState('');
   const [creditsReason, setCreditsReason] = useState('');
   const [adjustingCredits, setAdjustingCredits] = useState(false);
@@ -193,9 +189,6 @@ export default function TenantsPage() {
   const openAddForm = () => {
     setFormData({
       name: '',
-      apiKey: '',
-      aiProvider: 'gemini',
-      aiModel: DEFAULT_GEMINI_MODEL,
       subscriptionPlanId: '',
       subscriptionExpiry: '',
       isActive: true,
@@ -203,7 +196,6 @@ export default function TenantsPage() {
       adminName: '',
       adminEmail: '',
       adminPassword: '',
-      clearApiKey: false,
       billingName: '',
       billingGst: '',
       billingAddress: '',
@@ -218,12 +210,6 @@ export default function TenantsPage() {
   const openEditForm = (tenant) => {
     setFormData({
       name: tenant.name,
-      // Always blank. The listing no longer ships the stored key (it was the
-      // CIPHERTEXT, and putting it back through PUT re-encrypted it), so a blank
-      // field means "leave the key alone" — see `clearApiKey` to remove one.
-      apiKey: '',
-      aiProvider: tenant.aiProvider || 'gemini',
-      aiModel: tenant.aiModel || DEFAULT_GEMINI_MODEL,
       subscriptionPlanId: tenant.subscriptionPlanId || '',
       subscriptionExpiry: tenant.subscriptionExpiry ? new Date(tenant.subscriptionExpiry).toISOString().split('T')[0] : '',
       isActive: tenant.isActive ?? true,
@@ -231,7 +217,6 @@ export default function TenantsPage() {
       adminName: '',
       adminEmail: '',
       adminPassword: '',
-      clearApiKey: false,
       billingName: tenant.billingName || '',
       billingGst: tenant.billingGst || '',
       billingAddress: tenant.billingAddress || '',
@@ -291,8 +276,6 @@ export default function TenantsPage() {
     try {
       const payload = {
         name: formData.name,
-        aiProvider: formData.aiProvider,
-        aiModel: formData.aiModel,
         subscriptionPlanId: formData.subscriptionPlanId || null,
         subscriptionExpiry: formData.subscriptionExpiry || null,
         isActive: formData.isActive,
@@ -301,11 +284,7 @@ export default function TenantsPage() {
         billingAddress: formData.billingAddress,
         billingEmail: formData.billingEmail,
         billingPhone: formData.billingPhone,
-        contactName: formData.contactName,
-        // Omitted entirely when blank so an edit that never touches the field
-        // leaves the stored key untouched.
-        ...(formData.apiKey.trim() ? { apiKey: formData.apiKey.trim() } : {}),
-        ...(formData.clearApiKey ? { clearApiKey: true } : {})
+        contactName: formData.contactName
       };
 
       if (editTenant) {
@@ -386,12 +365,24 @@ export default function TenantsPage() {
     }
   };
 
+  const [expandedIds, setExpandedIds] = useState(() => new Set());
+  const toggleExpanded = (id) => setExpandedIds((prev) => {
+    const next = new Set(prev);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+
   const handleCopy = (text, id) => { navigator.clipboard.writeText(text); setCopiedId(id); setTimeout(() => setCopiedId(null), 2000); };
 
   const filteredTenants = tenants.filter(t => {
     const q = searchQuery.toLowerCase().trim();
     if (!q) return true;
-    return t.name.toLowerCase().includes(q) || t.id.toLowerCase().includes(q);
+    // Name and id, plus what an admin looks a customer up by: phone, email, plan.
+    const haystack = [
+      t.name, t.id, t.planName, t.businessPlanName, t.adminContact?.name, t.contactName,
+      t.adminContact?.phoneNumber, t.adminContact?.email, t.billingPhone, t.billingEmail,
+    ].filter(Boolean).join(' ').toLowerCase();
+    return haystack.includes(q);
   });
 
   const openPaymentModal = (tenant) => {
@@ -438,6 +429,7 @@ export default function TenantsPage() {
   const openCreditsModal = (tenant) => {
     setCreditsTenant(tenant);
     setCreditsMode('delta');
+    setCreditsPool('personal');
     setCreditsDelta('');
     setCreditsReason('');
     setError(''); setSuccess('');
@@ -473,8 +465,8 @@ export default function TenantsPage() {
 
     try {
       const payload = creditsMode === 'set'
-        ? { mode: 'set', balance: value, reason: creditsReason }
-        : { mode: 'delta', delta: value, reason: creditsReason };
+        ? { mode: 'set', pool: creditsPool, balance: value, reason: creditsReason }
+        : { mode: 'delta', pool: creditsPool, delta: value, reason: creditsReason };
 
       const { res, json: data } = await apiCall(`/api/admin/tenants/${creditsTenant.id}/credits`, {
         method: 'POST',
@@ -488,7 +480,7 @@ export default function TenantsPage() {
         return;
       }
 
-      setSuccess(`AI credits updated: ${data.previousBalance} → ${data.newBalance}`);
+      setSuccess(`${creditsPool === 'business' ? 'Business' : 'Personal'} AI credits updated: ${data.previousBalance} → ${data.newBalance}`);
       setShowCreditsModal(false);
       fetchTenants();
     } catch (e) {
@@ -589,7 +581,35 @@ export default function TenantsPage() {
             <div className="flex flex-col gap-4 py-4 px-6">
               <div className="text-xs text-muted-foreground">
                 <span className="font-bold text-foreground">{creditsTenant?.name}</span> currently has{' '}
-                <span className="font-bold text-foreground">{Number(creditsTenant?.aiCreditsBalance || 0).toLocaleString()}</span> credits.
+                <span className="font-bold text-foreground">{Number(creditsTenant?.credits?.personal ?? creditsTenant?.aiCreditsBalance ?? 0).toLocaleString()}</span> Personal and{' '}
+                <span className="font-bold text-foreground">{Number(creditsTenant?.credits?.business ?? 0).toLocaleString()}</span> Business credits.
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <Label>Credit pool</Label>
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-muted/40 border border-border/50">
+                  {[
+                    { key: 'personal', label: 'Personal' },
+                    { key: 'business', label: 'Business' }
+                  ].map(({ key, label }) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setCreditsPool(key)}
+                      disabled={adjustingCredits}
+                      className={cn(
+                        "rounded-md py-1.5 text-xs font-bold transition-colors disabled:opacity-50",
+                        creditsPool === key
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground"
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-xs text-muted-foreground">
+                  Personal credits are spent by the personal workspace, Business credits by the companies.
+                </span>
               </div>
               <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-muted/40 border border-border/50">
                 {[
@@ -711,7 +731,7 @@ export default function TenantsPage() {
                     <DetailRow label="Address" value={detail.contact.billing.billingAddress} />
                   </DetailSection>
 
-                  <DetailSection title={`Members (${detail.contact.members.length})`}>
+                  <DetailSection title={`Users (${detail.contact.members.length})`}>
                     <DetailTable
                       head={['Name', 'Role', 'Email', 'Mobile']}
                       rows={detail.contact.members.map(m => [
@@ -720,7 +740,7 @@ export default function TenantsPage() {
                         m.email || '—',
                         m.phoneNumber || '—',
                       ])}
-                      empty="No members."
+                      empty="No users."
                     />
                   </DetailSection>
                 </TabsContent>
@@ -735,14 +755,14 @@ export default function TenantsPage() {
                     />
                     <DetailRow label="Billing Cycle" value={detail.subscription.billingCycle} />
                     <DetailRow label="Monthly / Yearly / One-time" value={detail.plan ? `${detail.plan.price ?? '—'} / ${detail.plan.priceYearly ?? '—'} / ${detail.plan.priceOneTime ?? '—'}` : null} />
-                    <DetailRow label="Expires" value={detail.subscription.expiry ? formatDate(detail.subscription.expiry) : (detail.plan?.isLifetime ? 'Lifetime' : 'No expiry')} />
+                    <DetailRow label={detail.subscription.expiry && new Date(detail.subscription.expiry) < new Date() ? 'Expired' : 'Expires'} value={detail.subscription.expiry ? formatDate(detail.subscription.expiry) : (detail.plan?.isLifetime ? 'Lifetime' : 'No expiry')} />
                     <DetailRow label="Renewal Notice Stage" value={detail.subscription.planNoticeStage} />
                     <DetailRow label="AMC Last Paid" value={detail.subscription.amcLastPaidAt ? formatDate(detail.subscription.amcLastPaidAt) : null} />
                     <DetailRow label="AMC Next Due" value={detail.subscription.amcNextDueDate ? formatDate(detail.subscription.amcNextDueDate) : null} />
                   </DetailSection>
 
                   <DetailSection title="Entitlements">
-                    <DetailRow label="Member Seats" value={`${detail.contact.members.length} / ${detail.entitlements.maxMembers}`} />
+                    <DetailRow label="Users" value={`${detail.contact.members.length} / ${detail.entitlements.maxMembers}`} />
                     <DetailRow
                       label="Storage"
                       value={detail.entitlements.storage.unlimited
@@ -764,7 +784,10 @@ export default function TenantsPage() {
                           : 'Never'}
                       />
                     )}
-                    <DetailRow label="AI Credits" value={`${Number(detail.entitlements.aiCreditsBalance).toLocaleString()} / ${Number(detail.entitlements.planAiCredits).toLocaleString()}`} />
+                    <DetailRow label="AI credits left" value={Number(detail.entitlements.aiCreditsBalance || 0).toLocaleString('en-IN')} />
+                    <DetailRow label="Credits received (total)" value={Number(detail.entitlements.creditsGranted || 0).toLocaleString('en-IN')} />
+                    <DetailRow label="Credits used (total)" value={Number(detail.entitlements.creditsUsed || 0).toLocaleString('en-IN')} />
+                    <DetailRow label="Plan includes" value={`${Number(detail.entitlements.planAiCredits || 0).toLocaleString('en-IN')} credits per purchase`} />
                     <DetailRow label="Vault Mode" value={detail.tenant.vaultMode} />
                     <DetailRow label="AI Key" value={detail.tenant.hasCustomApiKey ? `Dedicated key (${detail.tenant.aiProvider})` : 'Shared platform pool'} />
                     <DetailRow label="AI Model" value={detail.tenant.aiModel} />
@@ -774,7 +797,7 @@ export default function TenantsPage() {
 
                   <DetailSection title={`Add-ons (${detail.addons.length})`}>
                     <DetailTable
-                      head={['Add-on', 'Status', 'Seats', 'Credits', 'Purchased', 'Expires']}
+                      head={['Add-on', 'Status', 'Users', 'Credits', 'Purchased', 'Expires']}
                       rows={detail.addons.map(a => [
                         a.name,
                         a.isActive ? 'Active' : 'Inactive',
@@ -857,13 +880,32 @@ export default function TenantsPage() {
 
                   <DetailSection title="AI Usage by Model">
                     <DetailTable
-                      head={['Model', 'Calls', 'Prompt Tkn', 'Compl. Tkn', 'Cost']}
+                      head={['Model', 'Calls', 'Prompt Tkn', 'Compl. Tkn', 'Thinking Tkn', 'Cost $', 'Cost ₹']}
                       rows={detail.aiUsage.map(u => [
                         u.modelName,
                         Number(u.calls).toLocaleString(),
                         Number(u.promptTokens || 0).toLocaleString(),
                         Number(u.completionTokens || 0).toLocaleString(),
+                        Number(u.thinkingTokens || 0).toLocaleString(),
                         `$${Number(u.cost || 0).toFixed(4)}`,
+                        `₹${Number(u.costInr || 0).toFixed(2)}`,
+                      ])}
+                      empty="No AI calls recorded."
+                    />
+                  </DetailSection>
+
+                  <DetailSection title="AI Usage by Task">
+                    <DetailTable
+                      head={['Task', 'Calls', 'Prompt Tkn', 'Compl. Tkn', 'Thinking Tkn', 'Credits', 'Cost $', 'Cost ₹']}
+                      rows={(detail.aiUsageByAction || []).map(u => [
+                        aiTaskLabel(u.action),
+                        Number(u.calls).toLocaleString(),
+                        Number(u.promptTokens || 0).toLocaleString(),
+                        Number(u.completionTokens || 0).toLocaleString(),
+                        Number(u.thinkingTokens || 0).toLocaleString(),
+                        u.action ? Number(u.creditsCharged || 0).toLocaleString() : '—',
+                        `$${Number(u.cost || 0).toFixed(4)}`,
+                        u.action ? `₹${Number(u.costInr || 0).toFixed(2)}` : '—',
                       ])}
                       empty="No AI calls recorded."
                     />
@@ -918,7 +960,7 @@ export default function TenantsPage() {
               
               <div className="flex flex-col gap-1.5">
                 <Label>Workspace Name *</Label>
-                <Input placeholder="e.g. Sharma Household or Acme Corp" value={formData.name} onChange={e => handleNameChange(e.target.value)} required disabled={saving} />
+                <Input placeholder="e.g. Sharma Personal or Acme Corp" value={formData.name} onChange={e => handleNameChange(e.target.value)} required disabled={saving} />
               </div>
 
               <Separator className="my-1 border-border/40" />
@@ -926,7 +968,7 @@ export default function TenantsPage() {
               <div className="text-xs font-bold text-primary uppercase tracking-wider">Billing Contact (Optional)</div>
               <p className="text-xs text-muted-foreground leading-relaxed -mt-2">
                 Who to invoice and reach about this workspace. The sign-in owner&apos;s own name, email
-                and mobile live on their member record and are edited under Users.
+                and mobile live on their user record and are edited under Users.
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="flex flex-col gap-1.5">
@@ -977,49 +1019,6 @@ export default function TenantsPage() {
                 </Button>
               </div>
 
-              <Separator className="my-1 border-border/40" />
-
-              <div className="text-xs font-bold text-primary uppercase tracking-wider">Tenant Private Key Provisioning (Optional)</div>
-              <p className="text-xs text-muted-foreground leading-relaxed -mt-2">
-                If provided, all AI scanning and tips for this tenant will use this key exclusively instead of the platform-wide keys pool.
-              </p>
-              <div className="flex flex-col gap-1.5">
-                <Label>API Key (Gemini/OpenAI)</Label>
-                <Input
-                  type="password"
-                  placeholder={editTenant?.hasCustomApiKey ? 'Key stored — leave blank to keep it' : 'api_key_...'}
-                  value={formData.apiKey}
-                  onChange={e => setFormData(prev => ({ ...prev, apiKey: e.target.value, clearApiKey: false }))}
-                  disabled={formData.clearApiKey}
-                />
-                {editTenant?.hasCustomApiKey && (
-                  <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      checked={formData.clearApiKey}
-                      onChange={e => setFormData(prev => ({ ...prev, clearApiKey: e.target.checked, apiKey: '' }))}
-                    />
-                    Remove the stored key and fall back to the shared pool
-                  </label>
-                )}
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="flex flex-col gap-1.5">
-                  <Label>AI Key Provider</Label>
-                  <select 
-                    className="flex h-9 w-full rounded-md border border-input bg-field px-3 py-1 text-xs shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                    value={formData.aiProvider}
-                    onChange={e => setFormData(prev => ({ ...prev, aiProvider: e.target.value }))}
-                  >
-                    <option value="gemini">Google Gemini</option>
-                    <option value="openai">OpenAI</option>
-                  </select>
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label>AI Model Name</Label>
-                  <Input placeholder={DEFAULT_GEMINI_MODEL} value={formData.aiModel} onChange={e => setFormData(prev => ({ ...prev, aiModel: e.target.value }))} />
-                </div>
-              </div>
               {!editTenant && (
                 <>
                   <Separator className="my-1 border-border/40" />
@@ -1077,7 +1076,7 @@ export default function TenantsPage() {
                       <span className="text-xs font-bold text-foreground">{ta.addon.name}</span>
                       <div className="flex items-center gap-2 mt-1">
                         {ta.addon.aiCredits > 0 && <span className="text-xs text-blue-500 bg-blue-500/10 px-1.5 rounded">+{ta.addon.aiCredits} AI Credits</span>}
-                        {ta.addon.extraMembers > 0 && <span className="text-xs text-amber-500 bg-amber-500/10 px-1.5 rounded">+{ta.addon.extraMembers} Members</span>}
+                        {ta.addon.extraMembers > 0 && <span className="text-xs text-amber-500 bg-amber-500/10 px-1.5 rounded">+{ta.addon.extraMembers} Users</span>}
                       </div>
                     </div>
                   ))}
@@ -1150,249 +1149,28 @@ export default function TenantsPage() {
           <p className="text-xs">Try a different search query.</p>
         </div>
       ) : (
-        <div className="flex flex-col gap-4 animate-fade-in">
-          {filteredTenants.map((tenant) => {
-            const counts = tenant._count || {};
-            const storage = tenant.storageData;
-            const storagePct = storage && !storage.unlimited && storage.limitBytes
-              ? Math.min(100, (storage.currentBytes / storage.limitBytes) * 100)
-              : 0;
-            // The same three states the tenant's own meter uses, so an admin
-            // looking at a workspace sees what its owner sees.
-            const storageState = storagePressure(storage);
-            const isCurrentTenant = tenant.id === currentUser?.tenantId;
-            const ai = tenant.aiUsage || { promptTokens: 0, completionTokens: 0, cost: 0 };
-
-            return (
-              <Card
+        <div className="flex flex-col gap-2 animate-fade-in">
+          <TenantListHeader />
+          <ul className="flex flex-col gap-2 p-0 m-0">
+            {filteredTenants.map((tenant) => (
+              <TenantRow
                 key={tenant.id}
-                className={cn(
-                  'border-l-4 transition-all hover:shadow-glass-hover bg-card backdrop-blur border-border/60',
-                  isCurrentTenant ? 'border-l-primary' : 'border-l-border',
-                  !tenant.isActive && 'opacity-65'
-                )}
-              >
-                <CardContent className="p-5">
-                  {/* Header Row */}
-                  <div className="flex items-start justify-between gap-3 mb-4">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap mb-1">
-                        <span className="font-extrabold text-lg text-foreground">{tenant.name}</span>
-                        <Badge variant="secondary" className="font-mono text-xs flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleCopy(`${window.location.origin}/login`, tenant.id)}
-                            className="hover:text-primary transition-colors ml-0.5"
-                            title="Copy login URL"
-                          >
-                            {copiedId === tenant.id ? <Check size={9} /> : <Copy size={9} />}
-                          </button>
-                        </Badge>
-                        {isCurrentTenant && <Badge variant="default" className="bg-primary text-primary-foreground">Active Session</Badge>}
-                        {!tenant.isActive && <Badge variant="destructive">Suspended</Badge>}
-                      </div>
-                      <div className="flex items-center gap-2 text-xs text-muted-foreground flex-wrap">
-                        <span>ID:</span>
-                        <code className="bg-muted px-1.5 py-0.5 rounded text-xs font-mono">{tenant.id}</code>
-                        <button
-                          type="button"
-                          onClick={() => handleCopy(tenant.id, `id-${tenant.id}`)}
-                          className="text-muted-foreground hover:text-foreground transition-colors"
-                        >
-                          {copiedId === `id-${tenant.id}` ? <Check size={10} /> : <Copy size={10} />}
-                        </button>
-                        <span className="text-faint">|</span>
-                        
-                        <span className="flex items-center gap-1 font-bold text-foreground">
-                          <Badge variant="outline" className="text-xs border-primary/50 text-primary bg-primary/5">{tenant.planName || "Default Plan"}</Badge>
-                        </span>
-                        
-                        {tenant.activeAddons?.map(addon => (
-                          <Badge key={addon.id} variant="secondary" className="text-2xs border border-border">
-                            {addon.name}
-                          </Badge>
-                        ))}
-
-                        <span className="flex items-center gap-1 ml-1">
-                          <Calendar size={11} />
-                          {tenant.subscriptionExpiry ? (
-                            <span className={cn(
-                              "font-bold",
-                              new Date(tenant.subscriptionExpiry) < new Date() ? "text-danger-text" : "text-emerald-500"
-                            )}>
-                              Expires {formatDate(tenant.subscriptionExpiry)}
-                            </span>
-                          ) : (
-                            <span className="text-muted-foreground">No Expiry</span>
-                          )}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 flex-shrink-0">
-                      <Button variant="outline" size="sm" onClick={() => openDetailModal(tenant)} className="h-8 text-xs font-bold">
-                        <Info size={12} className="mr-1" />
-                        Details
-                      </Button>
-                      <Button variant="outline" size="sm" onClick={() => openAddonsModal(tenant)} disabled={isProcessingPayment} className="h-8 text-xs font-bold border-purple-600/30 hover:bg-purple-600/10 text-purple-500">
-                        <Sparkles size={12} className="mr-1" />
-                        Manage Add-ons
-                      </Button>
-                      <Button variant="outline" size="sm" onClick={() => openPaymentModal(tenant)} disabled={isProcessingPayment} className="h-8 text-xs font-bold border-blue-600/30 hover:bg-blue-600/10 text-blue-500">
-                        {isProcessingPayment ? <Loader2 size={12} className="animate-spin mr-1" /> : <CreditCard size={12} className="mr-1" />}
-                        Change Plan
-                      </Button>
-                      <Button variant="outline" size="icon" onClick={() => openEditForm(tenant)} className="h-8 w-8" title="Edit Settings">
-                        <Edit2 size={13} />
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="icon"
-                        onClick={() => handleDelete(tenant)}
-                        disabled={isCurrentTenant}
-                        title={isCurrentTenant ? 'Cannot delete active tenant' : 'Delete Tenant'}
-                        className={cn('h-8 w-8', !isCurrentTenant && 'text-danger-action border-destructive/30 hover:bg-destructive/10 hover:text-danger-action')}
-                      >
-                        <Trash2 size={13} />
-                      </Button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-2">
-                    {/* Quotas */}
-                    <div className="flex flex-col gap-2 p-3.5 bg-muted/20 border border-border/50 rounded-xl">
-                      <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                        <Shield size={11} className="text-blue-500" />
-                        <span>Active Quotas</span>
-                      </div>
-                      
-                      <div className="flex flex-col gap-2.5 mt-1">
-                        {/* Storage */}
-                        <div className="flex flex-col gap-1">
-                          <div className="flex justify-between items-center text-2xs font-bold">
-                            <span className="text-muted-foreground">
-                              {storage?.isGoogleDrive ? 'Drive Storage' : 'Storage'}
-                            </span>
-                            {storage?.unlimited ? (
-                              /* No ceiling to report — a Drive quota we have not
-                                 read yet, or a pooled Workspace account. Said as
-                                 that rather than as "unlimited", which is what
-                                 this row claimed for every Drive tenant however
-                                 full their Drive actually was. */
-                              <span className="text-muted-foreground">
-                                {storage?.isGoogleDrive
-                                  ? `Google Drive · ${((storage?.currentBytes || 0) / (1024*1024*1024)).toFixed(2)} GB used, no limit read`
-                                  : 'Unlimited'}
-                              </span>
-                            ) : (
-                              <span className={cn(
-                                storageState === 'full' ? 'text-destructive'
-                                  : storageState === 'warning' ? 'text-amber-500' : 'text-foreground'
-                              )}>
-                                {`${((storage?.currentBytes || 0) / (1024*1024*1024)).toFixed(2)} GB`} / {`${((storage?.limitBytes || 0) / (1024*1024*1024)).toFixed(0)} GB`}
-                                {` (${Math.round(storagePct)}%)`}
-                              </span>
-                            )}
-                          </div>
-                          {!storage?.unlimited && (
-                            <div className="h-1.5 w-full bg-muted rounded-full overflow-hidden">
-                              <div
-                                className={cn(
-                                  "h-full rounded-full",
-                                  storageState === 'full' ? 'bg-destructive'
-                                    : storageState === 'warning' ? 'bg-amber-500' : 'bg-primary'
-                                )}
-                                style={{ width: `${storagePct}%` }}
-                              />
-                            </div>
-                          )}
-                        </div>
-                        
-                        {/* Members */}
-                        <div className="flex flex-col gap-1">
-                          <div className="flex justify-between items-center text-2xs font-bold">
-                            <span className="text-muted-foreground">Members</span>
-                            <span className="text-foreground">
-                              {counts.members || 0} / {tenant.maxMembers || 1}
-                            </span>
-                          </div>
-                          <div className="h-1.5 w-full bg-muted rounded-full overflow-hidden">
-                            <div
-                              className={cn("h-full rounded-full", ((counts.members || 0) / (tenant.maxMembers || 1)) >= 1 ? "bg-destructive" : "bg-primary")}
-                              style={{ width: `${Math.min(100, ((counts.members || 0) / (tenant.maxMembers || 1)) * 100)}%` }}
-                            />
-                          </div>
-                        </div>
-
-                        {/* AI Credits Balance */}
-                        <div className="flex justify-between items-center text-2xs font-bold mt-1 pt-1 border-t border-border/50">
-                          <span className="text-muted-foreground">AI Credits Bal.</span>
-                          <div className="flex items-center gap-1.5">
-                            <span className={cn("text-foreground", tenant.aiCreditsBalance <= 0 ? "text-danger-text" : "")}>
-                              {Number(tenant.aiCreditsBalance || 0).toLocaleString()} <span className="text-muted-foreground font-normal">/ {Number(tenant.planAiCredits || 0).toLocaleString()} (Limit)</span>
-                            </span>
-                            <Button
-                              type="button"
-                              variant="link"
-                              size="sm"
-                              onClick={() => openCreditsModal(tenant)}
-                              className="h-auto p-0 text-2xs font-bold"
-                            >
-                              Adjust
-                            </Button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                    {/* Database Records Stats */}
-                    <div className="flex flex-col gap-2 p-3.5 bg-muted/20 border border-border/50 rounded-xl">
-                      <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1">
-                        <FolderOpen size={11} className="text-primary" />
-                        <span>Workspaces Database Records</span>
-                      </div>
-                      <div className="grid grid-cols-4 gap-2 text-center mt-1">
-                        {[
-                          { label: 'Members', count: counts.members || 0 },
-                          { label: 'Records', count: counts.records || 0 },
-                          { label: 'Files', count: counts.files || 0 },
-                          { label: 'Creds', count: counts.credentials || 0 },
-                        ].map(stat => (
-                          <div key={stat.label} className="flex flex-col">
-                            <span className="text-[16px] font-extrabold text-foreground">{stat.count}</span>
-                            <span className="text-2xs font-bold text-muted-foreground">{stat.label}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-
-                    {/* AI Token Consumption */}
-                    <div className="flex flex-col gap-1.5 p-3.5 bg-muted/20 border border-border/50 rounded-xl">
-                      <div className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center justify-between">
-                        <div className="flex items-center gap-1">
-                          <Zap size={11} className="text-amber-500" />
-                          <span>AI Usage &amp; Cost metrics</span>
-                        </div>
-                        {tenant.hasCustomApiKey ? <Badge variant="success" className="text-2xs py-0 px-1 rounded-sm leading-none">Custom Key</Badge> : <Badge variant="secondary" className="text-2xs py-0 px-1 rounded-sm leading-none">Shared Key</Badge>}
-                      </div>
-                      <div className="grid grid-cols-3 gap-2 mt-1">
-                        <div className="flex flex-col">
-                          <span className="text-xs text-muted-foreground">Prompt Tkn</span>
-                          <span className="text-sm font-extrabold text-foreground">{ai.promptTokens.toLocaleString()}</span>
-                        </div>
-                        <div className="flex flex-col">
-                          <span className="text-xs text-muted-foreground">Compl. Tkn</span>
-                          <span className="text-sm font-extrabold text-foreground">{ai.completionTokens.toLocaleString()}</span>
-                        </div>
-                        <div className="flex flex-col">
-                          <span className="text-xs text-muted-foreground">Calculated Cost</span>
-                          <span className="text-sm font-extrabold text-emerald-500">${ai.cost.toFixed(4)}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </CardContent>
-              </Card>
-            );
-          })}
+                tenant={tenant}
+                isCurrentTenant={tenant.id === currentUser?.tenantId}
+                expanded={expandedIds.has(tenant.id)}
+                onToggle={() => toggleExpanded(tenant.id)}
+                copiedId={copiedId}
+                onCopy={handleCopy}
+                busy={isProcessingPayment}
+                onDetails={() => openDetailModal(tenant)}
+                onAddons={() => openAddonsModal(tenant)}
+                onChangePlan={() => openPaymentModal(tenant)}
+                onEdit={() => openEditForm(tenant)}
+                onDelete={() => handleDelete(tenant)}
+                onAdjustCredits={() => openCreditsModal(tenant)}
+              />
+            ))}
+          </ul>
         </div>
       )}
     </PageContainer>

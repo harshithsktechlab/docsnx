@@ -3,21 +3,19 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
-  Cloud,
   Loader2,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
-  Unplug,
   AlertTriangle,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { clientGetMe } from '@/lib/clientAuth';
 import { setFlash } from '@/lib/flashToast';
+import { erasureConfirmMatches, erasureConfirmSpec } from '@/lib/account/erasureConfirm';
 // Toast the outcome of the OAuth round-trip, which comes back as ?google=<status>.
 // Shared with the onboarding wizard, which starts the same flow.
-import { connectResult, DRIVE_CHECKBOX_LABEL } from '@/lib/googleConnectResults';
-import { storagePressure } from '@/lib/storagePressure';
+import { connectResult } from '@/lib/googleConnectResults';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   Card,
@@ -29,7 +27,6 @@ import {
 } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Switch } from '@/components/ui/switch';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -43,6 +40,11 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import PageContainer from '@/app/components/PageContainer';
+import AccountSettings from '@/app/components/AccountSettings';
+import WorkspaceNamesSettings from '@/app/components/WorkspaceNamesSettings';
+import EmailSyncCard from '@/app/components/EmailSyncCard';
+import StorageCard from '@/app/components/StorageCard';
+import { activeCompanyFrom } from '@/lib/workspaceNav';
 import { apiCall } from '@/lib/net/apiRequest';
 
 
@@ -71,13 +73,13 @@ export default function SettingsPage() {
 
   const [loading, setLoading] = useState(true);
   const [member, setMember] = useState<any | null>(null);
+  // The signed-in person, for the editable Account section (admins and members).
+  const [meUser, setMeUser] = useState<any | null>(null);
   const [integration, setIntegration] = useState<GoogleIntegration | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [confirmDisable, setConfirmDisable] = useState(false);
-  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
 
-  // Account erasure. `workspaceName` is what the admin has to type back, so it
-  // has to come from the server rather than anything the form remembers.
+  // Account erasure. `workspaceName` (and the admin's mobile number, from
+  // `meUser`) is what the admin has to type back, so it has to come from the
+  // server rather than anything the form remembers.
   const [workspaceName, setWorkspaceName] = useState('');
   const [deleteInput, setDeleteInput] = useState('');
   const [deleting, setDeleting] = useState(false);
@@ -92,8 +94,8 @@ export default function SettingsPage() {
    *   { kind: 'business' }                  every company   — POST /api/account/erase
    *   { kind: 'company', id, name }         one company     — DELETE /api/companies/<id>
    *
-   * One dialog rather than four, because the GUARD is identical in all four —
-   * type the name back exactly — and four copies of an irreversible confirmation
+   * One dialog rather than four, because the GUARD is the same shape in all
+   * four — type a given string back — and four copies of an irreversible confirmation
    * is four places for one of them to lose its guard. What differs is the copy
    * and the endpoint, and both are derived from `target`.
    */
@@ -105,6 +107,9 @@ export default function SettingsPage() {
 
   const [accountType, setAccountType] = useState<string>('personal');
   const [companies, setCompanies] = useState<Array<{ id: string; name: string }>>([]);
+  // The workspace Settings was opened from (`?company=`), null for Personal.
+  // Documents approved from a synced mailbox are filed there.
+  const [workspaceId, setWorkspaceId] = useState<string | null>(null);
 
   const loadIntegration = useCallback(async () => {
     try {
@@ -147,9 +152,11 @@ export default function SettingsPage() {
         router.push('/admin/settings');
         return;
       }
+      setMeUser(me.user);
       setWorkspaceName(me.user?.tenant?.name || '');
       setAccountType(me.user?.tenant?.accountType || 'personal');
       setCompanies(Array.isArray(me.companies) ? me.companies : []);
+      setWorkspaceId(activeCompanyFrom('/settings', window.location.search, me.companies));
       if (me.user?.role !== 'TENANT_ADMIN') {
         setMember({ ...me.user, planStatus: me.planStatus || null });
         setLoading(false);
@@ -179,75 +186,36 @@ export default function SettingsPage() {
     router.replace(rest ? `/settings?${rest}` : '/settings');
   }, [router]);
 
-  const persistEnabled = async (enabled: boolean) => {
-    if (!integration) return;
-    const previous = integration;
-    setIntegration({ ...integration, enabled }); // optimistic
-    setSaving(true);
-    try {
-      const { json: data } = await apiCall('/api/tenants/integrations/google', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled }),
-      });
-      if (!data.success) {
-        setIntegration(previous); // rollback
-        toast.error(data.error || 'Could not update the integration.');
-        return;
-      }
-      toast.success(enabled ? 'Google Drive integration enabled.' : 'Google Drive integration paused.');
-      await loadIntegration();
-    } catch (err) {
-      console.error('[settings] integration toggle threw', err);
-      setIntegration(previous); // rollback
-      toast.error('Something went wrong updating the integration. Nothing was changed.');
-    } finally {
-      setSaving(false);
-    }
-  };
+  // After a save in the Account section: pull the fresh name / photo so this
+  // page and the header (which refetches on focus and navigation) agree.
+  const refreshMe = useCallback(async () => {
+    const me = await clientGetMe();
+    if (!me.success) return;
+    setMeUser(me.user);
+    setMember((prev: any) => (prev ? { ...me.user, planStatus: prev.planStatus } : prev));
+    window.dispatchEvent(new Event('docsnx:me-changed'));
+  }, []);
 
-  const handleToggle = (checked: boolean) => {
-    // Turning it off changes where uploads go and restores the plan quota, so confirm first.
-    if (!checked) setConfirmDisable(true);
-    else persistEnabled(true);
-  };
-
-  const handleDisconnect = async () => {
-    setSaving(true);
-    try {
-      const { json: data } = await apiCall('/api/tenants/integrations/google', { method: 'DELETE' });
-      if (!data.success) {
-        toast.error(data.error || 'Could not disconnect Google Drive.');
-        return;
-      }
-      toast.success(
-        data.revokedAtGoogle
-          ? 'Google Drive disconnected and access revoked.'
-          : 'Google Drive disconnected. Remove the app from your Google account to fully revoke access.'
-      );
-      await loadIntegration();
-    } catch (err) {
-      // Transport failures are values now, not throws — `apiCall` and
-      // `postUpload` return them. So reaching this catch means a bug in the
-      // block above, and calling that a network error sent people to check
-      // a connection that was working.
-      console.error('[settings] handler threw', err);
-      toast.error('Something went wrong while disconnecting Google Drive. Please try again.');
-    } finally {
-      setSaving(false);
-      setConfirmDisconnect(false);
-    }
-  };
 
   /**
-   * What the admin must type, and where the request goes, per target.
+   * What the admin must type, per target.
    *
-   * The company erasure confirms on the COMPANY's name rather than the
-   * workspace's: the two dialogs are otherwise identical, and typing the
-   * workspace name to delete one company inside it is the kind of muscle memory
-   * that erases the wrong thing.
+   * The workspace-level erasures (all / personal / business) confirm on the
+   * admin's own MOBILE NUMBER — short and numeric, unlike a long workspace name
+   * with a curly apostrophe on a phone keyboard. An admin with no number on file
+   * falls back to the workspace name (see erasureConfirm.ts).
+   *
+   * The company erasure confirms on the COMPANY's name: typing the workspace
+   * name or your own number to delete one company inside it is the kind of
+   * muscle memory that erases the wrong thing.
    */
-  const targetConfirmName = target?.kind === 'company' ? target.name : workspaceName;
+  const confirmSpec = target?.kind === 'company'
+    ? { by: 'name' as const, display: target.name }
+    : erasureConfirmSpec(meUser, workspaceName);
+  const targetConfirmName = confirmSpec.display;
+  const confirmMatches = target?.kind === 'company'
+    ? deleteInput.trim() === target.name.trim()
+    : erasureConfirmMatches(deleteInput, meUser, workspaceName);
 
   const handleErase = async () => {
     if (!target) return;
@@ -323,19 +291,6 @@ export default function SettingsPage() {
     }
   };
 
-  const connectHref = '/api/auth/google?returnTo=/settings';
-
-  const statusBadge = () => {
-    if (!integration) return null;
-    if (!integration.configured) return <Badge variant="muted">Not configured</Badge>;
-    if (!integration.connected) return <Badge variant="outline">Not connected</Badge>;
-    // Before "active": a grant without the Drive scope is connected in name
-    // only, and calling it active is what left this page reassuring an admin
-    // whose every record save was failing.
-    if (!integration.scopeOk) return <Badge variant="warning">Permission missing</Badge>;
-    if (integration.enabled) return <Badge variant="success">Connected &amp; active</Badge>;
-    return <Badge variant="warning">Connected &mdash; paused</Badge>;
-  };
 
   if (loading) {
     return (
@@ -346,17 +301,6 @@ export default function SettingsPage() {
   }
 
   if (member) {
-    // Plain markup rather than the Card primitives used below: those components
-    // are untyped JS, and every prop passed to one from a .tsx file raises a
-    // spurious "children does not exist" error. The admin half of this page
-    // predates that and carries the noise; new code need not add to it.
-    const rows: Array<[string, string]> = [
-      ['Name', member.name || '—'],
-      ['Email', member.email || '—'],
-      ['Workspace', workspaceName || '—'],
-      ['Role', String(member.role || '').replace(/_/g, ' ').toLowerCase() || '—'],
-    ];
-
     return (
       <PageContainer width="form" className="pb-12">
         <div className="flex flex-col gap-1.5 animate-fade-in">
@@ -369,28 +313,22 @@ export default function SettingsPage() {
           </p>
         </div>
 
-        <section className="rounded-2xl border border-border/50 bg-card backdrop-blur shadow-glass p-6 flex flex-col gap-4 animate-fade-in">
-          <div className="flex flex-col gap-1">
-            <h2 className="text-lg font-bold text-primary">Account</h2>
-            <p className="text-xs text-muted-foreground">How you are identified in this workspace.</p>
-          </div>
-          <dl className="flex flex-col gap-3 text-xs">
-            {rows.map(([label, value]) => (
-              <div
-                key={label}
-                className="flex items-center justify-between gap-4 border-b border-border/40 pb-2 last:border-b-0 last:pb-0"
-              >
-                <dt className="text-muted-foreground font-semibold">{label}</dt>
-                <dd className="font-bold text-foreground">{value}</dd>
-              </div>
-            ))}
-          </dl>
-        </section>
+        {/* Keyed on the user so a refetch after a save resets the form's
+            baseline to what the server now holds. */}
+        <AccountSettings
+          key={`${meUser?.id}:${meUser?.name}:${meUser?.email}:${meUser?.phoneNumber}`}
+          user={meUser || member}
+          workspaceName={workspaceName}
+          onChanged={refreshMe}
+        />
+
+        {/* Each person connects their own mailbox, so members get it too. */}
+        <EmailSyncCard workspaceId={workspaceId} />
 
         <section className="rounded-2xl border border-border/50 bg-card backdrop-blur shadow-glass p-6 flex flex-col gap-1 animate-fade-in">
           <h2 className="text-lg font-bold text-foreground">Workspace settings</h2>
           <p className="text-xs text-muted-foreground">
-            Google Drive, storage and workspace deletion are managed by your workspace admin.
+            Storage (Google Drive or OneDrive) and workspace deletion are managed by your workspace admin.
             {member.planStatus?.admin?.name ? ` Ask ${member.planStatus.admin.name} if you need a change.` : ''}
           </p>
         </section>
@@ -398,11 +336,6 @@ export default function SettingsPage() {
     );
   }
 
-  const planLimit = integration?.planStorage.limitBytes ?? 0;
-  const planUsed = integration?.planStorage.currentBytes ?? 0;
-  const wouldExceedPlan = planUsed > planLimit;
-  // Shared with the meter and the toast so the three cannot disagree.
-  const drivePressure = storagePressure(integration?.driveQuota ?? null);
 
   return (
     <PageContainer width="form" className="pb-12">
@@ -422,165 +355,39 @@ export default function SettingsPage() {
           <TabsTrigger value="account">Account</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="integrations" className="space-y-6">
-          <Card className="border-border/50 bg-card backdrop-blur shadow-glass animate-fade-in">
-            <CardHeader>
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex flex-col gap-1.5">
-                  <CardTitle className="text-lg font-bold text-primary flex items-center gap-2">
-                    <Cloud size={18} />
-                    <span>Google Drive (BYOD)</span>
-                  </CardTitle>
-                  <CardDescription className="text-xs flex items-center gap-1.5">
-                    <ShieldCheck size={12} className="text-emerald-400 shrink-0" />
-                    <span>
-                      Store your workspace records in your own Google Drive with zero-knowledge
-                      encryption. Enabling this also lifts your plan&apos;s storage limit.
-                    </span>
-                  </CardDescription>
-                </div>
-                {statusBadge()}
-              </div>
-            </CardHeader>
+        <TabsContent value="integrations" className="space-y-10">
+          {/* Personal picks Google Drive or OneDrive; a company follows Personal or has its own. */}
+          <StorageCard
+            key={workspaceId || 'personal'}
+            workspaceId={workspaceId}
+            workspaceName={companies.find((c) => c.id === workspaceId)?.name || ''}
+            googleQuota={integration?.driveQuota ?? null}
+            onChanged={loadIntegration}
+          />
 
-            <CardContent className="flex flex-col gap-4 text-xs">
-              {!integration?.configured && (
-                <Alert variant="warning">
-                  <AlertTriangle size={14} />
-                  <AlertDescription className="text-xs">
-                    Google integration is not configured on this server. Ask your administrator to
-                    set <span className="font-mono">GOOGLE_CLIENT_ID</span> and{' '}
-                    <span className="font-mono">GOOGLE_CLIENT_SECRET</span>.
-                  </AlertDescription>
-                </Alert>
-              )}
-
-              {/* Above the toggle and the quota, because nothing else on this
-                  card is true while it holds: the account is linked, but the
-                  Drive permission it needs was never granted, so every record
-                  save fails. Destructive rather than warning — this is not a
-                  degraded state, it is a broken one. */}
-              {integration?.connected && !integration.scopeOk && (
-                <Alert variant="destructive">
-                  <AlertTriangle size={14} />
-                  <AlertDescription className="text-xs">
-                    Google Drive is linked without permission to store files, so records cannot
-                    be saved. Reconnect below and tick{' '}
-                    <span className="font-semibold">&ldquo;{DRIVE_CHECKBOX_LABEL}&rdquo;</span> on
-                    Google&rsquo;s consent screen.
-                  </AlertDescription>
-                </Alert>
-              )}
-
-              <div className="flex items-center justify-between gap-4 rounded-xl border border-border bg-background/20 p-4">
-                <div className="flex flex-col gap-0.5 min-w-0">
-                  <Label htmlFor="google-drive-toggle" className="text-sm font-bold text-foreground">
-                    Enable Google integration
-                  </Label>
-                  <span className="text-xs text-muted-foreground">
-                    {integration?.connected
-                      ? 'Pause without disconnecting — your Google account stays linked, so you can resume without signing in again.'
-                      : 'Connect your Google account first to enable this.'}
-                  </span>
-                </div>
-                <Switch
-                  id="google-drive-toggle"
-                  checked={!!integration?.enabled}
-                  disabled={saving || !integration?.connected}
-                  onCheckedChange={handleToggle}
-                />
-              </div>
-
-              {integration?.connected && (
-                <p className="text-muted-foreground leading-relaxed">
-                  Linked account:{' '}
-                  <span className="font-mono text-foreground">
-                    {integration.accountEmail || 'unknown'}
-                  </span>
-                  . Records are written to a dedicated{' '}
-                  <span className="font-mono">/{integration.folderName}</span> folder in that
-                  Drive, one encrypted file per module.
-                </p>
-              )}
-
-              {integration?.connected && integration.enabled && integration.driveQuota && (
-                drivePressure === 'ok' ? (
-                  <p className="text-muted-foreground leading-relaxed">
-                    Drive storage in use: {formatGB(integration.driveQuota.currentBytes)} of{' '}
-                    {formatGB(integration.driveQuota.limitBytes)}.
-                  </p>
-                ) : (
-                  /* The same threshold as the sidebar meter and the warning
-                     toast. This is the page an admin opens BECAUSE they were
-                     warned, so it has to agree with the warning. */
-                  <Alert variant={drivePressure === 'full' ? 'destructive' : 'warning'}>
-                    <AlertTriangle size={14} />
-                    <AlertDescription className="text-xs">
-                      {drivePressure === 'full'
-                        ? 'Your Google Drive is full'
-                        : 'Your Google Drive is almost full'}
-                      : {formatGB(integration.driveQuota.currentBytes)} of{' '}
-                      {formatGB(integration.driveQuota.limitBytes)} used. Free up space in
-                      Google Drive — uploads are refused once it is full.
-                    </AlertDescription>
-                  </Alert>
-                )
-              )}
-
-              {integration?.connected && !integration.enabled && (
-                <Alert variant="warning">
-                  <AlertTriangle size={14} />
-                  <AlertDescription className="text-xs">
-                    The integration is paused. New uploads go to platform storage and your plan
-                    limit of {formatGB(planLimit)} applies again. Files already in your Drive stay
-                    there.
-                  </AlertDescription>
-                </Alert>
-              )}
-            </CardContent>
-
-            <CardFooter className="flex flex-wrap gap-3 pt-2">
-              {/* The permission Google asks for as an optional tick box, named
-                  before the admin leaves for the consent screen rather than
-                  only in the banner above that explains why the last attempt
-                  produced a connection that cannot store anything. */}
-              <p className="w-full text-xs leading-relaxed text-muted-foreground">
-                On Google&rsquo;s consent screen, tick{' '}
-                <span className="font-semibold text-foreground">
-                  &ldquo;{DRIVE_CHECKBOX_LABEL}&rdquo;
-                </span>
-                . It is optional there, and without it nothing can be saved to your Drive.
-              </p>
-              <Button
-                onClick={() => {
-                  window.location.href = connectHref;
-                }}
-                disabled={saving || !integration?.configured}
-                className="font-bold h-10 px-5 text-xs bg-primary text-primary-foreground hover:bg-primary/90 flex items-center gap-2"
-              >
-                <Cloud size={14} />
-                <span>{integration?.connected ? 'Reconnect Google Drive' : 'Connect Google Drive'}</span>
-              </Button>
-
-              {integration?.connected && (
-                <Button
-                  variant="ghost"
-                  onClick={() => setConfirmDisconnect(true)}
-                  disabled={saving}
-                  className="font-bold h-10 px-5 text-xs text-danger-action hover:bg-destructive/10 flex items-center gap-2"
-                >
-                  <Unplug size={14} />
-                  <span>Disconnect</span>
-                </Button>
-              )}
-            </CardFooter>
-          </Card>
+          <EmailSyncCard workspaceId={workspaceId} />
         </TabsContent>
 
         {/* The whole page already redirects anyone who is not a TENANT_ADMIN,
             so this tab is admin-only by construction. The API check is still
             the real gate. */}
         <TabsContent value="account" className="space-y-6">
+          {meUser && (
+            <WorkspaceNamesSettings
+              accountType={accountType}
+              tenant={meUser.tenant}
+              companies={companies}
+              onChanged={refreshMe}
+            />
+          )}
+          {meUser && (
+            <AccountSettings
+              key={`${meUser.id}:${meUser.name}:${meUser.email}:${meUser.phoneNumber}`}
+              user={meUser}
+              workspaceName={workspaceName}
+              onChanged={refreshMe}
+            />
+          )}
           <Card className="border-destructive/40 bg-destructive/5 backdrop-blur shadow-glass animate-fade-in">
             <CardHeader>
               <CardTitle className="text-lg font-bold text-danger-text flex items-center gap-2">
@@ -596,11 +403,11 @@ export default function SettingsPage() {
               <div className="rounded-xl border border-border bg-background/20 p-4 flex flex-col gap-2">
                 <p className="text-sm font-bold text-foreground">What gets erased</p>
                 <p className="text-muted-foreground leading-relaxed">
-                  Every document, record, password, member and audit entry in this
+                  Every document, record, password, user and audit entry in this
                   workspace &mdash; from our database <span className="font-bold">and</span> from
                   the <span className="font-mono">/{integration?.folderName || 'DocsNX_Data'}</span>{' '}
-                  folder in your connected Google Drive. Drive files are deleted outright, not sent
-                  to its bin, and we revoke our access to your Google account.{' '}
+                  folder in your connected drives (Google Drive or OneDrive). Drive files are deleted outright, not sent
+                  to its bin, and we remove our access to your drive accounts.{' '}
                   <span className="font-bold text-foreground">
                     We keep no backup, so we cannot restore any of it later.
                   </span>
@@ -610,7 +417,7 @@ export default function SettingsPage() {
               <div className="rounded-xl border border-border bg-background/20 p-4 flex flex-col gap-2">
                 <p className="text-sm font-bold text-foreground">What we keep</p>
                 <p className="text-muted-foreground leading-relaxed">
-                  A minimal record of each member of this workspace &mdash; name, phone number and
+                  A minimal record of each user of this workspace &mdash; name, phone number and
                   email address &mdash; and nothing else. It is kept as the record that the
                   erasure happened, and it does not stop you signing up again.
                 </p>
@@ -659,8 +466,8 @@ export default function SettingsPage() {
                 <div className="rounded-xl border border-border bg-background/20 p-4 flex flex-col gap-2">
                   <p className="text-sm font-bold text-foreground">Personal account</p>
                   <p className="text-muted-foreground leading-relaxed">
-                    Erases every household record, password, to-do and contact, and removes every
-                    member added to the personal account. Your companies, their records and their
+                    Erases every personal record, password, to-do and contact, and removes every
+                    user added to the personal account. Your companies, their records and their
                     people are untouched. You keep your own login.
                   </p>
                   <Button
@@ -679,7 +486,7 @@ export default function SettingsPage() {
                   <p className="text-muted-foreground leading-relaxed">
                     Erases <span className="font-bold text-foreground">every</span> company
                     {companies.length > 0 && <> ({companies.map((c) => c.name).join(', ')})</>}, all
-                    of their records, and the employees who worked only on them. Your household is
+                    of their records, and the employees who worked only on them. Your personal account is
                     untouched.
                   </p>
                   <Button
@@ -697,8 +504,8 @@ export default function SettingsPage() {
                   <div className="rounded-xl border border-border bg-background/20 p-4 flex flex-col gap-2">
                     <p className="text-sm font-bold text-foreground">A single company</p>
                     <p className="text-muted-foreground leading-relaxed">
-                      Erases that company&rsquo;s records and its folder on your Google Drive, and
-                      removes the members who worked on no other company. The rest of the business
+                      Erases that company&rsquo;s records and its folder on your Google Drive or OneDrive, and
+                      removes the users who worked on no other company. The rest of the business
                       account carries on.
                     </p>
                     <div className="flex flex-col gap-2">
@@ -733,95 +540,10 @@ export default function SettingsPage() {
         </TabsContent>
       </Tabs>
 
-      {/* Pause confirmation — spells out the storage consequences with real numbers. */}
-      <Dialog open={confirmDisable} onOpenChange={setConfirmDisable}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Turn off Google integration?</DialogTitle>
-            <DialogDescription className="text-xs">
-              Your Google account stays linked, so you can turn this back on without signing in again.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogBody className="flex flex-col gap-3 py-4 text-xs text-muted-foreground">
-            <p>
-              New uploads will go to platform storage and your plan limit of{' '}
-              <span className="font-bold text-foreground">{formatGB(planLimit)}</span> will apply
-              again. You are currently using{' '}
-              <span className="font-bold text-foreground">{formatGB(planUsed)}</span>.
-            </p>
-            {wouldExceedPlan && (
-              <Alert variant="destructive">
-                <AlertTriangle size={14} />
-                <AlertDescription className="text-xs">
-                  You are already over your plan limit. New uploads will be rejected until you
-                  upgrade your plan or delete some files.
-                </AlertDescription>
-              </Alert>
-            )}
-            <p>
-              Files already uploaded to your Google Drive stay in your Drive and remain reachable
-              through their existing links — nothing is deleted or moved.
-            </p>
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="ghost" onClick={() => setConfirmDisable(false)} disabled={saving}>
-              Cancel
-            </Button>
-            <Button
-              onClick={async () => {
-                setConfirmDisable(false);
-                await persistEnabled(false);
-              }}
-              disabled={saving}
-            >
-              Turn off
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* Disconnect confirmation — destructive, requires a fresh consent flow to undo. */}
-      <Dialog open={confirmDisconnect} onOpenChange={setConfirmDisconnect}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Disconnect Google Drive?</DialogTitle>
-            <DialogDescription className="text-xs">
-              This revokes DocsNX&apos;s access to your Google account and deletes the stored
-              credentials.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogBody className="flex flex-col gap-3 py-4 text-xs text-muted-foreground">
-            <p>
-              To reconnect later you will have to sign in to Google and grant access again. If you
-              only want to stop syncing for now, turn the integration off instead — that keeps the
-              connection.
-            </p>
-            <p>
-              Files already in your Drive are not deleted. Your plan limit of{' '}
-              <span className="font-bold text-foreground">{formatGB(planLimit)}</span> applies to new
-              uploads.
-            </p>
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="ghost" onClick={() => setConfirmDisconnect(false)} disabled={saving}>
-              Cancel
-            </Button>
-            <Button
-              variant="destructive"
-              onClick={handleDisconnect}
-              disabled={saving}
-              className="flex items-center gap-2"
-            >
-              {saving ? <Loader2 size={14} className="animate-spin" /> : <Unplug size={14} />}
-              <span>Disconnect</span>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
       {/*
         ── ONE CONFIRMATION, FOUR SCOPES ──────────────────────────────────────
-        The button stays disabled until the name is typed back EXACTLY — the same
+        The button stays disabled until the admin's mobile number (workspace name if
+        none on file; the company's name for a company) is typed back — the same
         check every one of the four APIs enforces independently. Load-bearing
         rather than ceremonial: each of these is irreversible, none has a backup
         to restore from, and each destroys data in a third party's storage.
@@ -860,17 +582,17 @@ export default function SettingsPage() {
                   <>
                     Every record, password, to-do and contact filed under{' '}
                     <span className="font-bold text-foreground">{target.name}</span> is erased from
-                    our database and permanently deleted from your Google Drive. Members who worked
+                    our database and permanently deleted from your connected Google Drive or OneDrive. Users who worked
                     on no other company lose their access.{' '}
                     <span className="font-bold text-foreground">
-                      Your household and your other companies are not touched.
+                      Your personal account and your other companies are not touched.
                     </span>
                   </>
                 ) : target?.kind === 'personal' ? (
                   <>
-                    Every household record, password, to-do and contact in{' '}
+                    Every personal record, password, to-do and contact in{' '}
                     <span className="font-bold text-foreground">{workspaceName}</span> is erased,
-                    and every member added to the personal account loses their login.{' '}
+                    and every user added to the personal account loses their login.{' '}
                     <span className="font-bold text-foreground">
                       Your companies and their records are not touched.
                     </span>
@@ -881,14 +603,14 @@ export default function SettingsPage() {
                     <span className="font-bold text-foreground">{workspaceName}</span> is erased,
                     along with all of their records and the employees who worked only on them.{' '}
                     <span className="font-bold text-foreground">
-                      Your household is not touched.
+                      Your personal account is not touched.
                     </span>
                   </>
                 ) : (
                   <>
                     Every document, record and password in{' '}
                     <span className="font-bold text-foreground">{workspaceName}</span> is erased from
-                    our database and permanently deleted from your Google Drive. Every member
+                    our database and permanently deleted from your connected Google Drive or OneDrive. Every user
                     loses access immediately.
                   </>
                 )}
@@ -896,7 +618,7 @@ export default function SettingsPage() {
             </Alert>
             <p className="leading-relaxed">
               {target?.kind === 'company' || target?.kind === 'business' || target?.kind === 'personal'
-                ? 'For each member removed we retain only their name, phone number and email '
+                ? 'For each user removed we retain only their name, phone number and email '
                   + 'address, as the record that the deletion happened. Everything else is gone '
                   + 'for good.'
                 : 'We retain only your name, phone number and email address as the record that '
@@ -904,13 +626,15 @@ export default function SettingsPage() {
             </p>
             <div className="flex flex-col gap-2">
               <Label htmlFor="delete-confirm" className="text-xs font-bold text-foreground">
-                Type <span className="font-mono text-danger-text">{targetConfirmName}</span> to confirm
+                Type{confirmSpec.by === 'phone' ? ' your mobile number ' : ' '}
+                <span className="font-mono text-danger-text">{targetConfirmName}</span> to confirm
               </Label>
               <Input
                 id="delete-confirm"
                 value={deleteInput}
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => setDeleteInput(e.target.value)}
                 placeholder={targetConfirmName}
+                inputMode={confirmSpec.by === 'phone' ? 'tel' : undefined}
                 autoComplete="off"
                 disabled={deleting}
               />
@@ -930,7 +654,7 @@ export default function SettingsPage() {
               disabled={
                 deleting
                 || !targetConfirmName
-                || deleteInput.trim() !== targetConfirmName.trim()
+                || !confirmMatches
               }
               className="flex items-center gap-2"
             >

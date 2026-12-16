@@ -32,6 +32,8 @@ import {
   Tag,
   Package,
   MessageCircle,
+  BarChart3,
+  ImageIcon,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -56,6 +58,7 @@ interface DashboardSummary {
     totalVaultRecords: number;
     totalAiCreditsBalance: number;
     totalAiUsageCost: number;
+    totalAiUsageCostInr: number;
     estimatedMRR: number;
   };
   subscriptionBreakdown: {
@@ -71,6 +74,15 @@ interface DashboardSummary {
     expiry: string;
     planName: string;
   }[];
+  expiredTenants: {
+    id: string;
+    name: string;
+    isActive: boolean;
+    expiry: string;
+    planName: string;
+  }[];
+  expiringCount: number;
+  expiredCount: number;
   overdueAmcTenants: {
     id: string;
     name: string;
@@ -147,8 +159,10 @@ export default function AdminDashboardPage() {
     { title: 'Discounts & Coupons', href: '/admin/discounts', icon: Tag },
     { title: 'Addons Catalog', href: '/admin/addons', icon: Package },
     { title: 'AI Key Hub', href: '/admin/ai-settings', icon: Cpu, badge: data?.aiKeyHealth.errorApiKeysCount ? 'ERROR' : undefined },
+    { title: 'AI Usage & Cost', href: '/admin/ai-usage', icon: BarChart3 },
     { title: 'SMTP Gateway', href: '/admin/smtp', icon: Mail },
     { title: 'WhatsApp Gateway', href: '/admin/whatsapp', icon: MessageCircle },
+    { title: 'Branding', href: '/admin/branding', icon: ImageIcon },
     { title: 'System Settings', href: '/admin/settings', icon: Sliders },
   ];
 
@@ -204,7 +218,7 @@ export default function AdminDashboardPage() {
       )}
 
       {/* Admin Module Switcher Ribbon */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-9 gap-2.5">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         {adminNavItems.map((item) => {
           const Icon = item.icon;
           return (
@@ -285,7 +299,7 @@ export default function AdminDashboardPage() {
             </div>
             <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground pt-3 border-t border-border/40">
               <span>Subscription Plans: {data?.subscriptionBreakdown.length ?? 0}</span>
-              <span className="text-orange-400 font-medium">Expiring Soon: {data?.expiringTenants.length ?? 0}</span>
+              <span className="text-orange-400 font-medium">Expiring Soon: {data?.expiringCount ?? 0} · Expired: {data?.expiredCount ?? 0}</span>
             </div>
           </CardContent>
         </Card>
@@ -318,7 +332,7 @@ export default function AdminDashboardPage() {
               )}
             </div>
             <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground pt-3 border-t border-border/40">
-              <span>Total API Cost: ${data?.stats.totalAiUsageCost.toFixed(4) ?? '0.0000'}</span>
+              <span>Total API Cost: ${data?.stats.totalAiUsageCost.toFixed(4) ?? '0.0000'} · ₹{data?.stats.totalAiUsageCostInr?.toFixed(2) ?? '0.00'}</span>
               <span>Keys in Pool: {data?.aiKeyHealth.totalApiKeys ?? 0}</span>
             </div>
           </CardContent>
@@ -346,7 +360,7 @@ export default function AdminDashboardPage() {
               </span>
             </div>
             <div className="mt-3 flex items-center justify-between text-xs text-muted-foreground pt-3 border-t border-border/40">
-              <span>Total Members: {data?.stats.totalUsers ?? 0}</span>
+              <span>Total Users: {data?.stats.totalUsers ?? 0}</span>
               <span>Drive Sync Adoption: {data?.stats.googleDriveEnabledTenants ?? 0}</span>
             </div>
           </CardContent>
@@ -419,7 +433,7 @@ export default function AdminDashboardPage() {
                 <div className="flex items-center justify-between mb-4">
                   <h3 className="text-base font-bold text-foreground flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 text-orange-400" />
-                    Expiring Subscriptions Watch (Next 30 Days)
+                    Subscription Expiry Watch (Expired + Next 30 Days)
                   </h3>
                   <Button variant="ghost" size="sm" onClick={() => router.push('/admin/tenants')} className="text-xs">
                     View All Tenants <ChevronRight className="w-3 h-3 ml-1" />
@@ -438,8 +452,13 @@ export default function AdminDashboardPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border/30">
-                      {data?.expiringTenants.map((t) => (
-                        <tr key={t.id} className="hover:bg-muted/40 transition-colors">
+                      {[
+                        ...(data?.expiringTenants ?? []).map((t) => ({ ...t, expired: false })),
+                        ...(data?.expiredTenants ?? []).map((t) => ({ ...t, expired: true })),
+                      ].map((t) => {
+                        const daysLeft = Math.ceil((new Date(t.expiry).getTime() - Date.now()) / 86400000);
+                        return (
+                        <tr key={`${t.expired ? 'x' : 'e'}-${t.id}`} className="hover:bg-muted/40 transition-colors">
                           <td className="py-3 px-3 font-semibold text-foreground">{t.name}</td>
                           <td className="py-3 px-3">
                             <Badge variant="outline" className="text-xs">
@@ -447,15 +466,22 @@ export default function AdminDashboardPage() {
                             </Badge>
                           </td>
                           <td className="py-3 px-3">
-                            {t.isActive ? (
-                              <Badge className="bg-emerald-500/10 text-emerald-500 border-emerald-500/20 text-xs">
-                                Active
-                              </Badge>
-                            ) : (
-                              <Badge className="bg-red-500/10 text-red-400 border-red-500/20 text-xs">
-                                Suspended
-                              </Badge>
-                            )}
+                            <div className="flex flex-wrap gap-1">
+                              {t.expired ? (
+                                <Badge className="bg-red-500/10 text-red-400 border-red-500/20 text-xs">
+                                  Expired
+                                </Badge>
+                              ) : (
+                                <Badge className="bg-orange-500/10 text-orange-400 border-orange-500/20 text-xs">
+                                  Expires in {Math.max(daysLeft, 0)}d
+                                </Badge>
+                              )}
+                              {!t.isActive && (
+                                <Badge className="bg-muted text-muted-foreground border-border text-xs">
+                                  Suspended
+                                </Badge>
+                              )}
+                            </div>
                           </td>
                           <td className="py-3 px-3 text-muted-foreground font-medium">
                             {t.expiry ? formatDate(t.expiry) : 'N/A'}
@@ -471,11 +497,12 @@ export default function AdminDashboardPage() {
                             </Button>
                           </td>
                         </tr>
-                      ))}
-                      {(!data?.expiringTenants || data.expiringTenants.length === 0) && (
+                        );
+                      })}
+                      {!data?.expiringTenants?.length && !data?.expiredTenants?.length && (
                         <tr>
                           <td colSpan={5} className="py-8 text-center text-muted-foreground">
-                            No subscription plans are expiring within the next 30 days.
+                            No subscription plans have expired or are expiring within the next 30 days.
                           </td>
                         </tr>
                       )}
@@ -514,8 +541,11 @@ export default function AdminDashboardPage() {
                 <div className="mt-2 text-2xl font-extrabold text-foreground">
                   ${data?.stats.totalAiUsageCost.toFixed(4) ?? '0.0000'}
                 </div>
+                <div className="text-sm font-bold text-muted-foreground">
+                  ₹{data?.stats.totalAiUsageCostInr?.toFixed(2) ?? '0.00'}
+                </div>
                 <p className="text-xs text-muted-foreground mt-1">
-                  Cumulative LLM invocation cost recorded in tenantAiUsages.
+                  Cumulative LLM invocation cost recorded in tenantAiUsages. ₹ covers calls since INR tracking began.
                 </p>
               </CardContent>
             </Card>

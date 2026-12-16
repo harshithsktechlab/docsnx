@@ -78,7 +78,7 @@ vi.mock('@/lib/documentCategoryResolver', () => ({
     id: 'cat-1', moduleKey: 'identity', documentKey: 'passport', documentName: 'Passport',
   })),
 }));
-vi.mock('@/lib/vault/vaultMode', () => ({ usesVault: () => true }));
+vi.mock('@/lib/vault/vaultMode', () => ({ usesVault: () => true, usesVaultFor: async () => true }));
 vi.mock('@/lib/profileUpdater', () => ({ autoUpdateProfile: vi.fn(async () => {}) }));
 // Only `writeAudit` is stubbed — it is the half that touches the database.
 // The vocabulary and the sentence builder are pure, so the real ones run and

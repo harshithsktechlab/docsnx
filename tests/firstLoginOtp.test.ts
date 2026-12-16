@@ -68,7 +68,13 @@ vi.mock('@/lib/mailer', () => ({ sendVerificationOtpEmail }));
 const sendVerificationOtpWhatsApp = vi.fn(
   async (_to: string | null, _name: string | null, _otp: string) => ({ success: true }),
 );
-vi.mock('@/lib/whatsapp', () => ({ sendVerificationOtpWhatsApp }));
+/** Whether WhatsApp can deliver — decides a member's channel. On by default. */
+let whatsappOn = true;
+vi.mock('@/lib/whatsapp', () => ({
+  sendVerificationOtpWhatsApp,
+  isWhatsAppEnabled: async () => whatsappOn,
+  sendWhatsAppTemplate: async () => ({ success: true }),
+}));
 
 /**
  * A REAL digest, not the usual `hashed:${t}` echo stub.
@@ -136,6 +142,8 @@ function unverified(overrides: any = {}) {
     // member's code lives HERE, not in the email columns it used to borrow.
     phoneVerified: false,
     phoneVerificationOtpExpiry: null,
+    // Set up before 0071, like every pre-existing account (backfilled).
+    activatedAt: new Date('2026-01-01'),
     tenant: { isActive: true },
     ...overrides,
   };
@@ -163,6 +171,7 @@ beforeEach(() => {
   comparePassword.mockResolvedValue(true as never);
   sendVerificationOtpEmail.mockResolvedValue({ success: true } as never);
   sendVerificationOtpWhatsApp.mockResolvedValue({ success: true } as never);
+  whatsappOn = true;
 });
 
 describe('a member is challenged over WhatsApp and nothing else', () => {
@@ -236,11 +245,38 @@ describe('a member is challenged over WhatsApp and nothing else', () => {
   });
 });
 
+describe('a member falls back to email when WhatsApp is off', () => {
+  it('emails the code, and sends nothing on WhatsApp', async () => {
+    whatsappOn = false;
+    foundUser = unverified();
+    const res = await login(loginRequest(CREDENTIALS));
+
+    expect(res.status).toBe(403);
+    expect(sendVerificationOtpEmail).toHaveBeenCalledTimes(1);
+    expect(sendVerificationOtpEmail.mock.calls[0][2]).toMatch(/^\d{6}$/);
+    expect(sendVerificationOtpWhatsApp).not.toHaveBeenCalled();
+    const body = await res.json();
+    expect(body.needsEmailCode).toBe(true);
+    expect(body.needsPhoneCode).toBe(false);
+  });
+
+  it('answers 503 when the member has no email to fall back to', async () => {
+    whatsappOn = false;
+    // With the bridge off the WhatsApp send is refused, as in production.
+    sendVerificationOtpWhatsApp.mockResolvedValue({ success: false, error: 'not configured' } as never);
+    foundUser = unverified({ email: null });
+    const res = await login(loginRequest(CREDENTIALS));
+
+    expect(res.status).toBe(503);
+    expect(sendVerificationOtpEmail).not.toHaveBeenCalled();
+  });
+});
+
 describe('a member whose only channel failed is told so', () => {
   it('answers 503 rather than claiming a code was sent', async () => {
     foundUser = unverified();
     sendVerificationOtpWhatsApp.mockResolvedValue(
-      { success: false, error: 'Evolution API 401' } as never,
+      { success: false, error: 'WhatsApp API 401' } as never,
     );
 
     const res = await login(loginRequest(CREDENTIALS));
@@ -257,7 +293,7 @@ describe('a member whose only channel failed is told so', () => {
   it('clears the cooldown so the next attempt mints a fresh code', async () => {
     foundUser = unverified();
     sendVerificationOtpWhatsApp.mockResolvedValue(
-      { success: false, error: 'Evolution API 401' } as never,
+      { success: false, error: 'WhatsApp API 401' } as never,
     );
 
     await login(loginRequest(CREDENTIALS));
@@ -359,7 +395,7 @@ describe('a tenant admin must clear BOTH channels, each with its own code', () =
 describe('a tenant admin hears which channel failed', () => {
   it('still answers 403 when only the WhatsApp code was rejected', async () => {
     foundUser = unverifiedAdmin();
-    sendVerificationOtpWhatsApp.mockRejectedValue(new Error('Evolution API 401') as never);
+    sendVerificationOtpWhatsApp.mockRejectedValue(new Error('WhatsApp API 401') as never);
 
     const res = await login(loginRequest(CREDENTIALS));
     const body = await res.json();
@@ -455,7 +491,7 @@ describe('nothing is sent to someone who did not prove who they are', () => {
     foundUser = null;
     const res = await login(loginRequest(CREDENTIALS));
 
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(404);
     expect(sendVerificationOtpEmail).not.toHaveBeenCalled();
     expect(sendVerificationOtpWhatsApp).not.toHaveBeenCalled();
   });

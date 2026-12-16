@@ -37,6 +37,7 @@ import { driveReauthResponse, storageLimitResponse } from '@/lib/uploadErrors';
 import { writeAudit } from '@/lib/audit';
 import { auditSentence, categoryPhrase, recordAction } from '@/lib/auditActions';
 import { serverError } from '@/lib/routeError';
+import { linkAiUsage } from '@/lib/aiUsageLink';
 
 export const dynamic = 'force-dynamic';
 
@@ -108,14 +109,17 @@ export async function POST(req: Request, { params }: Params) {
 
       const created = await createRecord(ctx, {
         title: body.title,
+        customSubcategory: body.customSubcategory,
         // The URL names the category; nothing about the body may change it.
         categoryKey,
         taxonomyFields: true,
         record: body.record,
         holderId: body.holderId,
+        holderIds: body.holderIds,
         ownerId: body.ownerId,
         file: body.file,
         splitPages: body.splitPages,
+        contentText: body.contentText,
       }, { overwrite: body.overwrite, keepBoth: body.keepBoth });
 
       await writeAudit({
@@ -136,6 +140,9 @@ export async function POST(req: Request, { params }: Params) {
         entityType: 'documents',
         entityId: created.id,
       });
+
+      // Attribute the autofill read(s) that filled this form to the new record.
+      await linkAiUsage(ctx.user.tenantId, body.aiUsageIds, { documentId: created.id });
 
       return NextResponse.json({ success: true, record: created }, { status: 201 });
     } catch (error) {

@@ -106,10 +106,31 @@ describe('Google OAuth state', () => {
 });
 
 describe('sanitizeReturnTo', () => {
+  it('keeps the company a Settings page was opened for', () => {
+    expect(sanitizeReturnTo('/settings?company=3f2a-bc_9')).toBe('/settings?company=3f2a-bc_9');
+  });
+
   it('keeps allow-listed internal paths', () => {
     for (const path of ['/settings', '/onboarding', '/backup', '/dashboard']) {
       expect(sanitizeReturnTo(path)).toBe(path);
     }
+  });
+
+  it('keeps record-section paths so a first save can return to its own screen', () => {
+    for (const path of ['/documents', '/documents/bulk-scan', '/passwords', '/vehicles', '/business/abc-123/documents']) {
+      expect(sanitizeReturnTo(path)).toBe(path);
+    }
+  });
+
+  it('rejects section look-alikes and traversal', () => {
+    expect(sanitizeReturnTo('/documents/../admin')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/documents//evil.example.com')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/documents?x=1')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/settings?company=abc&x=1')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/settings?company=//evil.example.com')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/api?company=abc')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/documentsx')).toBe('/dashboard');
+    expect(sanitizeReturnTo('/api/auth/me')).toBe('/dashboard');
   });
 
   it('falls back to /dashboard for anything off the allow-list', () => {

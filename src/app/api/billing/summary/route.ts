@@ -25,16 +25,17 @@ import { NextResponse } from 'next/server';
 import { and, count, eq, isNull } from 'drizzle-orm';
 import { db, withTenant } from '@/lib/db';
 import { companies, tenants, users } from '@/db/schema';
-import { seatPredicate } from '@/lib/account/seatCounts';
+import { seatAllowance, seatPredicate } from '@/lib/account/seatCounts';
 import { getUserFromRequest } from '@/lib/auth';
 import {
   ACCOUNT_AXES,
   axisStatus,
   companyQuota,
-  memberQuota,
   type AccountAxis,
 } from '@/lib/billingAxis';
 import { upgradeEligibility } from '@/lib/upgradePricing';
+import { TRIAL_DAYS, trialState } from '@/lib/trial';
+import { personHasUsedTrial } from '@/lib/account/startTrial';
 import { serverError } from '@/lib/routeError';
 
 export const dynamic = 'force-dynamic';
@@ -84,6 +85,11 @@ export async function GET(req: Request) {
         extraMembers: true,
         extraMembersPerCompany: true,
         extraCompanies: true,
+        trialEligible: true,
+        trialPlanId: true,
+        trialStartedAt: true,
+        trialEndsAt: true,
+        trialConvertedAt: true,
       },
     });
     if (!tenant) return NextResponse.json({ error: 'Account not found' }, { status: 404 });
@@ -147,6 +153,12 @@ export async function GET(req: Request) {
       return { personal: personal.n, perCompany, companies: live.length };
     });
 
+    // Plan + extras + live add-ons, through the helper /api/users enforces with.
+    const [personalSeats, perCompanySeats] = await Promise.all([
+      seatAllowance(user.tenantId, 'personal'),
+      seatAllowance(user.tenantId, 'business'),
+    ]);
+
     const axisPayload = (axis: AccountAxis) => {
       const planId = axis === 'business' ? tenant.businessPlanId : tenant.subscriptionPlanId;
       const plan = planId ? planById.get(planId) ?? null : null;
@@ -166,15 +178,15 @@ export async function GET(req: Request) {
          */
         members: axis === 'business'
           ? {
-            perCompanyLimit: memberQuota(plan, tenant, 'business'),
+            perCompanyLimit: perCompanySeats,
             companies: usage.perCompany.map((c) => ({
               id: c.id,
               name: c.name,
               used: c.used,
-              limit: memberQuota(plan, tenant, 'business'),
+              limit: perCompanySeats,
             })),
           }
-          : { used: usage.personal, limit: memberQuota(plan, tenant, 'personal') },
+          : { used: usage.personal, limit: personalSeats },
         // Only the business axis meters companies; a household has none.
         ...(axis === 'business'
           ? { companies: { used: usage.companies, limit: companyQuota(plan, tenant) } }
@@ -213,8 +225,26 @@ export async function GET(req: Request) {
       }
       : { eligible: false as const, reason: eligibility.reason };
 
+    /**
+     * ── THE FREE TRIAL ───────────────────────────────────────────────────────
+     * `eligible` also asks whether this PERSON has had one, so the button is not
+     * offered only to be refused. `planName` names the plan being tried.
+     */
+    const state = trialState(tenant);
+    const eligible = state.eligible
+      && !(await personHasUsedTrial({ email: user.email, phoneDial: user.phoneDial }));
+    const trial = {
+      ...state,
+      eligible,
+      days: TRIAL_DAYS,
+      planName: state.planId
+        ? planById.get(state.planId)?.name ?? null
+        : null,
+    };
+
     return NextResponse.json({
       success: true,
+      trial,
       /** 'personal' | 'business' | 'both' — which tabs the page should draw. */
       accountType: tenant.accountType,
       upgrade,

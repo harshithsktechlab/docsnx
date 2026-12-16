@@ -46,11 +46,12 @@
  * stay filed under the old row. That is a deliberate product decision, and it
  * is why `revokeMemberAccess` tombstones the email — see there.
  */
-import { and, eq, inArray, isNull } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { withTenant } from '@/lib/db';
 import type { db } from '@/lib/db';
 import {
   documentCategories,
+  documentHolders,
   documents,
   passwords,
   permissions,
@@ -59,6 +60,7 @@ import {
   userVaultKeys,
 } from '@/db/schema';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
+import { hasOtherLiveSeats } from '@/lib/account/sharedIdentity';
 import { deletedDocumentState, visibleDocument } from '@/lib/records/documentVisibility';
 import {
   invalidateAnalysisCache,
@@ -134,6 +136,7 @@ export async function listHolderRecords(
       .where(and(
         eq(documents.tenantId, user.tenantId),
         eq(documents.holderId, holderId),
+        notSharedBeyond(user.tenantId, holderId),
         visibleDocument(),
       ));
 
@@ -235,6 +238,7 @@ export async function revokeMemberAccess(
     .set({
       deletedAt: now,
       updatedAt: now,
+      membershipStatus: 'removed',
       email: tombstoneEmail(target.email),
       // Bearer secrets. Each of these is a way back into an account whose
       // access was just revoked.
@@ -269,12 +273,20 @@ export async function setMemberSignIn(
   user: ActingUser,
   targetId: string,
   enabled: boolean,
+  /** On enable only: a new temporary password, already hashed. */
+  passwordHash?: string,
 ): Promise<void> {
   const now = new Date();
 
   if (enabled) {
     await tx.update(users)
-      .set({ signInDisabledAt: null, updatedAt: now })
+      .set({
+        signInDisabledAt: null,
+        updatedAt: now,
+        // A password from the admin is a usable one: that member is set up,
+        // not waiting on /activate (0071).
+        ...(passwordHash ? { passwordHash, requiresPasswordChange: true, activatedAt: now } : {}),
+      })
       .where(and(eq(users.id, targetId), eq(users.tenantId, user.tenantId)));
     return;
   }
@@ -284,16 +296,29 @@ export async function setMemberSignIn(
     eq(userDevices.userId, targetId),
   ));
 
+  // The bearer secrets are the PERSON's, shared with every seat they hold
+  // (0082): clearing them here would fan out and cancel a reset link or code in
+  // their other tenants. Turning THIS seat's sign-in off already stops it being
+  // entered (getUserFromRequest refuses it), so nothing is left unprotected.
+  const seat = await tx.select({ id: users.id, identityId: users.identityId })
+    .from(users)
+    .where(and(eq(users.id, targetId), eq(users.tenantId, user.tenantId)))
+    .limit(1)
+    .then((rows) => rows[0]);
+  const shared = seat ? await hasOtherLiveSeats(seat) : false;
+
   await tx.update(users)
     .set({
       signInDisabledAt: now,
       updatedAt: now,
-      resetToken: null,
-      resetTokenExpiry: null,
-      emailVerificationOtp: null,
-      emailVerificationOtpExpiry: null,
-      phoneVerificationOtp: null,
-      phoneVerificationOtpExpiry: null,
+      ...(shared ? {} : {
+        resetToken: null,
+        resetTokenExpiry: null,
+        emailVerificationOtp: null,
+        emailVerificationOtpExpiry: null,
+        phoneVerificationOtp: null,
+        phoneVerificationOtpExpiry: null,
+      }),
     })
     .where(and(eq(users.id, targetId), eq(users.tenantId, user.tenantId)));
 }
@@ -438,7 +463,7 @@ export async function deleteSelectedHolderRecords(
         kind: 'document',
         name: row.title,
         member: holderName,
-        note: 'the member it was filed under was removed',
+        note: 'the user it was filed under was removed',
       }),
       req,
       entityType: 'documents',
@@ -454,7 +479,7 @@ export async function deleteSelectedHolderRecords(
         kind: 'password',
         name: row.title,
         member: holderName,
-        note: 'the member it was filed under was removed',
+        note: 'the user it was filed under was removed',
       }),
       req,
       entityType: 'passwords',
@@ -472,11 +497,27 @@ export async function deleteSelectedHolderRecords(
 }
 
 /** The one predicate both the select and the update must share. */
+/**
+ * Documents this member does NOT share with anyone else (drizzle/0066).
+ *
+ * A marriage certificate or a family policy filed for several members is not
+ * "this member's record" to delete — the others still need it. Such a document
+ * is left out of the picker and out of the delete, so it is always kept; like
+ * every kept record, it goes on naming the removed member beside the others.
+ */
+function notSharedBeyond(tenantId: string, holderId: string) {
+  return sql`${documents.id} NOT IN (
+    SELECT ${documentHolders.documentId} FROM ${documentHolders}
+    WHERE ${documentHolders.tenantId} = ${tenantId} AND ${documentHolders.userId} <> ${holderId}
+  )`;
+}
+
 function holderDocumentScope(tenantId: string, holderId: string, ids: string[]) {
   return and(
     inArray(documents.id, ids),
     eq(documents.tenantId, tenantId),
     eq(documents.holderId, holderId),
+    notSharedBeyond(tenantId, holderId),
     // Already-tombstoned rows are excluded so a double-submit cannot re-stamp
     // `deleted_at` and log a second deletion.
     visibleDocument(),

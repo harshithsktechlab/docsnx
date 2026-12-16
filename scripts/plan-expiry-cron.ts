@@ -55,10 +55,14 @@ async function main() {
       id: tenants.id,
       name: tenants.name,
       accountType: tenants.accountType,
+      subscriptionPlanId: tenants.subscriptionPlanId,
+      businessPlanId: tenants.businessPlanId,
       subscriptionExpiry: tenants.subscriptionExpiry,
       businessPlanExpiry: tenants.businessPlanExpiry,
       planNoticeStage: tenants.planNoticeStage,
       businessPlanNoticeStage: tenants.businessPlanNoticeStage,
+      trialStartedAt: tenants.trialStartedAt,
+      trialConvertedAt: tenants.trialConvertedAt,
     })
     .from(tenants)
     .where(and(
@@ -85,16 +89,11 @@ async function main() {
     for (const axis of axesForAccountType(tenant.accountType)) {
       try {
         if (dryRun) {
-          // Same decision, no delivery: import the pure helpers rather than
-          // re-deriving the ladder here, so a dry run cannot disagree with a real one.
-          const { stageForDaysLeft, stageAlreadySent } = await import('../src/lib/planNotifications');
-          const { daysUntil } = await import('../src/lib/planGate');
-          const status = axisStatus(tenant, axis);
-          const due = stageForDaysLeft(daysUntil(status.expiresAt));
-          const alreadySent = axis === 'business'
-            ? tenant.businessPlanNoticeStage
-            : tenant.planNoticeStage;
-          if (due && !stageAlreadySent(alreadySent, due)) {
+          // Same decision, no delivery: import the helper the real run uses
+          // rather than re-deriving the ladder here, so the two cannot disagree.
+          const { dueNoticeStage } = await import('../src/lib/planNotifications');
+          const due = dueNoticeStage(tenant, axis);
+          if (due) {
             console.log(`[plan-expiry] would send ${axis} ${due} to ${tenant.name}`);
             sent += 1;
           }
@@ -121,7 +120,26 @@ async function main() {
 
   await runFollowUpPass();
 
+  await runOldDriveReminders();
+
   await pruneReadNotifications();
+}
+
+/**
+ * "Delete the old copy of your files?" — one bell notice a day, for the number
+ * of days the super admin set, for each drive switch still waiting for an answer.
+ * Whether one is due (once a day, not past the limit, not already answered) is
+ * decided inside `sendDueReminders`, so running this twice in a day sends once.
+ */
+async function runOldDriveReminders() {
+  if (dryRun) return;
+  try {
+    const { sendDueReminders } = await import('../src/lib/storageDrives/cleanup');
+    const sent = await sendDueReminders();
+    console.log(`[plan-expiry] old-drive reminders sent: ${sent}`);
+  } catch (err) {
+    console.error('[plan-expiry] old-drive reminders failed:', err);
+  }
 }
 
 /**

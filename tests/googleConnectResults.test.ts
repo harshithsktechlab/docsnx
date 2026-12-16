@@ -20,6 +20,7 @@ import {
   CONNECT_RESULTS,
   DRIVE_CHECKBOX_LABEL,
   connectResult,
+  ONEDRIVE_RESULTS,
 } from '@/lib/googleConnectResults';
 
 const ROUTES = [
@@ -112,11 +113,23 @@ describe('the Drive tick box label', () => {
     for (const file of [
       'src/app/onboarding/page.js',
       'src/app/billing/page.js',
-      'src/app/settings/page.tsx',
+      // Settings starts the flow through the Storage card.
+      'src/app/components/StorageCard.jsx',
     ]) {
       const source = fs.readFileSync(path.join(process.cwd(), file), 'utf8');
       expect(source, file).toContain('DRIVE_CHECKBOX_LABEL');
     }
+  });
+});
+
+describe('the OneDrive redirect statuses', () => {
+  it('are all spoken for', () => {
+    const redirected = [
+      'src/app/api/auth/microsoft/route.ts',
+      'src/app/api/auth/microsoft/callback/route.ts',
+    ].flatMap(statusesRedirectedBy);
+    expect(redirected.length).toBeGreaterThan(5);
+    expect(redirected.filter((status) => !ONEDRIVE_RESULTS[status])).toEqual([]);
   });
 });
 

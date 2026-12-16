@@ -14,11 +14,14 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { PhoneInput } from '@/components/ui/PhoneInput';
 import PageContainer from '@/app/components/PageContainer';
+import ConnectDialog, { fetchConnectOptions } from '@/app/components/ConnectDialog';
+import { offerFor } from '@/lib/connect/offer';
+import { RETURN_MESSAGES } from '@/lib/emailSync/returnMessages';
 import { apiCall } from '@/lib/net/apiRequest';
 import { clientLogout } from '@/lib/clientAuth';
 import { connectResult, DRIVE_CHECKBOX_LABEL } from '@/lib/googleConnectResults';
 import { companySlots, companyStepBlurb } from '@/lib/companySlots';
-import { workspaceNameCopy } from '@/lib/workspaceName';
+import { workspaceNameCopy, personalNameCopy, namesCollide } from '@/lib/workspaceName';
 import {
   memberDestinations, defaultDestinationId, findDestination,
   membersStepBlurb, destinationPayload,
@@ -100,7 +103,7 @@ const STEP_LABELS = {
   [STEP_WELCOME]: 'Welcome',
   [STEP_STORAGE]: 'Storage',
   [STEP_COMPANIES]: 'Companies',
-  [STEP_MEMBERS]: 'Members',
+  [STEP_MEMBERS]: 'Users',
   [STEP_FINISH]: 'Finish',
 };
 
@@ -139,6 +142,12 @@ export default function OnboardingWizard() {
    * derived from the admin's own at registration (src/lib/workspaceName.ts).
    */
   const [workspaceName, setWorkspaceName] = useState('');
+  /**
+   * A combo account's personal side is named separately from its business
+   * account (0089) — `workspaceName` above is then the BUSINESS account's name
+   * and this is the personal workspace's. Unused on the other account types.
+   */
+  const [personalName, setPersonalName] = useState('');
   const [isSavingWorkspace, setIsSavingWorkspace] = useState(false);
   /**
    * How the Welcome step ASKS for that name, which is not the same question on
@@ -152,6 +161,10 @@ export default function OnboardingWizard() {
    * one `steps` above already assumes.
    */
   const nameCopy = workspaceNameCopy(accountType);
+  const isCombo = accountType === 'both';
+  // Both answers in a combo account, and they must read as different names.
+  const namesReady = workspaceName.trim().length >= 2
+    && (!isCombo || (personalName.trim().length >= 2 && !namesCollide(workspaceName, personalName)));
 
   const steps = accountType === 'personal' ? PERSONAL_STEPS : BUSINESS_STEPS;
 
@@ -171,6 +184,7 @@ export default function OnboardingWizard() {
    * exactly as it did before the admin ever left for Google.
    */
   const [connectIssue, setConnectIssue] = useState(null);
+  const [showConnect, setShowConnect] = useState(false);
   /** The same value, reachable from the async check that started before it. */
   const connectIssueRef = useRef(null);
   /**
@@ -188,7 +202,7 @@ export default function OnboardingWizard() {
   const [members, setMembers] = useState([]);
   // `phoneNumber` is the mandatory one: it is what a member signs in with and
   // the only channel their verification code goes to. `email` is optional.
-  const [newMember, setNewMember] = useState({ name: '', email: '', phoneNumber: '', password: '' });
+  const [newMember, setNewMember] = useState({ name: '', email: '', phoneNumber: '' });
   const [isAddingMember, setIsAddingMember] = useState(false);
   // Access at creation time — same matrix MembersScreen uses post-onboarding.
   // Left uninitialized here and seeded by the effect below, since the right
@@ -227,7 +241,7 @@ export default function OnboardingWizard() {
    * not (yet) one of these — which is the state on first paint, and the state
    * after a company the admin had selected was somehow removed.
    */
-  const destinations = memberDestinations(accountType, workspaceName, companies);
+  const destinations = memberDestinations(accountType, isCombo ? personalName : workspaceName, companies);
   const chosenDestination = findDestination(destinations, destinationId)
     ?? findDestination(destinations, defaultDestinationId(destinations));
 
@@ -261,9 +275,15 @@ export default function OnboardingWizard() {
    * admin back to the step that failed.
    */
   useEffect(() => {
-    const status = new URLSearchParams(window.location.search).get('google');
-    const result = connectResult(status);
-    if (!result) return;
+    const params = new URLSearchParams(window.location.search);
+    // Gmail may have been approved in the same step.
+    const mail = RETURN_MESSAGES[params.get('email_sync')];
+    if (mail) toast[mail[0]](mail[1], { id: 'onboarding-mail' });
+    const result = connectResult(params.get('google'));
+    if (!result) {
+      if (mail) router.replace('/onboarding');
+      return;
+    }
     if (result.ok) {
       toast.success(result.message, { id: 'onboarding-drive' });
     } else {
@@ -293,7 +313,17 @@ export default function OnboardingWizard() {
         // The name the row already carries, so a reload mid-wizard shows what
         // was saved rather than an empty box — and so the derived name is a
         // starting point to edit rather than something to retype.
-        setWorkspaceName(data.user?.tenant?.name || '');
+        const tenantName = data.user?.tenant?.name || '';
+        if (type === 'both') {
+          // Personal side: its own name, else the sign-up default. Business
+          // side: left empty until the personal side has been named, so the
+          // admin is not handed the same string twice.
+          const savedPersonal = (data.user?.tenant?.personalWorkspaceName || '').trim();
+          setPersonalName(savedPersonal || tenantName);
+          setWorkspaceName(savedPersonal ? tenantName : '');
+        } else {
+          setWorkspaceName(tenantName);
+        }
         // Already-created companies, so a reload mid-wizard does not look empty
         // and re-adding one does not 409.
         if (Array.isArray(data.companies)) setCompanies(data.companies);
@@ -368,9 +398,20 @@ export default function OnboardingWizard() {
    */
   const handleSaveWorkspaceName = async () => {
     const name = workspaceName.trim();
+    const personal = personalName.trim();
     if (name.length < 2) {
       toast.error(`Give your ${nameCopy.noun} a name of at least two characters.`, { id: 'onboarding-workspace' });
       return;
+    }
+    if (isCombo) {
+      if (personal.length < 2) {
+        toast.error(`Give your ${personalNameCopy.noun} a name of at least two characters.`, { id: 'onboarding-workspace' });
+        return;
+      }
+      if (namesCollide(name, personal)) {
+        toast.error('Your personal workspace and business account need different names.', { id: 'onboarding-workspace' });
+        return;
+      }
     }
 
     setIsSavingWorkspace(true);
@@ -378,10 +419,11 @@ export default function OnboardingWizard() {
       const { json: data } = await apiCall('/api/onboarding/workspace', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify(isCombo ? { name, personalName: personal } : { name }),
       });
       if (data.success) {
         setWorkspaceName(name);
+        if (isCombo) setPersonalName(personal);
         handleNext();
       } else {
         toast.error(data.error || 'Could not save that workspace name', { id: 'onboarding-workspace' });
@@ -440,13 +482,15 @@ export default function OnboardingWizard() {
     }
   };
 
-  const handleConnectDrive = () => {
-    window.location.href = '/api/auth/google?returnTo=/onboarding';
+  const handleConnectDrive = async () => {
+    const options = await fetchConnectOptions(null);
+    if (offerFor('storage', options?.google).mail) setShowConnect(true);
+    else window.location.href = '/api/auth/google?returnTo=/onboarding';
   };
 
   const handleAddMember = async () => {
-    if (!newMember.name || !newMember.phoneNumber || !newMember.password) {
-      toast.error('Name, Mobile Number and Temporary Password are required.', { id: 'onboarding-member' });
+    if (!newMember.name || !newMember.phoneNumber) {
+      toast.error('Name and Mobile Number are required.', { id: 'onboarding-member' });
       return;
     }
 
@@ -454,7 +498,7 @@ export default function OnboardingWizard() {
     // put anyone. The form is not drawn in that case, so this is the belt to
     // that brace rather than a message anyone should normally see.
     if (!chosenDestination) {
-      toast.error('Add a company first — a member has to work on one.', { id: 'onboarding-member' });
+      toast.error('Add a company first — a user has to work on one.', { id: 'onboarding-member' });
       return;
     }
 
@@ -471,16 +515,23 @@ export default function OnboardingWizard() {
       });
 
       if (data.success) {
-        toast.success(`${newMember.name} was added to ${chosenDestination.label}.`, { id: 'onboarding-member' });
+        // Invited to set their own password (0071) — say where it went.
+        const sentOn = [data.invite?.whatsapp === 'sent' && 'WhatsApp', data.invite?.email === 'sent' && 'email']
+          .filter(Boolean).join(' and ');
+        toast.success(
+          `${newMember.name} was added to ${chosenDestination.label}.`
+            + (sentOn ? ` Invite sent on ${sentOn}.` : data.invite ? ' The invite could not be delivered — resend it from Users.' : ''),
+          { id: 'onboarding-member' },
+        );
         // The destination is kept on the row: "Added Members" was as silent
         // about where these people went as the form above it was.
         setMembers([...members, { ...newMember, destination: chosenDestination.label }]);
-        setNewMember({ name: '', email: '', phoneNumber: '', password: '' });
+        setNewMember({ name: '', email: '', phoneNumber: '' });
         setMemberPermissions(defaultPermissionsFor(chosenDestination?.scope === 'business' ? 'business' : 'personal'));
         setShowAccessEditor(false);
         hasEditedPermissionsRef.current = false;
       } else {
-        toast.error(data.error || 'Failed to add member', { id: 'onboarding-member' });
+        toast.error(data.error || 'Failed to add user', { id: 'onboarding-member' });
       }
     } catch (err) {
       // Transport failures are values now, not throws — `apiCall` and
@@ -488,7 +539,7 @@ export default function OnboardingWizard() {
       // block above, and calling that a network error sent people to check
       // a connection that was working.
       console.error('[onboarding] handler threw', err);
-      toast.error('Something went wrong while adding member. Please try again.', { id: 'onboarding-member' });
+      toast.error('Something went wrong while adding user. Please try again.', { id: 'onboarding-member' });
     } finally {
       setIsAddingMember(false);
     }
@@ -635,15 +686,33 @@ export default function OnboardingWizard() {
                 </div>
                 <div className="flex items-start gap-3">
                   <CheckCircle2 className="text-emerald-500 mt-0.5" size={20} />
-                  <p className="text-sm text-muted-foreground">Invite members to share access instantly.</p>
+                  <p className="text-sm text-muted-foreground">Invite users to share access instantly.</p>
                 </div>
 
                 {/*
-                  The only question this step asks. Prefilled with the name the
+                  The only question this step asks (two on a combo account: the
+                  personal side and the business account are named separately).
+                  Prefilled with the name the
                   account already has, derived from the admin's own at sign-up,
                   so the work here is editing a sensible answer rather than
                   facing an empty required field.
                 */}
+                {isCombo && (
+                  <div className="flex flex-col gap-1.5 pt-2">
+                    <Label htmlFor="personalName">{personalNameCopy.label}</Label>
+                    <Input
+                      id="personalName"
+                      value={personalName}
+                      onChange={(e) => setPersonalName(e.target.value)}
+                      placeholder={personalNameCopy.placeholder}
+                      disabled={isSavingWorkspace}
+                      maxLength={255}
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      {personalNameCopy.helper}
+                    </p>
+                  </div>
+                )}
                 <div className="flex flex-col gap-1.5 pt-2">
                   <Label htmlFor="workspaceName">{nameCopy.label}</Label>
                   <Input
@@ -669,7 +738,7 @@ export default function OnboardingWizard() {
             <CardFooter className="flex justify-end border-t p-4 bg-muted/20 sm:p-6">
               <Button
                 onClick={handleSaveWorkspaceName}
-                disabled={isSavingWorkspace || workspaceName.trim().length < 2}
+                disabled={isSavingWorkspace || !namesReady}
                 className="w-full sm:w-auto"
               >
                 {isSavingWorkspace ? (
@@ -754,6 +823,9 @@ export default function OnboardingWizard() {
                       the Continue button, and an admin who reads "Allow" as the
                       whole decision grants an account that can store nothing.
                     */}
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      Not now? You can skip this &mdash; we&rsquo;ll ask again the first time you save a file.
+                    </p>
                     <p className="mt-4 text-xs leading-relaxed text-muted-foreground">
                       On Google&rsquo;s screen, tick{' '}
                       <span className="font-semibold text-foreground">
@@ -769,14 +841,21 @@ export default function OnboardingWizard() {
             <CardFooter className="flex flex-col-reverse gap-3 border-t p-4 bg-muted/20 sm:flex-row sm:justify-between sm:p-6">
               <Button variant="ghost" className="w-full sm:w-auto" onClick={() => goTo(STEP_WELCOME)}>Back</Button>
               {/*
-                No skip. Google Drive is where every file is stored — DocsNX
-                keeps only metadata — so an account without a grant has
-                nowhere to put anything and every upload would fail.
+                Skippable, to keep sign-up short. Google Drive is where every
+                file is stored — DocsNX keeps only metadata — so a workspace
+                that skips it cannot save anything yet. The first save raises a
+                "Connect Google Drive" prompt (DriveConnectPrompt), and
+                Settings and the dashboard checklist offer it any time.
               */}
-              <Button onClick={handleNext} disabled={!isDriveConnected} className={FOOTER_NEXT}>
-                {isDriveConnected ? 'Continue' : 'Connect Drive to continue'}{' '}
-                <ChevronRight className="ml-2 h-4 w-4" />
-              </Button>
+              {isDriveConnected ? (
+                <Button onClick={handleNext} className={FOOTER_NEXT}>
+                  Continue <ChevronRight className="ml-2 h-4 w-4" />
+                </Button>
+              ) : (
+                <Button onClick={handleNext} variant="outline" className={FOOTER_NEXT}>
+                  Skip for now <ChevronRight className="ml-2 h-4 w-4" />
+                </Button>
+              )}
             </CardFooter>
           </>
         )}
@@ -926,7 +1005,7 @@ export default function OnboardingWizard() {
                 <div className="bg-purple-500/10 p-2 rounded-lg text-purple-500">
                   <Users size={24} />
                 </div>
-                <CardTitle>Invite Members</CardTitle>
+                <CardTitle>Invite Users</CardTitle>
               </div>
               {/*
                 The one sentence that used to say nothing about WHERE. On a
@@ -935,7 +1014,7 @@ export default function OnboardingWizard() {
               */}
               <CardDescription>{membersStepBlurb(chosenDestination, destinations)}</CardDescription>
             </CardHeader>
-            <CardContent className="py-4">
+            <CardContent className="px-4 py-4 sm:px-6">
               <div className="space-y-6">
                 {/*
                   ── WHO ARE YOU ADDING? ────────────────────────────────────
@@ -969,7 +1048,7 @@ export default function OnboardingWizard() {
                               <span>
                                 <span className="block text-sm font-medium">{d.rowLabel}</span>
                                 <span className="block text-xs text-muted-foreground">
-                                  {d.scope === 'business' ? 'Company' : 'Household'}
+                                  {d.scope === 'business' ? 'Company' : 'Personal'}
                                 </span>
                               </span>
                             </span>
@@ -991,7 +1070,7 @@ export default function OnboardingWizard() {
                 {destinations.length === 0 && (
                   <div className="space-y-3 rounded-lg border bg-muted/30 p-4">
                     <p className="text-sm text-muted-foreground">
-                      Every business member works on a company, and this account has none yet.
+                      Every business user works on a company, and this account has none yet.
                     </p>
                     <Button variant="outline" size="sm" onClick={() => goTo(STEP_COMPANIES)}>
                       <Building2 className="mr-2 size-4" /> Add a company first
@@ -1001,13 +1080,13 @@ export default function OnboardingWizard() {
 
                 {/* Add Form */}
                 {destinations.length > 0 && (
-                <div className="grid gap-4 p-4 border rounded-lg bg-background">
+                <div className="grid grid-cols-1 gap-4 p-4 border rounded-lg bg-background min-w-0">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="space-y-2">
+                    <div className="space-y-2 min-w-0">
                       <Label>Name</Label>
                       <Input placeholder="John Doe" value={newMember.name} onChange={e => setNewMember({...newMember, name: e.target.value})} />
                     </div>
-                    <div className="space-y-2">
+                    <div className="space-y-2 min-w-0">
                       <PhoneInput
                         id="onboardingMemberPhone"
                         label="Mobile Number *"
@@ -1016,16 +1095,14 @@ export default function OnboardingWizard() {
                       />
                     </div>
                   </div>
-                  <div className="space-y-2">
+                  <div className="space-y-2 min-w-0">
                     <Label>Email <span className="text-muted-foreground font-normal">(optional)</span></Label>
                     <Input type="email" placeholder="john@example.com" value={newMember.email} onChange={e => setNewMember({...newMember, email: e.target.value})} />
-                    <p className="text-xs text-muted-foreground">Not required, and not verified — the member signs in and verifies with their mobile number.</p>
+                    <p className="text-xs text-muted-foreground break-words">Optional — if given, the invite and their sign-in code are emailed too.</p>
                   </div>
-                  <div className="space-y-2">
-                    <Label>Temporary Password</Label>
-                    <Input type="text" placeholder="Set a temporary password" value={newMember.password} onChange={e => setNewMember({...newMember, password: e.target.value})} />
-                    <p className="text-xs text-muted-foreground">They will be forced to change this upon their first login.</p>
-                  </div>
+                  <p className="text-xs text-muted-foreground break-words">
+                    We&apos;ll send them an invite on WhatsApp (and email, if given) to set their own password.
+                  </p>
 
                   {/*
                     Access, set now or left for later. Collapsed by default —
@@ -1038,11 +1115,11 @@ export default function OnboardingWizard() {
                     <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 p-3">
                       <div className="flex items-start gap-2">
                         <ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" />
-                        <p className="text-xs text-muted-foreground leading-relaxed">
+                        <p className="min-w-0 text-xs text-muted-foreground leading-relaxed break-words">
                           Added with <strong className="text-foreground">Contributor</strong> access
                           by default — they can view and add records in every module, but can&apos;t
                           edit, delete, or share until you grant it. You can change this anytime from
-                          Manage Members.
+                          Manage Users.
                         </p>
                       </div>
                       <Button
@@ -1088,8 +1165,8 @@ export default function OnboardingWizard() {
                   <Button onClick={handleAddMember} disabled={isAddingMember} className="w-full sm:w-auto mt-2">
                     {isAddingMember ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Plus className="mr-2 h-4 w-4" />}
                     {destinations.length > 1 && chosenDestination
-                      ? `Add Member to ${chosenDestination.label}`
-                      : 'Add Member'}
+                      ? `Add User to ${chosenDestination.label}`
+                      : 'Add User'}
                   </Button>
                 </div>
                 )}
@@ -1097,7 +1174,7 @@ export default function OnboardingWizard() {
                 {/* List of added members */}
                 {members.length > 0 && (
                   <div className="space-y-3 mt-6">
-                    <h4 className="text-sm font-medium">Added Members</h4>
+                    <h4 className="text-sm font-medium">Added Users</h4>
                     <div className="space-y-2">
                       {/*
                         Keyed by the number rather than the array index — it is
@@ -1148,6 +1225,11 @@ export default function OnboardingWizard() {
               <CardTitle className="text-3xl">All Set!</CardTitle>
               <CardDescription className="text-base mt-2">
                 Your tenant is configured and ready to go. You can always manage these settings later from the dashboard.
+                {!isDriveConnected && (
+                  <span className="mt-2 block text-sm">
+                    Google Drive isn&rsquo;t connected yet. You can connect it from Settings, or we&rsquo;ll ask when you first save something.
+                  </span>
+                )}
               </CardDescription>
             </CardHeader>
             <CardContent className="pt-6 pb-8 flex justify-center">
@@ -1160,6 +1242,9 @@ export default function OnboardingWizard() {
         )}
 
       </Card>
+      {showConnect && (
+        <ConnectDialog vendor="google" returnTo="/onboarding" onClose={() => setShowConnect(false)} />
+      )}
     </BarePage>
   );
 }

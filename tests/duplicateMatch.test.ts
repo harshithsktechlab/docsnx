@@ -210,6 +210,16 @@ describe('a record is never its own duplicate', () => {
     expect(match).toBeNull();
   });
 
+  it("scopes the title and filename arms to the CLIENT's own documents, and to none for ordinary ones", async () => {
+    // Two clients can each hold "PAN Card - Ram Das". One is not a copy of the other.
+    await resolveDuplicate({ ...ctx('biz_client_individual'), clientId: 'client-1' }, base, noHashHit);
+    expect(findActiveTwin.mock.calls[0][2]).toMatchObject({ clientId: 'client-1' });
+
+    findActiveTwin.mockClear();
+    await resolveDuplicate(ctx('documents'), base, noHashHit);
+    expect(findActiveTwin.mock.calls[0][2]).toMatchObject({ clientId: null });
+  });
+
   it('passes the exclusion down to the title and filename arms', async () => {
     await resolveDuplicate(ctx('documents'), { ...base, excludeId: 'doc-self' }, noHashHit);
     expect(findActiveTwin).toHaveBeenCalledWith(
@@ -608,6 +618,44 @@ describe('one car, three documents, three records', () => {
     expect(match?.reason).toBe('dedupeField');
     expect(keepBothAllowed(match!)).toBe(false);
     expect(match?.keepBothTitle).toBeNull();
+  });
+
+  it('DOES offer keep-both for a CLIENT\'s document on the same identifier', async () => {
+    // An original Aadhaar and its signed, self-attested copy are one person's one
+    // ID, filed under one client — both are wanted. The lookup is confined to the
+    // client, so the pair is never two subjects. Only this write path is relaxed.
+    nextAvailableTitle.mockResolvedValue('Aadhaar Card - Kishan (2)');
+    const lookup = store([RC_ON_FILE]);
+    const match = await resolveDuplicate({ ...carCtx(), clientId: 'client-1' }, {
+      categoryId: 'cat-rc',
+      categoryKey: KEY.rc,
+      title: 'Aadhaar Card - Kishan',
+      fileName: 'signed.pdf',
+      searchHashes: REG,
+      identifiers: identifiersFor('vehicle', 'registration_certificate'),
+    }, lookup);
+
+    expect(match?.id).toBe('rc-1');
+    expect(match?.reason).toBe('dedupeField');
+    expect(keepBothAllowed(match!)).toBe(true);
+    expect(match?.keepBothTitle).toBe('Aadhaar Card - Kishan (2)');
+  });
+
+  it('numbers the client keep-both title in the category when none was passed', async () => {
+    nextAvailableTitle.mockResolvedValue('X (2)');
+    categoryIdFor.mockResolvedValue('cat-resolved');
+    const match = await resolveDuplicate({ ...carCtx(), clientId: 'client-1' }, {
+      categoryId: null,
+      categoryKey: KEY.rc,
+      title: 'X',
+      fileName: 'x.pdf',
+      searchHashes: REG,
+      identifiers: identifiersFor('vehicle', 'registration_certificate'),
+    }, store([RC_ON_FILE]));
+
+    expect(categoryIdFor).toHaveBeenCalledWith(expect.anything(), KEY.rc);
+    expect(nextAvailableTitle).toHaveBeenCalledWith(expect.anything(), 't1', 'cat-resolved', 'X');
+    expect(keepBothAllowed(match!)).toBe(true);
   });
 
   it('does not make a PUC a duplicate of a domicile certificate', async () => {

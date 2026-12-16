@@ -5,12 +5,13 @@ import { eq, and, ne, or, sql, count, isNull, inArray } from 'drizzle-orm';
 import { getUserFromRequest, hashPassword } from '@/lib/auth';
 import { requireActivePlan } from '@/lib/planGate';
 import { resolveUtilityCompany } from '@/lib/records/companyScope';
-import { memberQuota } from '@/lib/billingAxis';
-import { activeAddonSeats, seatPredicate } from '@/lib/account/seatCounts';
+import { maskPendingSeat } from '@/lib/account/attachExisting';
+import { decideAttach, reportAttachedInvite } from '@/lib/account/attachDecision';
+import { seatAllowance, seatPredicate, seatUsage } from '@/lib/account/seatCounts';
+import { omitUserSecrets } from '@/lib/account/sharedIdentity';
 import { parseQueryParams, buildListQueryHelper } from '@/lib/api-pagination';
 import { validateUserContacts } from '@/lib/userContactValidation';
-import { toDialString } from '@/lib/phone';
-import { getWhatsAppConfig } from '@/lib/whatsapp';
+import { toDialString, isBlankPhone } from '@/lib/phone';
 import {
   isDuplicatePhone, DUPLICATE_PHONE_MESSAGE,
   isDuplicateEmail, DUPLICATE_EMAIL_MESSAGE,
@@ -18,6 +19,10 @@ import {
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { defaultPermissionsFor } from '@/lib/moduleRegistry';
 import { serverError } from '@/lib/routeError';
+import crypto from 'crypto';
+import { isWhatsAppEnabled } from '@/lib/whatsapp';
+import { canReceiveInvite, grantsAccess, sendMemberInvite } from '@/lib/memberInvite';
+import { labelForSeat } from '@/lib/account/seatWorkspaceLabel';
 
 export async function GET(req: Request) {
   try {
@@ -170,21 +175,36 @@ export async function GET(req: Request) {
     // nothing on the screen needs them — and 0052 would otherwise have added a
     // second one to the payload.
     const safeUsers = tenantUsers.map(u => {
-      const {
-        passwordHash,
-        emailVerificationOtp, phoneVerificationOtp,
-        resetToken,
-        ...safe
-      } = u;
+      // Every stored secret AND the cross-tenant identity id — see omitUserSecrets.
+      const safe = omitUserSecrets(u);
       // An admin holds no rows — `hasCompanyAccess` short-circuits for them —
       // so theirs is empty here and the member screen does not offer them a
       // checklist that could not take anything away.
-      return { ...safe, companyIds: grantsByUser.get(u.id) ?? [] };
+      // A pending seat carries the invited person's real contacts (0082); the
+      // admin only knew one of them, so both are masked until they accept.
+      return { ...maskPendingSeat(safe), companyIds: grantsByUser.get(u.id) ?? [] };
     });
+
+    /**
+     * The workspace's seats, for the stats above the roster: the household's,
+     * or this company's. Admin-only, like the roster; a SUPER_ADMIN owns no
+     * tenant's plan. Never fails the list — a roster with no stats is still
+     * a roster.
+     */
+    let seats = null;
+    if (user.role === 'TENANT_ADMIN') {
+      const scope = workspaceCompanyId ? 'business' : 'personal';
+      try {
+        seats = { scope, ...(await seatUsage(user.tenantId, scope, workspaceCompanyId)) };
+      } catch (error) {
+        console.error('[users] seat usage unavailable:', error);
+      }
+    }
 
     return NextResponse.json({ 
       success: true, 
       users: safeUsers,
+      seats,
       pagination: {
         page: params.page,
         limit,
@@ -246,11 +266,14 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Tenant Admins cannot create Super Admin users.' }, { status: 403 });
     }
 
-    if (!name || !password) {
+    const newRole = (role as any) || 'STANDARD';
+
+    // A MEMBER no longer gets a password from the admin (0071): they are
+    // invited and choose their own on /activate. Anyone else — an admin added
+    // through the API — still needs one, because nothing invites them.
+    if (!name || (!password && newRole !== 'STANDARD')) {
       return NextResponse.json({ error: 'Name and Password are required' }, { status: 400 });
     }
-
-    const newRole = (role as any) || 'STANDARD';
 
     const contactCheck = validateUserContacts({
       role: newRole,
@@ -262,25 +285,6 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: errorMsg }, { status: 400 });
     }
 
-    // ── THE GATEWAY MUST BE ABLE TO DELIVER BEFORE WE CREATE ANYONE ─────────
-    // A member's first-login code goes out over WhatsApp ALONE — their email is
-    // optional and is never verified, so there is no fallback channel. Creating
-    // one while the bridge is unconfigured or its key is unreadable produces an
-    // account that CANNOT EVER BE SIGNED INTO, and does it silently: the admin
-    // sees a success toast and a temporary password, and only finds out when
-    // the member reports that no code arrives. Refusing up front is the kinder
-    // failure, and the message names where to go and fix it.
-    //
-    // Only for members. A TENANT_ADMIN is verified by email, which does not
-    // depend on this bridge at all.
-    if (newRole === 'STANDARD') {
-      const gateway = await getWhatsAppConfig();
-      if (!gateway) {
-        return NextResponse.json({
-          error: 'WhatsApp gateway is not connected, and a new member is verified by a WhatsApp code. Connect it under Admin → WhatsApp, then add the member.',
-        }, { status: 503 });
-      }
-    }
 
     // Optional for a member since 0040, so it may legitimately be absent. Kept
     // as null rather than '' — the partial unique index treats NULLs as
@@ -341,31 +345,14 @@ export async function POST(req: Request) {
 
     if (!tenant) return NextResponse.json({ error: 'Tenant not found' }, { status: 404 });
 
-    // The plan for the axis being joined. A 'both' plan sits in BOTH columns, so
-    // this resolves to the same row either way — which is the point of writing
-    // it to both rather than making every reader consult `appliesTo`.
-    const axisPlanId = accountScope === 'business'
-      ? tenant.businessPlanId
-      : tenant.subscriptionPlanId;
-    const plan = axisPlanId
-      ? await db.query.subscriptionPlans.findFirst({
-          where: (p, { eq }) => eq(p.id, axisPlanId)
-        })
-      : null;
-
     /**
+     * Plan + stored extras + live add-ons, on the axis being joined — through
+     * `seatAllowance`, the same number /billing and the Members screen show.
      * Add-on seats land on the axis they were bought for: "Additional user
      * (personal)" raises the household's allowance, "Additional user
-     * (business)" raises the per-company one.
-     *
-     * The business branch adds nothing here because `companySeatCap` — which
-     * the per-company check below calls — already includes it. Adding it twice
-     * would sell one add-on as two seats.
+     * (business)" the per-company one.
      */
-    const addonSeats = accountScope === 'business'
-      ? 0
-      : await activeAddonSeats(currentUser.tenantId, 'extraMembers');
-    const totalAllowed = memberQuota(plan, tenant, accountScope) + addonSeats;
+    const totalAllowed = await seatAllowance(currentUser.tenantId, accountScope);
 
     /**
      * Live members only, through the shared `seatPredicate` — the SAME
@@ -411,24 +398,50 @@ export async function POST(req: Request) {
             error: totalAllowed === 0
               // Zero means no business plan at all. "allows 0 members" reads as
               // a bug, and the fix is a plan rather than an add-on.
-              ? 'Your plan does not include a business account. Upgrade to add employees.'
-              : `${name} is full. Your plan allows ${totalAllowed} member(s) per company. `
+              ? 'Your plan does not include a business account. Upgrade to add users.'
+              : `${name} is full. Your plan allows ${totalAllowed} user(s) per company. `
                 + 'Upgrade or buy an add-on to add more.',
           }, { status: 403 });
         }
       }
     } else if (await seatsIn(null) >= totalAllowed) {
       return NextResponse.json({
-        error: `User limit reached. Your plan allows ${totalAllowed} member(s). `
+        error: `User limit reached. Your plan allows ${totalAllowed} user(s). `
           + 'Please purchase an add-on to add more.',
       }, { status: 403 });
+    }
+
+    /**
+     * ── SOMEONE WHO ALREADY HAS AN ACCOUNT (0082) ───────────────────────────
+     *
+     * The mobile number / email may belong to a person who already holds a
+     * Personal account or a seat in another business. That used to be a hard
+     * "already registered" refusal; now it is the same person being given a
+     * second seat, with no re-verification — their identity is already proved.
+     *
+     * The seat is created PENDING and invisible to sign-in until the person
+     * accepts it, signed in, from their own account. And the admin is answered
+     * exactly as for a new member: nothing here confirms that the contacts
+     * matched anybody — see src/lib/account/attachExisting.ts.
+     *
+     * Only a STANDARD member can be attached. An admin-role seat created through
+     * the API keeps the old path, and its duplicate check.
+     */
+    const typedDial = toDialString(phoneNumber);
+    let attachTo: { id: string } | null = null;
+    if (newRole === 'STANDARD') {
+      const decision = await decideAttach({ email: cleanEmail, phoneDial: typedDial }, currentUser.tenantId);
+      if (decision.kind === 'refuse') {
+        return NextResponse.json({ error: decision.error }, { status: 400 });
+      }
+      if (decision.kind === 'attach') attachTo = { id: decision.identityId };
     }
 
     // Check if email already exists — only when one was given. An unguarded
     // `eq(u.email, null)` would be a `= NULL` predicate: it matches nothing, so
     // this happened to be harmless, but the `email.toLowerCase()` above it was
     // a TypeError on every member added without an address.
-    if (cleanEmail) {
+    if (cleanEmail && !attachTo) {
       const existingUserByEmail = await db.query.users.findFirst({
         where: (u, { eq, and, isNull }) => and(isNull(u.deletedAt), eq(u.email, cleanEmail)),
       });
@@ -439,26 +452,60 @@ export async function POST(req: Request) {
     }
 
 
-    const passwordHash = await hashPassword(password);
+    /**
+     * ── SIGN-IN FOLLOWS ACCESS (0071) ───────────────────────────────────────
+     *
+     * A member given anything to look at is a member who is meant to sign in,
+     * so sign-in starts ON and an invite goes out — the admin no longer has to
+     * come back and "Give access". A member given NO access (a child added only
+     * so records can be filed under them) stays a record: sign-in off, nothing
+     * sent. And one the invite cannot reach — no email, and no number WhatsApp
+     * can deliver to — stays off too, and the response says why.
+     */
+    const effectivePermissions = Array.isArray(reqPermissions)
+      ? reqPermissions
+      : defaultPermissionsFor(accountScope);
+    const wantsAccess = newRole === 'STANDARD' && grantsAccess(effectivePermissions);
+    const reachable = canReceiveInvite(
+      { email: email ? String(email) : null, phoneNumber: isBlankPhone(phoneNumber) ? null : phoneNumber },
+      await isWhatsAppEnabled(),
+    );
+    // An attached seat never waits on the admin's sign-in switch: it is gated by
+    // `membership_status = 'pending'` until the person accepts.
+    const signInOn = !!attachTo || newRole !== 'STANDARD' || (wantsAccess && reachable);
+
+    // No password from the admin: an unusable one until the member sets theirs.
+    const passwordHash = await hashPassword(password || crypto.randomBytes(32).toString('hex'));
 
     const newUser = await withTenant(currentUser.tenantId, async (tx) => {
       // 1. Create the user
       const [user] = await tx.insert(users).values({
         tenantId: currentUser.tenantId,
+        // For an attached seat the 0082 trigger overwrites email, mobile and
+        // password with the person's own, whatever is written here.
+        identityId: attachTo?.id,
+        membershipStatus: attachTo ? 'pending' : 'active',
         email: cleanEmail,
         passwordHash,
         name,
-        phoneNumber,
+        // Optional for a member; an untouched PhoneInput ('+91') is stored as NULL.
+        phoneNumber: isBlankPhone(phoneNumber) ? null : phoneNumber,
         // See src/db/schema.ts — the normalised form is what sign-in matches on,
         // and it is what lets this member log in with their mobile at all.
         phoneDial: toDialString(phoneNumber),
         // Which roster this member appears in, from here on. Set once and never
         // edited — see the column comment in src/db/schema.ts.
         accountScope,
-        // emailVerified is left to the column default, which is `false` since
-        // 0039. That is the point of this change: a member created here now
-        // meets a first-login code challenge — over WhatsApp, on the number
-        // above — instead of being born verified and never sent one.
+        // emailVerified / phoneVerified are left at their default `false`.
+        // A member is added as a record only: sign-in starts OFF, and nothing
+        // is sent. When the admin gives access (POST /api/users/[id]/sign-in)
+        // the member meets the first-login code challenge — WhatsApp, or email
+        // when WhatsApp is off.
+        signInDisabledAt: signInOn ? null : new Date(),
+        // Set only when the admin chose a password; an invited member finishes
+        // on /activate, and login sends them there until then.
+        // An attached seat is activated when the person ACCEPTS it, not here.
+        activatedAt: !attachTo && password ? new Date() : null,
         role: newRole,
       }).returning();
 
@@ -533,11 +580,11 @@ export async function POST(req: Request) {
       await writeAudit({
         tenantId: currentUser.tenantId,
         userId: currentUser.id,
-        action: ACTIONS.user.create,
-        details: auditSentence('create', {
-          kind: 'member',
+        action: attachTo ? ACTIONS.auth.membership_invited : ACTIONS.user.create,
+        details: auditSentence(attachTo ? 'membership_invited' : 'create', {
+          kind: 'user',
           name,
-          note: `as a ${role || 'STANDARD'} user`,
+          note: attachTo ? 'invited to join; they accept when they sign in' : `as a ${role || 'STANDARD'} user`,
         }),
         req,
         entityType: 'users',
@@ -547,8 +594,39 @@ export async function POST(req: Request) {
       return user;
     });
 
-    const { passwordHash: _, ...safeUser } = newUser;
-    return NextResponse.json({ success: true, user: safeUser }, { status: 201 });
+    // After the commit: the member exists whatever the messaging does.
+    // The invitation is sent under the SAME condition for a new member and for an
+    // existing person (access granted, and the typed contacts reachable). If an
+    // existing person were always notified, an admin granting no access could
+    // tell from the presence of `invite` in the reply that the number is already
+    // registered. The pending seat is there for the person either way — they see
+    // it on their next sign-in — and any invitation goes to THEIR contacts.
+    const notify = attachTo ? wantsAccess && reachable : signInOn && !password;
+    const invite = newRole === 'STANDARD' && notify
+      ? await sendMemberInvite({
+        tenantId: currentUser.tenantId,
+        actor: currentUser,
+        // `newUser` is the row AS INSERTED, so for an attached seat these are
+        // the person's own contacts — the invitation goes where they live, not
+        // to whatever the admin typed.
+        member: { id: newUser.id, name: newUser.name, email: newUser.email, phoneNumber: newUser.phoneNumber },
+        req,
+        kind: attachTo ? 'accept' : 'activate',
+        workspaceName: await labelForSeat(tenant, newUser),
+      })
+      : null;
+
+    const safeUser = omitUserSecrets(newUser);
+    const reportedInvite = attachTo && invite
+      ? reportAttachedInvite(invite, { phoneDial: typedDial, email: cleanEmail })
+      : invite;
+    return NextResponse.json({
+      success: true,
+      user: maskPendingSeat(safeUser),
+      invite: reportedInvite,
+      // Access was given but nothing can reach them: the screen asks for a contact.
+      inviteBlocked: wantsAccess && !reachable,
+    }, { status: 201 });
   } catch (error) {
     // Two members sharing a handset is a plausible thing for a tenant admin to
     // try; it should read as a form error, not as the platform falling over.

@@ -31,7 +31,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { formatDate } from '@/lib/dateHelper';
 import { cn } from '@/lib/utils';
 import { ALL_NAV_MODULES, subCategoryPath } from '@/lib/moduleRegistry';
-import { MODULE_COLORS, DEFAULT_MODULE_COLOR } from '@/lib/documentCategories';
+import { MODULE_COLORS, DEFAULT_MODULE_COLOR, isClientModule } from '@/lib/documentCategories';
 import { moduleIcon } from '@/lib/moduleIcons';
 import { usePermittedCategories } from '@/lib/usePermittedCategories';
 import PageContainer from '@/app/components/PageContainer';
@@ -53,8 +53,15 @@ import { apiCall } from '@/lib/net/apiRequest';
 export default function ModuleOverview() {
   const { moduleKey, companyId } = useParams();
   const router = useRouter();
-  const { permitted } = usePermittedCategories();
+  const { permitted, categories } = usePermittedCategories();
   const [counts, setCounts] = useState(null);
+
+  // The two client modules are not a page of their own: their documents belong to
+  // a client, so the only way in is through Client Documents. Reached by a typed
+  // or stale URL, send the user there rather than to an empty "no such module".
+  useEffect(() => {
+    if (companyId && isClientModule(moduleKey)) router.replace(`/business/${companyId}/clients`);
+  }, [moduleKey, companyId, router]);
 
   /** `?companyId=` on every request, or '' on the personal route. */
   const companyQuery = companyId ? `?companyId=${encodeURIComponent(companyId)}` : '';
@@ -70,10 +77,18 @@ export default function ModuleOverview() {
 
   const subCategories = useMemo(() => {
     if (!navModule) return [];
+    // The live rows, once loaded: they include sub-categories a super admin
+    // created after this build, which the compiled list cannot know about, and
+    // they are already filtered to what the member may view.
+    if (categories) {
+      return categories
+        .filter((c) => c.moduleKey === navModule.key)
+        .map((c) => ({ documentKey: c.documentKey, name: c.documentName }));
+    }
     if (!permitted) return navModule.subCategories;
     const allowed = permitted.get(navModule.key);
     return navModule.subCategories.filter((s) => allowed?.has(s.documentKey));
-  }, [navModule, permitted]);
+  }, [navModule, permitted, categories]);
 
   useEffect(() => {
     if (!navModule) return;

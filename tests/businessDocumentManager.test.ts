@@ -34,7 +34,7 @@ import {
   stampIdentifiers,
   type FieldSpec,
 } from '@/lib/documentCategoryFields';
-import { DOCUMENT_CATEGORY_SEED, isBusinessModule } from '@/lib/documentCategories';
+import { DOCUMENT_CATEGORY_SEED, isBusinessModule, isCatchAll, isModuleOther } from '@/lib/documentCategories';
 import {
   documentDisplay,
   documentFieldList,
@@ -42,15 +42,19 @@ import {
   type DocMetadata,
 } from '@/lib/records/docMetadata';
 
-const BUSINESS = DOCUMENT_CATEGORY_SEED.filter((c) => isBusinessModule(c.moduleKey));
+// Every business category but `biz_other` (0067) — the catch-all is a holding
+// bin for documents nobody could identify, not a kind of document with a number.
+const BUSINESS_WITH_CATCH_ALL = DOCUMENT_CATEGORY_SEED.filter((c) => isBusinessModule(c.moduleKey));
+// Each module's own `other` (0084) is a holding bin in the same sense.
+const BUSINESS = BUSINESS_WITH_CATCH_ALL.filter((c) => !isCatchAll(c) && !isModuleOther(c));
 const specOf = (moduleKey: string, documentKey: string) => fieldsFor({ moduleKey, documentKey });
 const idsOf = (moduleKey: string, documentKey: string) => identifierFields(specOf(moduleKey, documentKey));
 const labelOf = (moduleKey: string, documentKey: string, fieldKey: string) =>
   specOf(moduleKey, documentKey).find((f) => f.fieldKey === fieldKey)?.fieldLabel;
 
 describe('every business sub-category names the number it is known by', () => {
-  it('covers all 84 of them, with none left identified by nothing', () => {
-    expect(BUSINESS).toHaveLength(84);
+  it('covers all 94 of them, with none left identified by nothing', () => {
+    expect(BUSINESS).toHaveLength(94);
     const naked = BUSINESS.filter((c) => idsOf(c.moduleKey, c.documentKey).length === 0);
     expect(naked.map((c) => `${c.moduleKey}/${c.documentKey}`)).toEqual([]);
   });
@@ -324,5 +328,26 @@ describe('serving a company record’s bytes', () => {
     // 404, not 403: whether a company holds a record is itself something a
     // member outside that company should not be able to probe for.
     expect(res.status).toBe(404);
+  });
+});
+
+describe('Resumes / CVs (biz_hr) form', () => {
+  const keys = specOf('biz_hr', 'resumes_cvs').map((f) => f.fieldKey);
+
+  it('keeps Document Date optional', () => {
+    const date = specOf('biz_hr', 'resumes_cvs').find((f) => f.fieldKey === 'issue_date');
+    expect(date).toBeDefined();
+    expect(date!.isRequired).toBeFalsy();
+  });
+
+  it('has no validity window', () => {
+    expect(keys).not.toContain('valid_from');
+    expect(keys).not.toContain('valid_to');
+  });
+
+  it('still requires Document Date and offers validity for other HR documents', () => {
+    const contracts = specOf('biz_hr', 'payroll_records');
+    expect(contracts.find((f) => f.fieldKey === 'issue_date')!.isRequired).toBe(true);
+    expect(contracts.map((f) => f.fieldKey)).toContain('valid_to');
   });
 });

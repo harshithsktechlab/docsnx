@@ -27,6 +27,17 @@ let moveCalls: Array<{ fileId: string; fromFolderId: string; toFolderId: string 
 /** The folder segments each write resolved — where the store physically lands. */
 let folderPathCalls: string[][] = [];
 
+/* Which drive a workspace writes to: these tests are about the Google path, so
+   every workspace resolves to the tenant's own grant. The resolver itself is
+   covered in storageDrives.test.ts. */
+vi.mock('@/lib/storageDrives/connections', () => ({
+  getWriteTarget: vi.fn(async () => ({ scopeCompanyId: null, provider: 'google_drive' })),
+  findConnection: vi.fn(async () => null),
+  getConnectionById: vi.fn(async () => null),
+  persistConnectionRoot: vi.fn(async () => undefined),
+  persistConnectionTokens: vi.fn(async () => undefined),
+}));
+
 vi.mock('@/lib/db', () => ({
   db: {
     query: {

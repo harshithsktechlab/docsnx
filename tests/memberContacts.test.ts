@@ -1,6 +1,6 @@
 /**
  * ╔══════════════════════════════════════════════════════════════════════════╗
- * ║   POST /api/users — a member's mobile is mandatory, their email is not   ║
+ * ║   POST /api/users — a member's mobile and email are both optional        ║
  * ╚══════════════════════════════════════════════════════════════════════════╝
  *
  * The rule this file pins, in full: for a member added by a tenant admin the
@@ -123,10 +123,12 @@ vi.mock('@/lib/planGate', () => ({
   requireActivePlanFor: () => null,
 }));
 
-/** null = the bridge is not connected. The preflight's whole input. */
+/** null = the bridge is not connected. Creation must not depend on it. */
 let whatsappConfig: any = { apiUrl: 'https://wa.test', apiKey: 'k', instance: 'i' };
 vi.mock('@/lib/whatsapp', () => ({
   getWhatsAppConfig: async () => whatsappConfig,
+  isWhatsAppEnabled: async () => whatsappConfig !== null,
+  sendWhatsAppTemplate: async () => ({ success: true }),
 }));
 
 // Only `writeAudit` touches the database. The action vocabulary and the
@@ -138,6 +140,17 @@ vi.mock('@/lib/audit', async () => ({
 }));
 
 vi.mock('@/lib/moduleRegistry', () => ({ defaultPermissionsFor: () => [] }));
+
+// Person matching (0082) is exercised in tests/attachExistingMember.test.ts. These
+// suites are about the new-member path, where nobody already holds the contacts.
+vi.mock('@/lib/account/attachExisting', () => ({
+  matchExistingPerson: async () => ({ kind: 'none' }),
+  isPlatformOperator: async () => false,
+  hasSeatIn: async () => false,
+  maskPendingSeat: (seat: any) => seat,
+  CANNOT_ADD_MESSAGE: 'cannot add',
+}));
+
 
 const { POST: createUser } = await import('@/app/api/users/route');
 const { DUPLICATE_PHONE_MESSAGE, DUPLICATE_EMAIL_MESSAGE } = await import('@/lib/dbErrors');
@@ -216,23 +229,31 @@ describe('the email is optional', () => {
   });
 });
 
-describe('the mobile number is mandatory', () => {
-  it('refuses a member with no mobile number', async () => {
+describe('the mobile number is optional for a member', () => {
+  it('creates a member with no mobile number and no email', async () => {
     const { phoneNumber, ...noPhone } = MEMBER;
     const res = await createUser(createRequest(noPhone));
 
-    expect(res.status).toBe(400);
-    expect((await res.json()).error).toContain('Mobile Number');
-    expect(inserted).toBeNull();
+    // Added as a record only; a contact is needed when access is given.
+    expect(res.status).toBe(201);
+    expect(inserted.phoneNumber).toBeNull();
+    expect(inserted.phoneDial).toBeNull();
   });
 
-  it('refuses a member with an email but still no mobile number', async () => {
-    const { phoneNumber, ...noPhone } = MEMBER;
-    const res = await createUser(createRequest({ ...noPhone, email: 'asha@example.test' }));
+  it('stores an untouched phone field (country code only) as NULL', async () => {
+    const res = await createUser(createRequest({ ...MEMBER, phoneNumber: '+91' }));
 
-    // An address is not a substitute. It is never verified, so it cannot carry
-    // a first-login code — accepting this would create an unreachable account.
+    expect(res.status).toBe(201);
+    expect(inserted.phoneNumber).toBeNull();
+    expect(inserted.phoneDial).toBeNull();
+  });
+
+  it('still requires a mobile number from a tenant admin', async () => {
+    const { phoneNumber, ...noPhone } = MEMBER;
+    const res = await createUser(createRequest({ ...noPhone, role: 'TENANT_ADMIN', email: 'admin@example.test' }));
+
     expect(res.status).toBe(400);
+    expect((await res.json()).error).toContain('Mobile Number');
     expect(inserted).toBeNull();
   });
 
@@ -248,18 +269,48 @@ describe('the mobile number is mandatory', () => {
   });
 });
 
-describe('a member is not created without a way to verify them', () => {
-  it('refuses when the WhatsApp gateway is not connected', async () => {
+describe('a member is added as a record only, without access', () => {
+  it('is created even when the WhatsApp gateway is not connected', async () => {
     whatsappConfig = null;
     const res = await createUser(createRequest(MEMBER));
 
-    expect(res.status).toBe(503);
-    expect((await res.json()).error).toContain('WhatsApp');
-    // Nothing written. A member created here could never sign in.
-    expect(inserted).toBeNull();
+    // Nothing is sent at creation, so nothing needs to be deliverable yet.
+    expect(res.status).toBe(201);
+    expect(inserted).not.toBeNull();
   });
 
-  it('does not block a TENANT_ADMIN, who is verified by email', async () => {
+  it('starts with sign-in off when the member is given no access', async () => {
+    await createUser(createRequest(MEMBER));
+    expect(inserted.signInDisabledAt).toBeInstanceOf(Date);
+  });
+
+  // 0071: sign-in follows access, and an invited member sets their own password.
+  const VIEW = [{ module: 'identity', documentKey: null, canView: true }];
+
+  it('turns sign-in on and invites when access is given and a channel can reach them', async () => {
+    const { password: _p, ...invited } = MEMBER;
+    const res = await createUser(createRequest({ ...invited, permissions: VIEW }));
+    expect(res.status).toBe(201);
+    expect(inserted.signInDisabledAt).toBeNull();
+    // No admin password: they finish on /activate.
+    expect(inserted.activatedAt).toBeNull();
+    expect((await res.json()).invite).toMatchObject({ whatsapp: 'sent' });
+  });
+
+  it('keeps sign-in off, and says why, when access is given but nothing can reach them', async () => {
+    whatsappConfig = null;
+    const { password: _p, ...invited } = MEMBER;
+    const res = await createUser(createRequest({ ...invited, permissions: VIEW }));
+    expect(inserted.signInDisabledAt).toBeInstanceOf(Date);
+    expect((await res.json()).inviteBlocked).toBe(true);
+  });
+
+  it('treats an admin-chosen password as already set up', async () => {
+    await createUser(createRequest({ ...MEMBER, permissions: VIEW }));
+    expect(inserted.activatedAt).toBeInstanceOf(Date);
+  });
+
+  it('does not turn off sign-in for a TENANT_ADMIN', async () => {
     whatsappConfig = null;
     const res = await createUser(createRequest({
       ...MEMBER,
@@ -268,6 +319,7 @@ describe('a member is not created without a way to verify them', () => {
     }));
 
     expect(res.status).toBe(201);
+    expect(inserted.signInDisabledAt).toBeNull();
   });
 });
 
@@ -329,10 +381,10 @@ describe('validateUserContacts — the rule, by role', () => {
     expect(result.isValid).toBe(true);
   });
 
-  it('rejects a member with no mobile', () => {
-    const result = validateUserContacts({ role: 'STANDARD', email: 'asha@example.test' });
-    expect(result.isValid).toBe(false);
-    expect(result.errors.phoneNumber).toBeTruthy();
+  it('accepts a member with no mobile', () => {
+    expect(validateUserContacts({ role: 'STANDARD', email: 'asha@example.test' }).isValid).toBe(true);
+    expect(validateUserContacts({ role: 'STANDARD' }).isValid).toBe(true);
+    expect(validateUserContacts({ role: 'STANDARD', phoneNumber: '+91' }).isValid).toBe(true);
   });
 
   it('rejects a mobile that toDialString would refuse', () => {

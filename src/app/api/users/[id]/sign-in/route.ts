@@ -16,14 +16,22 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { withTenant } from '@/lib/db';
-import { getUserFromRequest } from '@/lib/auth';
+import { getUserFromRequest, hashPassword } from '@/lib/auth';
+import { isWhatsAppEnabled } from '@/lib/whatsapp';
+import { toDialString } from '@/lib/phone';
 import { requireActivePlan } from '@/lib/planGate';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { serverError } from '@/lib/routeError';
 import { setMemberSignIn } from '@/lib/account/memberRemoval';
 import { workspaceMemberScope } from '@/lib/account/workspaceMemberScope';
+import { hasOtherLiveSeats, sharedIdentityResponse } from '@/lib/account/sharedIdentity';
+import { sendMemberInvite } from '@/lib/memberInvite';
 
-const bodySchema = z.object({ enabled: z.boolean() });
+const bodySchema = z.object({
+  enabled: z.boolean(),
+  // "Give access": an optional new temporary password, set as sign-in turns on.
+  password: z.string().min(8).max(128).optional(),
+});
 
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -37,9 +45,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
 
     const parsed = bodySchema.safeParse(await req.json().catch(() => null));
     if (!parsed.success) {
-      return NextResponse.json({ error: 'Say whether sign-in should be on or off.' }, { status: 400 });
+      return NextResponse.json({ error: 'Say whether sign-in should be on or off, and use a password of at least 8 characters.' }, { status: 400 });
     }
-    const { enabled } = parsed.data;
+    const { enabled, password } = parsed.data;
 
     // The admin's own sign-in is not theirs to turn off here: it would lock
     // the workspace out of the one account that can turn it back on.
@@ -64,7 +72,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     // Only a STANDARD member. Another admin is the tenant's billing and
     // recovery contact, and the platform role is not the tenant's to manage.
     if (targetUser.role !== 'STANDARD') {
-      return NextResponse.json({ error: 'Only a member’s sign-in can be turned off.' }, { status: 403 });
+      return NextResponse.json({ error: 'Only a user’s sign-in can be turned off.' }, { status: 403 });
     }
 
     // Already in the asked-for state: answer success without a second audit row.
@@ -72,16 +80,46 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       return NextResponse.json({ success: true, signInDisabled: !enabled });
     }
 
+    // ── GIVING ACCESS TO A MEMBER WHO HAS NEVER VERIFIED ───────────────────
+    // Members are added as records only, with sign-in off and nothing sent.
+    // Turning it on is the moment their first-login code becomes due, so this
+    // is where we check it can reach them: WhatsApp on their number, or their
+    // email (see requiredChannels in src/lib/verificationChannels.ts). Both
+    // contacts are optional when adding, so either may be missing.
+    const neverVerified = !targetUser.emailVerified && !targetUser.phoneVerified;
+    if (enabled && neverVerified && !targetUser.email) {
+      if (!toDialString(targetUser.phoneNumber)) {
+        return NextResponse.json({
+          error: 'This user has no mobile number or email, so they cannot sign in or receive a verification code. Use Edit Details to add one, then give access.',
+        }, { status: 400 });
+      }
+      if (!(await isWhatsAppEnabled())) {
+        return NextResponse.json({
+          error: 'WhatsApp is not connected and this user has no email, so their verification code cannot be sent. Connect WhatsApp under Admin → WhatsApp, or add an email for this member, then give access.',
+        }, { status: 400 });
+      }
+    }
+
+    // An admin-chosen password would replace the person's password everywhere
+    // they hold a seat (0082) — only the person may do that.
+    if (enabled && password && await hasOtherLiveSeats(targetUser)) {
+      return sharedIdentityResponse();
+    }
+
+    const passwordHash = enabled && password ? await hashPassword(password) : undefined;
+
     await withTenant(currentUser.tenantId, async (tx) => {
-      await setMemberSignIn(tx, currentUser, targetUser.id, enabled);
+      await setMemberSignIn(tx, currentUser, targetUser.id, enabled, passwordHash);
       await writeAudit({
         tenantId: currentUser.tenantId,
         userId: currentUser.id,
         action: enabled ? ACTIONS.user.sign_in_enable : ACTIONS.user.sign_in_disable,
         details: auditSentence(enabled ? 'sign_in_enable' : 'sign_in_disable', {
-          kind: 'member',
+          kind: 'user',
           name: targetUser.name,
-          note: enabled ? undefined : 'they stay in the workspace and their records are kept',
+          note: enabled
+            ? (neverVerified ? 'access given; they verify with a code at first sign-in' : undefined)
+            : 'they stay in the workspace and their records are kept',
         }),
         req,
         entityType: 'users',
@@ -89,8 +127,22 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       }, tx);
     });
 
-    return NextResponse.json({ success: true, signInDisabled: !enabled });
+    // A member who has not set their own password yet is sent the invite the
+    // moment they can use it (0071) — unless the admin just handed them one.
+    const invite = enabled && !targetUser.activatedAt && !password
+      ? await sendMemberInvite({
+        tenantId: currentUser.tenantId,
+        actor: currentUser,
+        member: {
+          id: targetUser.id, name: targetUser.name,
+          email: targetUser.email, phoneNumber: targetUser.phoneNumber,
+        },
+        req,
+      })
+      : null;
+
+    return NextResponse.json({ success: true, signInDisabled: !enabled, invite });
   } catch (error) {
-    return serverError(error, 'changing member sign-in');
+    return serverError(error, 'changing user sign-in');
   }
 }

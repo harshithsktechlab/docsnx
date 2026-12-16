@@ -60,6 +60,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   Loader2, Save, Sparkles, Upload,
 } from 'lucide-react';
@@ -68,6 +69,12 @@ import { toastStorageError } from '@/lib/storageToast';
 import { apiRequest } from '@/lib/net/apiRequest';
 import { useWorkspaceCompanyId, withCompany } from '@/lib/net/useWorkspaceApi';
 import { postUpload } from '@/lib/records/uploadRequest';
+import SavingProgress, { useInlineProgressFor } from '@/components/SavingProgress';
+import { startSaveJob, useSaveJob } from '@/lib/saveProgress';
+import { stashPendingFiles } from '@/lib/pendingUpload';
+import { utilityNavPath } from '@/lib/moduleRegistry';
+import CategoryMismatchDialog from '@/components/records/CategoryMismatchDialog';
+import { mismatchAcceptedMessage, mismatchDeclinedMessage } from '@/lib/records/autofillOutcome';
 import { apiErrorMessage } from '@/lib/net/apiErrorMessage';
 import { Button } from '@/components/ui/button';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -75,11 +82,19 @@ import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
 } from '@/components/ui/dialog';
 import HolderSelect, {
-  holderValue, unmatchedHolderError, HOLDER_REQUIRED_MESSAGE,
+  ALL_MEMBERS, holderValues, unmatchedHolderError, HOLDER_REQUIRED_MESSAGE,
 } from '@/app/components/HolderSelect';
-import { holderRequired, holderForWrite } from '@/lib/records/holderScope';
+import { holderRequired, holdersForWrite } from '@/lib/records/holderScope';
+import { acceptsCustomLabel } from '@/lib/documentCategories';
+import OthersLabelInput from '@/app/components/OthersLabelInput';
+
+/** A preset single holder ('', 'all' or an id) as the multi-member value. */
+const presetHolders = (id) => (!id ? null : id === ALL_MEMBERS ? [] : [id]);
 import { focusFirstError } from '@/lib/records/focusFirstError';
 import FilePicker from '@/app/components/FilePicker';
+import { RecordPhotos } from '@/app/components/RecordPhotos';
+import { scopeForCategory, homeScopeForModule } from '@/lib/records/registry';
+import { downscaleForScan, makeThumbnail } from '@/lib/records/imageDownscale';
 import DuplicateResolveDialog from '@/components/records/DuplicateResolveDialog';
 /**
  * The inputs themselves live in CategoryFieldInputs, because the Documents
@@ -91,6 +106,9 @@ import CategoryFieldInputs, {
   CustomFieldRows, LinkedCardRows, TITLE_KEY, asInputValue, hasLinkedCards,
   normaliseNumeric, visibleFields,
 } from '@/app/components/CategoryFieldInputs';
+import { withoutReadTitle } from '@/lib/records/autoTitle';
+import { nextPremiumDue } from '@/lib/records/derivedDates';
+import { normalisePremiumFrequency } from '@/lib/records/premiumFrequency';
 import {
   CUSTOM_FIELDS_KEY, describeFieldErrors, isValid, validateField, validateRecord,
 } from '@/lib/records/fieldValidation';
@@ -107,6 +125,11 @@ export default function CategoryRecordForm({
   initialHolderId = '',
   /** Editing an existing record rather than adding one. */
   recordId = null,
+  /**
+   * Field values to start a NEW record with — "Add item to this locker"
+   * opens the item form with `{ locker_ref: <locker id> }`. Ignored on edit.
+   */
+  initialValues = null,
   onCreated,
 }) {
   /**
@@ -125,20 +148,48 @@ export default function CategoryRecordForm({
    */
   const companyId = useWorkspaceCompanyId();
   const scoped = (url) => withCompany(url, companyId);
+  const router = useRouter();
 
   const [spec, setSpec] = useState(null);
   const [loadingSpec, setLoadingSpec] = useState(true);
   const [values, setValues] = useState({});
+  /**
+   * The values the form OPENED with — a stored record or `initialValues`. Others
+   * shows a field it only inherits for sealing when the record already fills it
+   * (see `formFields`); judged on live input instead, clearing that box would
+   * make it vanish mid-edit.
+   */
+  const [seeded, setSeeded] = useState(null);
   const [errors, setErrors] = useState({});
   const [touched, setTouched] = useState({});
-  const [holderId, setHolderId] = useState(initialHolderId);
+  // Several members may share a record (drizzle/0066): `null` is untouched,
+  // `[]` All members, else the chosen ids — see <HolderSelect multiple>.
+  const [holderIds, setHolderIds] = useState(() => presetHolders(initialHolderId));
   const [customRows, setCustomRows] = useState([]);
+  /** The member's label, on an "Other" form only (0068, 0084). */
+  const [label, setLabel] = useState('');
+  const takesLabel = acceptsCustomLabel({ moduleKey, documentKey });
   /** `{ cards, text }` — see src/lib/records/linkedCards.ts. */
   const [cardsValue, setCardsValue] = useState({ cards: [], text: '' });
   const [file, setFile] = useState(null);
   const [fileError, setFileError] = useState('');
+  /**
+   * Photo attachments (0069), for categories with a slot. Stored ones come
+   * with the record; new ones wait here and are uploaded after the record
+   * saves, because a photo needs the record's id to belong to.
+   */
+  const [existingPhotos, setExistingPhotos] = useState([]);
+  const [pendingPhotos, setPendingPhotos] = useState([]);
+  const [removedPhotos, setRemovedPhotos] = useState([]);
   /** The AI read of the attached document is in flight. */
   const [autofilling, setAutofilling] = useState(false);
+  /**
+   * The AI says the attached document is not a <this category>: the `mismatch`
+   * object from the autofill route, or null. This page's category is fixed by
+   * its URL, so either answer takes the file to the Document Manager, which
+   * files it where the user said. See CategoryMismatchDialog.
+   */
+  const [categoryMismatch, setCategoryMismatch] = useState(null);
   /** What the read produced, said in one line under the picker. */
   const [autofillNote, setAutofillNote] = useState('');
   const [autofillError, setAutofillError] = useState('');
@@ -157,6 +208,21 @@ export default function CategoryRecordForm({
    * they have been added.
    */
   const [holderNameFromScan, setHolderNameFromScan] = useState('');
+  /** Company workspace: the scanned name is nobody here and "Belongs to" is unanswered. */
+  const [holderNeedsChoice, setHolderNeedsChoice] = useState(false);
+  /**
+   * Words the scan read off the attached document, posted back with the save
+   * as `searchText` so the record can be found by them. The server hashes them
+   * into the keyword index and keeps no text. Tied to the file it was read
+   * from, so a new attachment clears it.
+   */
+  const [searchTextFromScan, setSearchTextFromScan] = useState('');
+  /**
+   * Usage rows the autofill reads wrote (tenant_ai_usages ids). Posted with the
+   * create so the AI cost is attributed to the record it produced. Every read
+   * of the attached file is kept — each one was billed.
+   */
+  const [aiUsageIds, setAiUsageIds] = useState([]);
   /**
    * Field keys currently holding an AI-suggested value rather than a typed one.
    *
@@ -166,6 +232,20 @@ export default function CategoryRecordForm({
    */
   const [aiFilled, setAiFilled] = useState(() => new Set());
   const [saving, setSaving] = useState(false);
+  /**
+   * The save's progress lives in a module-level store so it survives this
+   * dialog being left (the request does not stop). `mountedRef`: still here →
+   * the dialog and its toast report the outcome and the job is dropped; gone →
+   * the job is the report, shown by the floating card.
+   */
+  const [saveJobId, setSaveJobId] = useState(null);
+  const saveJob = useSaveJob(saveJobId);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  useInlineProgressFor('record', saveJob?.state === 'running');
   const [formError, setFormError] = useState('');
   /**
    * Where the user has to go to fix the failure in `formError`, when the server
@@ -229,12 +309,19 @@ export default function CategoryRecordForm({
   useEffect(() => {
     if (!open) return;
     setValues({});
+    setSeeded(null);
     setErrors({});
     setTouched({});
     setCustomRows([]);
+    setLabel('');
     setCardsValue({ cards: [], text: '' });
     setFile(null);
+    setSearchTextFromScan('');
+    setAiUsageIds([]);
     setFileError('');
+    setExistingPhotos([]);
+    setPendingPhotos([]);
+    setRemovedPhotos([]);
     setAutofilling(false);
     setAutofillNote('');
     setAutofillError('');
@@ -243,7 +330,18 @@ export default function CategoryRecordForm({
     setFormError('');
     setDuplicate(null);
     setSeedFailed(false);
-    setHolderId(initialHolderId);
+    setHolderIds(presetHolders(initialHolderId));
+    // A new record may start pre-filled (an item added from its locker's card).
+    if (!recordId && initialValues) {
+      const initial = Object.fromEntries(
+        Object.entries(initialValues).map(([k, v]) => [k, asInputValue(v)]),
+      );
+      setValues(initial);
+      setSeeded(initial);
+    }
+    // `initialValues` is read when the form OPENS, not tracked — a caller's
+    // fresh object literal on every render must not wipe what the user typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialHolderId, moduleKey, documentKey, recordId]);
 
   /**
@@ -289,11 +387,19 @@ export default function CategoryRecordForm({
           if (key === CUSTOM_FIELDS_KEY || key === LINKED_CARDS_KEY) continue;
           next[key] = asInputValue(value);
         }
+        // Saved while premium frequency was free text ("Yly", "Annual"): shown
+        // as the option it means, so the select does not refuse it on save. A
+        // spelling nothing recognises is left as is and shown as an orphan.
+        const frequency = normalisePremiumFrequency(next.premium_frequency);
+        if (frequency) next.premium_frequency = frequency;
         // The title is the row's own column; a category whose spec declares it
         // still gets it from there, because that is what every list shows.
         if (json.record?.title) next[TITLE_KEY] = String(json.record.title);
         setValues(next);
-        setHolderId(holderValue(json.record?.holderId));
+        setSeeded(next);
+        setHolderIds(holderValues(json.record));
+        setLabel(json.record?.customSubcategory || '');
+        setExistingPhotos(Array.isArray(json.record?.attachments) ? json.record.attachments : []);
 
         // Stored as JSON text under one sealed key — see the POST route.
         const rawCustom = stored[CUSTOM_FIELDS_KEY];
@@ -335,8 +441,8 @@ export default function CategoryRecordForm({
    * would make the form unsubmittable with no visible cause anywhere on screen.
    */
   const fields = useMemo(
-    () => visibleFields(spec?.fields),
-    [spec],
+    () => visibleFields(spec?.fields, seeded),
+    [spec, seeded],
   );
 
   /**
@@ -348,8 +454,64 @@ export default function CategoryRecordForm({
    */
   const cards = useMemo(() => hasLinkedCards(spec?.fields), [spec]);
 
+  /** This category's photo slot, or null — see src/lib/records/recordAttachments.ts. */
+  const photoSlot = spec?.attachmentSlot || null;
+  const recordScope = useMemo(
+    // A category a super admin created after this build is in no scope's list;
+    // the server files it under its module's home scope (records/handler.ts),
+    // so the client must address it the same way.
+    () => scopeForCategory({ moduleKey, documentKey }) ?? homeScopeForModule(moduleKey),
+    [moduleKey, documentKey],
+  );
+
+  /**
+   * Send the queued photo changes for a saved record: removals first (they free
+   * slots), then additions one at a time. Returns how many failed — the record
+   * itself is already saved, so a failure here is a warning, not a rollback.
+   */
+  const syncPhotos = async (savedId) => {
+    let failed = 0;
+    const base = `/api/modules/${moduleKey}/${documentKey}/${savedId}/attachments`;
+    for (const id of removedPhotos) {
+      const outcome = await apiRequest(
+        scoped(`${base}?attachmentId=${encodeURIComponent(id)}`), { method: 'DELETE' });
+      if (!outcome.ok) failed += 1;
+    }
+    for (const original of pendingPhotos) {
+      const photo = await downscaleForScan(original);
+      const thumb = await makeThumbnail(photo);
+      const body = new FormData();
+      body.append('photo', photo);
+      if (thumb) body.append('thumb', thumb);
+      const outcome = await postUpload(scoped(base), body, { method: 'POST' });
+      if (!outcome.ok) failed += 1;
+    }
+    return failed;
+  };
+
+  /**
+   * The renewal date this form last filled in from last payment + frequency.
+   * Recomputed only while the box still holds that value (or nothing), so a
+   * date the user typed — or the document printed — is never overwritten.
+   */
+  const derivedRenewal = useRef('');
+
   const setValue = (key, value) => {
-    setValues((prev) => ({ ...prev, [key]: value }));
+    setValues((prev) => {
+      const next = { ...prev, [key]: value };
+      if (
+        (key === 'last_premium_paid_date' || key === 'premium_frequency')
+        && fields.some((f) => f.fieldKey === 'renewal_due_date')
+      ) {
+        const current = String(prev.renewal_due_date ?? '');
+        if (current === '' || current === derivedRenewal.current) {
+          const due = nextPremiumDue(next) ?? '';
+          next.renewal_due_date = due;
+          derivedRenewal.current = due;
+        }
+      }
+      return next;
+    });
     // Typed over an AI answer: it is the user's value now, so it loses the
     // badge and a later re-read will not overwrite it.
     setAiFilled((prev) => {
@@ -389,6 +551,8 @@ export default function CategoryRecordForm({
    */
   const pickFile = (chosen) => {
     setFile(chosen);
+    setSearchTextFromScan('');
+    setAiUsageIds([]);
     setAutofillNote('');
     setAutofillError('');
     // The holder the LAST document named is no more current than the values it
@@ -439,6 +603,12 @@ export default function CategoryRecordForm({
     try {
       const body = new FormData();
       body.append('file', file);
+      // Editing: the record exists, so the server links the read to it now.
+      if (recordId) body.append('recordId', recordId);
+      // Have the server check the document really is this category before it
+      // spends a field read on it. Not on an edit: an existing record is not
+      // re-filed behind the user's back.
+      if (!recordId) body.append('checkCategory', '1');
       // `postUpload`, not `fetch`: this posts a file, so nginx's 413 HTML page
       // is on the table and `res.json()` used to throw a SyntaxError on it —
       // landing in the catch below as "Network error — the document was not
@@ -462,12 +632,31 @@ export default function CategoryRecordForm({
         return;
       }
 
+      // "This is not what you filed it as." No fields came back; ask the user.
+      if (json.mismatch) {
+        setCategoryMismatch(json.mismatch);
+        return;
+      }
+
+      setSearchTextFromScan(typeof json.searchText === 'string' ? json.searchText : '');
+      if (Array.isArray(json.usageIds) && json.usageIds.length > 0) {
+        setAiUsageIds((prev) => [...new Set([...prev, ...json.usageIds])]);
+      }
+
       const specByKey = new Map(fields.map((f) => [f.fieldKey, f]));
       const nextValues = { ...values };
       const nextErrors = {};
       const applied = [];
 
-      for (const [key, value] of Object.entries(json.fields || {})) {
+      // The title is the route's `title` — sub-category and holder, "PAN Card
+      // - Ravi Kumar" — never a value read off the page, where the model copies
+      // the heading printed at the top. Same rule as every other key below:
+      // into a blank, or over an earlier AI answer. Not on edit: a stored
+      // title is the record's name and a re-read does not rename it.
+      const incoming = { ...withoutReadTitle(json.fields) };
+      if (!editing && json.title) incoming[TITLE_KEY] = json.title;
+
+      for (const [key, value] of Object.entries(incoming)) {
         const fieldSpec = specByKey.get(key);
         // A key with no input to land in is dropped rather than kept in state,
         // where it would be posted as a field this category does not have.
@@ -504,9 +693,9 @@ export default function CategoryRecordForm({
       // error: the record belongs to the company unless a member is picked.
       // The picker shows the name read, with "Use as company name" and "Add as
       // member", instead of a red box.
-      if (!holderId) {
+      if (holderIds == null) {
         if (json.holderId) {
-          setHolderId(json.holderId);
+          setHolderIds([json.holderId]);
           setHolderFromScan(true);
           setHolderNameFromScan('');
           setErrors((prev) => ({ ...prev, holderId: undefined }));
@@ -531,6 +720,22 @@ export default function CategoryRecordForm({
     } finally {
       setAutofilling(false);
     }
+  };
+
+  /**
+   * Both answers end the same way: the file goes to the Document Manager with
+   * the category already chosen. YES also starts the read there (the user
+   * accepted the AI's category); NO files it under this module's Other and
+   * reads nothing. Navigate first, then stash — the same order as the one
+   * Upload button (useUploadPicker).
+   */
+  const answerCategoryMismatch = (yes) => {
+    const target = yes ? categoryMismatch?.detected : categoryMismatch?.otherCategory;
+    setCategoryMismatch(null);
+    if (!target?.id || !file) return;
+    toast.info(yes ? mismatchAcceptedMessage(target) : mismatchDeclinedMessage(target));
+    router.push(utilityNavPath('/documents', companyId));
+    stashPendingFiles([file], { categoryId: target.id, read: yes });
   };
 
   /**
@@ -571,8 +776,14 @@ export default function CategoryRecordForm({
     // never set and this refused every business record with "1 field needs
     // attention" — over a form with nothing marked, because `holderId` is not a
     // spec field and owns no input to mark.
-    if (holderRequired(companyId) && !holderId) {
+    if (holderRequired(companyId) && holderIds == null) {
       clientErrors.holderId = errors.holderId || HOLDER_REQUIRED_MESSAGE;
+    }
+    // A company defaults to the company — unless the scan read a name that is
+    // neither the company's nor a member's; then the picker has no default
+    // (HolderSelect `needsChoice`) and the answer is owed.
+    if (companyId && holderNeedsChoice && holderIds == null) {
+      clientErrors.holderId = HOLDER_REQUIRED_MESSAGE;
     }
     if (!String(record[TITLE_KEY] ?? '').trim()) {
       clientErrors[TITLE_KEY] = clientErrors[TITLE_KEY] ?? 'Give this record a title';
@@ -601,18 +812,28 @@ export default function CategoryRecordForm({
     }
     if (custom.length > 0) body.append(CUSTOM_FIELDS_KEY, JSON.stringify(custom));
     body.append('title', String(record[TITLE_KEY] ?? '').trim());
+    if (takesLabel) body.append('customSubcategory', label);
     // Omitted entirely in a company workspace — see `holderForWrite`. Sending
     // '' there would read as an explicit "All members" and set is_global on a
     // record that belongs to the company, not to the household.
-    const holder = holderForWrite(companyId, holderId);
-    if (holder !== undefined) body.append('holderId', holder);
+    const holder = holdersForWrite(companyId, holderIds);
+    if (holder.holderId !== undefined) body.append('holderId', holder.holderId);
+    if (holder.holderIds) body.append('holderIds', JSON.stringify(holder.holderIds));
     if (file) body.append('file', file);
+    if (file && searchTextFromScan) body.append('searchText', searchTextFromScan);
+    if (!editing && aiUsageIds.length > 0) body.append('aiUsageIds', JSON.stringify(aiUsageIds));
     if (force) body.append('forceSave', 'true');
     if (keepBoth) body.append('keepBoth', 'true');
 
     setSaving(true);
     setFormError('');
     setReconnectUrl('');
+    const job = startSaveJob({
+      kind: 'record',
+      title: spec?.category?.documentName || 'Your record',
+    });
+    setSaveJobId(job.id);
+    let jobOutcome = { ok: false, message: 'The save did not finish.' };
     try {
       // Same body either way. `PUT :id` re-seals the record in place, keeping
       // its attachment unless this submit carries a replacement file.
@@ -621,15 +842,21 @@ export default function CategoryRecordForm({
           ? `/api/modules/${moduleKey}/${documentKey}/${recordId}`
           : `/api/modules/${moduleKey}/${documentKey}`),
         body,
-        { method: editing ? 'PUT' : 'POST' },
+        {
+          method: editing ? 'PUT' : 'POST',
+          onUploadProgress: (percent) => job.setPercent(percent),
+          onUploadComplete: () => job.setWaiting(),
+        },
       );
       // A failure with no parsed body is a transport or proxy failure — the
       // branches below all read `json`, and none of them can say anything
       // useful about a 502 HTML page.
       if (!outcome.ok && (outcome.kind !== 'http' || !outcome.json)) {
-        setFormError(apiErrorMessage(outcome, {
+        const message = apiErrorMessage(outcome, {
           subject: 'record', action: 'saving this record',
-        }));
+        });
+        setFormError(message);
+        jobOutcome = { ok: false, message };
         return;
       }
       const res = { status: outcome.status, ok: outcome.ok };
@@ -661,11 +888,21 @@ export default function CategoryRecordForm({
         // line — that is precisely how a Drive grant with no file permission
         // reached the user as "Could not save this record" and nothing more.
         setFormError(json.error || json.message || 'Could not save this record');
+        jobOutcome = { ok: false, message: json.error || json.message || 'Could not save this record' };
         if (json.reconnectUrl) setReconnectUrl(json.reconnectUrl);
         return;
       }
 
-      toast.success(editing ? 'Record updated' : 'Record saved');
+      const savedId = json.record?.id || recordId;
+      const photoFailures = photoSlot && savedId && (pendingPhotos.length || removedPhotos.length)
+        ? await syncPhotos(savedId)
+        : 0;
+      if (photoFailures > 0) {
+        toast.warning(`Saved, but ${photoFailures} photo change${photoFailures === 1 ? '' : 's'} failed — try again from Edit.`);
+      } else {
+        toast.success(editing ? 'Record updated' : 'Record saved');
+      }
+      jobOutcome = { ok: true, message: 'Your record is in the vault.' };
       onCreated?.(json.record);
       onClose();
     } catch (err) {
@@ -674,6 +911,9 @@ export default function CategoryRecordForm({
       console.error('[CategoryRecordForm] save threw', err);
       setFormError('Something went wrong saving this record. Please try again.');
     } finally {
+      if (mountedRef.current) job.discard();
+      else if (jobOutcome.ok) job.succeed({ summary: jobOutcome.message });
+      else job.fail(jobOutcome.message);
       setSaving(false);
     }
   };
@@ -731,7 +971,9 @@ export default function CategoryRecordForm({
                 <FilePicker
                   file={file}
                   onChange={pickFile}
-                  label={editing ? 'Replace the attached document' : 'Upload the document'}
+                  label={photoSlot
+                    ? `${editing ? 'Replace the' : 'Upload the'} ${photoSlot.primaryFileLabel.toLowerCase()}`
+                    : editing ? 'Replace the attached document' : 'Upload the document'}
                   hint={editing
                     ? 'Optional — leave this empty and the record keeps the file it already has.'
                     : 'Optional — attach it and the fields below can be filled in for you.'}
@@ -789,6 +1031,21 @@ export default function CategoryRecordForm({
                 )}
               </div>
 
+              {photoSlot && (
+                <RecordPhotos
+                  slot={photoSlot}
+                  scope={recordScope}
+                  recordId={recordId}
+                  existing={existingPhotos}
+                  pending={pendingPhotos}
+                  removed={removedPhotos}
+                  disabled={saving}
+                  onAdd={(files) => setPendingPhotos((prev) => [...prev, ...files])}
+                  onRemovePending={(i) => setPendingPhotos((prev) => prev.filter((_, j) => j !== i))}
+                  onRemoveExisting={(id) => setRemovedPhotos((prev) => [...prev, id])}
+                />
+              )}
+
               <CategoryFieldInputs
                 fields={fields}
                 values={values}
@@ -803,13 +1060,26 @@ export default function CategoryRecordForm({
                 }}
               />
 
+              {takesLabel && (
+                <OthersLabelInput
+                  id="record-label"
+                  value={label}
+                  onChange={(v) => {
+                    setLabel(v);
+                    setErrors((prev) => ({ ...prev, customSubcategory: undefined }));
+                  }}
+                  error={errors.customSubcategory}
+                />
+              )}
+
               {/* Belongs to — mandatory. A record filed against nobody in
                   particular is one nobody goes looking for. */}
               <div className="flex flex-col gap-1">
                 <HolderSelect
-                  value={holderId}
+                  multiple
+                  value={holderIds}
                   onChange={(next) => {
-                    setHolderId(next);
+                    setHolderIds(next);
                     setErrors((prev) => ({ ...prev, holderId: undefined }));
                     // Chosen by hand outranks — and stops claiming to be — a
                     // match the scan made.
@@ -818,6 +1088,7 @@ export default function CategoryRecordForm({
                   required
                   error={touched.holderId ? errors.holderId : undefined}
                   suggestedName={holderNameFromScan}
+                  onNeedsChoiceChange={setHolderNeedsChoice}
                 />
                 {holderFromScan && (
                   <p className="text-xs font-medium text-info-text">
@@ -842,6 +1113,12 @@ export default function CategoryRecordForm({
           )}
         </div>
 
+        {saving && saveJob && (
+          <div className="px-1">
+            <SavingProgress job={saveJob} variant="compact" />
+          </div>
+        )}
+
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={saving}>
             Cancel
@@ -865,6 +1142,12 @@ export default function CategoryRecordForm({
             prompt as the Document Manager now: both documents rendered, three
             answers. Portalled by Radix, so nesting it here is only where it
             lives in the tree, not where it draws. */}
+        <CategoryMismatchDialog
+          open={Boolean(categoryMismatch)}
+          mismatch={categoryMismatch}
+          onYes={() => answerCategoryMismatch(true)}
+          onNo={() => answerCategoryMismatch(false)}
+        />
         <DuplicateResolveDialog
           open={Boolean(duplicate)}
           match={duplicate}

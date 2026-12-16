@@ -35,24 +35,19 @@ export async function GET(req: Request) {
     const basePortfolioAnalysis = parseFloat(configRes?.aiCostPortfolioAnalysis as string) || 5.00;
     const baseBulkScan = parseFloat(configRes?.aiCostBulkScan as string) || 10.00;
 
-    const multiplier = (tenantResult.maxMembers || 1) + (tenantResult.extraMembers || 0);
-
+    // The same flat price executeTenantWithRotation charges, so what
+    // /billing/credits shows is what is deducted. It does not depend on seats.
     return NextResponse.json({
       success: true,
       costs: {
-        recordAnalysis: baseRecordAnalysis * multiplier,
-        categoryAnalysis: baseCategoryAnalysis * multiplier,
-        portfolioAnalysis: basePortfolioAnalysis * multiplier,
-        bulkScan: baseBulkScan * multiplier,
-      },
-      baseCosts: {
         recordAnalysis: baseRecordAnalysis,
         categoryAnalysis: baseCategoryAnalysis,
         portfolioAnalysis: basePortfolioAnalysis,
         bulkScan: baseBulkScan,
       },
-      multiplier,
-      creditsBalance: tenantResult.aiCreditsBalance
+      // Both pools together, then the split: the household spends Personal, the companies Business.
+      creditsBalance: tenantResult.aiCreditsBalance + tenantResult.aiCreditsBalanceBusiness,
+      creditPools: { personal: tenantResult.aiCreditsBalance, business: tenantResult.aiCreditsBalanceBusiness },
     });
   } catch (error: any) {
     return serverError(error, 'loading costs');
