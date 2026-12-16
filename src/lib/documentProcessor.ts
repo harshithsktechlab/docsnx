@@ -194,6 +194,18 @@ export interface ProcessedPage {
    * `rasteriseOfficeDocument` below for what that used to cost.
    */
   unreadable?: boolean;
+  /**
+   * Which UPLOAD this page came from — the same on every page of one file.
+   * Lets the review screen treat a five-page PDF as one document instead of
+   * five unrelated images. Set by `processUpload`.
+   */
+  sourceId?: string;
+  /**
+   * The PDF this page was cut from, still on disk in the same scratch dir.
+   * PDFs only. The save step stores THIS (one complete PDF) rather than the
+   * page images the AI read — see src/lib/records/scanWholePdf.ts.
+   */
+  sourcePath?: string;
 }
 
 /**
@@ -450,6 +462,40 @@ function pdfNeedsPassword(pdfPath: string, password?: string): boolean {
  * @param {File} file - Next.js/Browser File object
  */
 export async function processUpload(
+  file: File | any,
+  options: { pdfPassword?: string } = {},
+): Promise<ProcessedPage[]> {
+  const pages = await processUploadPages(file, options);
+  return tagSource(file, pages);
+}
+
+/**
+ * Stamp every page of one upload with where it came from.
+ *
+ * Every upload gets its OWN scratch directory (`createScanScratchDir`), so the
+ * directory is a faithful identity for "these pages are one document" and needs
+ * no counter. For a PDF that was actually split, the original is the
+ * `original_*` file `processUploadPages` left beside the pages.
+ */
+function tagSource(file: File | any, pages: ProcessedPage[]): ProcessedPage[] {
+  const dir = pages.length > 0 ? scanScratchDirFor(pages[0].filePath) : null;
+  if (!dir) return pages;
+  const sourceId = path.basename(dir);
+
+  let sourcePath: string | undefined;
+  const isPdf = path.extname(String(file?.name ?? '')).toLowerCase() === '.pdf';
+  if (isPdf && pages.every((p) => p.rasterised === true)) {
+    try {
+      const original = fs.readdirSync(dir).find((f) => f.startsWith('original_'));
+      if (original) sourcePath = path.join(dir, original);
+    } catch {
+      /* no original to point at: the save falls back to the page images */
+    }
+  }
+  return pages.map((p) => ({ ...p, sourceId, ...(sourcePath ? { sourcePath } : {}) }));
+}
+
+async function processUploadPages(
   file: File | any,
   { pdfPassword }: { pdfPassword?: string } = {},
 ): Promise<ProcessedPage[]> {

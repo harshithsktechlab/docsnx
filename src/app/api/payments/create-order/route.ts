@@ -136,6 +136,18 @@ export async function POST(req: Request) {
           );
         }
 
+        // Migration GB is consumed, so a monthly or yearly price would sell it
+        // for a rent; and a missing one-time price must not fall through to ₹0.
+        if (addon.migrationGb > 0) {
+          const oneTime = currency === 'USD' ? addon.priceOneTimeUsd : addon.priceOneTime;
+          if (item.duration !== 'ONE_TIME' || oneTime === null || oneTime === undefined) {
+            return NextResponse.json(
+              { error: `${addon.name} is sold as a one-time purchase only.` },
+              { status: 400 },
+            );
+          }
+        }
+
         let addonPrice = Number(currency === 'USD' ? (addon.priceUsd || 0) : addon.price);
         if (item.duration === 'YEARLY') {
           const yearlyVal = currency === 'USD' ? addon.priceYearlyUsd : addon.priceYearly;

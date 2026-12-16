@@ -1,4 +1,4 @@
-import { pgTable, uuid, varchar, text, boolean, jsonb, timestamp, integer, smallint, bigint, decimal, pgEnum, uniqueIndex, index, primaryKey, type AnyPgColumn } from "drizzle-orm/pg-core";
+import { pgTable, uuid, varchar, text, boolean, jsonb, timestamp, integer, smallint, bigint, decimal, pgEnum, uniqueIndex, index, primaryKey, date, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { relations, sql } from "drizzle-orm";
 
 export const roleEnum = pgEnum("role", ["SUPER_ADMIN", "TENANT_ADMIN", "STANDARD"]);
@@ -1349,6 +1349,10 @@ export const systemConfigs = pgTable("system_configs", {
   maxScanFiles: integer("max_scan_files"),
   maxScanPages: integer("max_scan_pages"),
   maxScanBytes: integer("max_scan_bytes"),
+  /** Free drive-to-drive migration per account, in GB (0111). NULL = built-in default. */
+  maxMigrationGb: integer("max_migration_gb"),
+  /** Daily "delete the old drive's data?" reminders per switch (0112). NULL = built-in default. */
+  oldDriveReminderDays: integer("old_drive_reminder_days"),
   /** Super-admin-managed dropdown lists for the company profile form: `{ entityType: [{value,label}] }`. NULL = code defaults. */
   profileFieldOptions: jsonb("profile_field_options"),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
@@ -1805,6 +1809,8 @@ export const addons = pgTable("addons", {
   /** Companies, on top of the plan's `maxCompanies`. */
   extraCompanies: integer("extra_companies").default(0).notNull(),
   storageLimitGB: integer("storage_limit_gb").default(0).notNull(),
+  /** Extra drive-to-drive migration one unit sells, in GB (0111). Consumed as it is used. */
+  migrationGb: integer("migration_gb").default(0).notNull(),
   isActive: boolean("is_active").default(true).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
@@ -2165,11 +2171,17 @@ export const storageConnections = pgTable("storage_connections", {
   usageBytes: bigint("usage_bytes", { mode: 'number' }),
   limitBytes: bigint("limit_bytes", { mode: 'number' }),
   quotaCheckedAt: timestamp("quota_checked_at", { withTimezone: true }),
+  /**
+   * Set when the admin switched this workspace to another account of the same
+   * provider (0113). The row is kept only so the files still naming it can be
+   * moved and the old account's data deleted; it is never written to.
+   */
+  replacedAt: timestamp("replaced_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
-  personalUq: uniqueIndex("storage_connections_personal_uq").on(t.tenantId, t.provider).where(sql`company_id IS NULL`),
-  companyUq: uniqueIndex("storage_connections_company_uq").on(t.tenantId, t.companyId, t.provider).where(sql`company_id IS NOT NULL`),
+  personalUq: uniqueIndex("storage_connections_personal_uq").on(t.tenantId, t.provider).where(sql`company_id IS NULL AND replaced_at IS NULL`),
+  companyUq: uniqueIndex("storage_connections_company_uq").on(t.tenantId, t.companyId, t.provider).where(sql`company_id IS NOT NULL AND replaced_at IS NULL`),
 }));
 
 /**
@@ -2187,6 +2199,12 @@ export const storageMigrations = pgTable("storage_migrations", {
   // File-level progress: files that need copying (known after the scan) and files handled so far.
   totalFiles: integer("total_files").default(0).notNull(),
   doneFiles: integer("done_files").default(0).notNull(),
+  // Bytes this run uploaded (0111). Summed over the tenant, it is the used part of the allowance.
+  movedBytes: bigint("moved_bytes", { mode: 'number' }).default(0).notNull(),
+  // Left on the old drive because the allowance ran out, and whether the user chose to skip them.
+  deferredFiles: integer("deferred_files").default(0).notNull(),
+  deferredBytes: bigint("deferred_bytes", { mode: 'number' }).default(0).notNull(),
+  deferredDismissedAt: timestamp("deferred_dismissed_at", { withTimezone: true }),
   // Workspaces this run covers: 'personal' and/or company ids. NULL = every workspace.
   scopeWorkspaces: jsonb("scope_workspaces").$type<string[] | null>(),
   lastError: text("last_error"),
@@ -2202,6 +2220,43 @@ export const storageMigrations = pgTable("storage_migrations", {
 }, (t) => ({
   activeUq: uniqueIndex("storage_migrations_active_uq").on(t.tenantId).where(sql`status IN ('queued', 'running')`),
   tenantIdx: index("storage_migrations_tenant_idx").on(t.tenantId, t.createdAt),
+}));
+
+/**
+ * The files a drive-to-drive move left on an OLD drive, and where the admin is in
+ * deciding to delete them (0112). See src/lib/storageDrives/cleanup.ts.
+ */
+export const storageCleanups = pgTable("storage_cleanups", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  sourceKey: varchar("source_key", { length: 128 }).notNull(), // "<companyId|null>:<provider>[:<connectionId> once switched away]"
+  companyId: uuid("company_id").references(() => companies.id, { onDelete: 'cascade' }),
+  provider: varchar("provider", { length: 16 }).notNull(),
+  connectionId: uuid("connection_id"), // NULL = the tenant's original Google grant
+  accountEmail: text("account_email"),
+  status: varchar("status", { length: 16 }).default('collecting').notNull(), // collecting | ready | deleting | deleted | unavailable
+  noticesSent: integer("notices_sent").default(0).notNull(),
+  lastNoticeOn: date("last_notice_on", { mode: 'string' }),
+  skippedAt: timestamp("skipped_at", { withTimezone: true }),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  deletedFiles: integer("deleted_files").default(0).notNull(),
+  lastError: text("last_error"),
+  heartbeatAt: timestamp("heartbeat_at", { withTimezone: true }),
+  createdBy: uuid("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  openUq: uniqueIndex("storage_cleanups_open_uq").on(t.tenantId, t.sourceKey).where(sql`status IN ('collecting', 'ready', 'deleting')`),
+  tenantIdx: index("storage_cleanups_tenant_idx").on(t.tenantId, t.createdAt),
+}));
+
+export const storageCleanupFiles = pgTable("storage_cleanup_files", {
+  cleanupId: uuid("cleanup_id").references(() => storageCleanups.id, { onDelete: 'cascade' }).notNull(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  itemId: varchar("item_id", { length: 255 }).notNull(),
+  deletedAt: timestamp("deleted_at", { withTimezone: true }),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.cleanupId, t.itemId] }),
 }));
 
 // ─── 6 Additional High-Value Enterprise Record Vaults ────────────────────────

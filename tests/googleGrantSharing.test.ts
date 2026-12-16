@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { getTableName } from 'drizzle-orm';
 
 /**
  * Revoking at Google withdraws the app for the whole ACCOUNT, so a grant is only
@@ -6,10 +7,15 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
  */
 
 let connectionRows: Array<{ email: string | null }>;
+let mailboxRows: Array<{ email: string | null }>;
 
 vi.mock('@/lib/db', () => ({
   withTenant: async (_t: string, cb: any) => cb({
-    select: () => ({ from: () => ({ where: async () => connectionRows }) }),
+    select: () => ({
+      from: (table: any) => ({
+        where: async () => (getTableName(table) === 'email_connections' ? mailboxRows : connectionRows),
+      }),
+    }),
   }),
   db: {},
 }));
@@ -25,7 +31,7 @@ import { sharesGoogleAccount } from '@/lib/storageDrives/manage';
 
 const tenant = (over: any = {}) => ({ id: 't1', googleDriveTokens: 'sealed', googleAccountEmail: 'owner@gmail.com', ...over });
 
-beforeEach(() => { connectionRows = []; });
+beforeEach(() => { connectionRows = []; mailboxRows = []; });
 
 describe('sharesGoogleAccount', () => {
   it('is false when it is the only Google grant', async () => {
@@ -54,5 +60,19 @@ describe('sharesGoogleAccount', () => {
     expect(await sharesGoogleAccount(tenant({ googleDriveTokens: null }), { legacy: false, connectionId: 'c-1', accountEmail: 'owner@gmail.com' })).toBe(true);
     connectionRows = [{ email: 'owner@gmail.com' }];
     expect(await sharesGoogleAccount(tenant({ googleDriveTokens: null }), { legacy: false, connectionId: 'c-1', accountEmail: null })).toBe(true);
+  });
+});
+
+describe('a Gmail mailbox on the same approval', () => {
+  const company = { legacy: false, connectionId: 'c-1', accountEmail: 'owner@gmail.com' };
+
+  it('stops a drive disconnect from revoking it', async () => {
+    mailboxRows = [{ email: 'owner@gmail.com' }];
+    expect(await sharesGoogleAccount(tenant({ googleDriveTokens: null }), company)).toBe(true);
+  });
+
+  it('does not matter when it is another account', async () => {
+    mailboxRows = [{ email: 'someone@gmail.com' }];
+    expect(await sharesGoogleAccount(tenant({ googleDriveTokens: null }), company)).toBe(false);
   });
 });

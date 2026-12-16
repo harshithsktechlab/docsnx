@@ -297,20 +297,6 @@ async function writeStore<R = Record<string, unknown>>(
     const pointerRef = pointer?.driveFileId ? parseFileRef(pointer.driveFileId) : null;
     const rollingForward = Boolean(pointerRef) && pointerRef!.connectionId !== connectionId;
     let existingItemId = pointerRef && !rollingForward ? pointerRef.itemId : null;
-    // Rolling forward onto a drive that already holds a store of this name — the
-    // workspace went there before and came back — means a plain create would
-    // leave a SECOND same-named file (Google allows duplicates; OneDrive
-    // replaces by path). Reuse the one that is there: we are about to write the
-    // current content over it anyway. Best-effort: if the lookup fails we fall
-    // back to creating, which is what happened before.
-    if (rollingForward && backend.findByName) {
-      try {
-        const same = await backend.findByName(folderId, buildJsonFileName(module, categoryKey));
-        if (same.length > 0) existingItemId = same[0].id;
-      } catch {
-        /* create a fresh file instead */
-      }
-    }
 
     // ── THE FILE FOLLOWS ITS FOLDER ────────────────────────────────────────
     // The pointer's folder is where the file actually IS; `folderId` is where

@@ -11,7 +11,7 @@ import {
 } from '@/lib/clients/scanOwners';
 import { PdfPasswordError, processUpload, sweepStaleScanDirs } from '@/lib/documentProcessor';
 import { scanMultipleFiles } from '@/lib/ai';
-import { splitMixedSingleDocuments } from '@/lib/records/scanGrouping';
+import { splitMixedSingleDocuments, keepEachPdfWhole } from '@/lib/records/scanGrouping';
 import { AI_ERROR_MESSAGES, AI_ERROR_CODES } from '@/lib/aiKeyManager';
 import fs from 'fs';
 import { randomUUID } from 'crypto';
@@ -487,7 +487,11 @@ export async function POST(req) {
           mimeType: page.mimeType,
           originalName: page.originalName,
           pageNumber: page.pageNumber,
-          totalPages: page.totalPages
+          totalPages: page.totalPages,
+          // Which upload this page belongs to, and — for a PDF — the original,
+          // so the review grid shows one document and the save stores it whole.
+          sourceId: page.sourceId,
+          sourcePath: page.sourcePath,
         });
 
         // If the document processor extracted text (doc, docx, xls, xlsx, txt, csv, etc.),
@@ -586,8 +590,9 @@ export async function POST(req) {
     //     src/lib/records/scanGrouping.ts. Costs nothing when the grouping is
     //     right, which is every batch that is not mixed.
     const scanUsage = { batchId, fileCount: files.length, pageCount: aiFiles.length };
+    // A PDF is one document: reunite its pages before anything else looks at the grouping.
     result.proposedRecords = await splitMixedSingleDocuments(
-      result.proposedRecords || [],
+      keepEachPdfWhole(result.proposedRecords || [], aiFiles),
       aiFiles,
       async (indices) => {
         const subset = indices.map((i) => aiFiles[i]);
@@ -605,6 +610,10 @@ export async function POST(req) {
         }));
       },
     );
+
+    // 3b-2. One uploaded PDF is ONE document. The per-file re-classification
+    //       above can fragment a PDF again, so this runs after it too.
+    result.proposedRecords = keepEachPdfWhole(result.proposedRecords || [], aiFiles);
 
     // 3c. Whose is each document? Decides the owner and re-files the record under
     //     that owner's category BEFORE the category ids and field specs are

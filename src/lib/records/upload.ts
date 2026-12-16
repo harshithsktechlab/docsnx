@@ -135,7 +135,7 @@ export interface UploadSourceFile {
    * just rearranged. Supplying these skips `processUpload` and reads the bytes
    * back from the scratch directory instead.
    */
-  scratchPages?: ReadonlyArray<{ filePath: string; mimeType?: string; pageNumber?: number }>;
+  scratchPages?: ReadonlyArray<{ filePath: string; mimeType?: string; pageNumber?: number; whole?: boolean }>;
   /**
    * Leave the scratch pages on disk after sealing.
    *
@@ -287,9 +287,13 @@ export function scratchPagesState(
   const present = (filePath: string) =>
     scanScratchDirFor(filePath) !== null && existsSync(path.resolve(filePath));
 
-  // One surviving page is enough to seal a record; `toPages` skips the rest and
-  // records a page count that tells the truth about what was stored.
-  if (pages.some((p) => present(p.filePath))) return 'readable';
+  // EVERY page must be there. This used to read "one surviving page is enough
+  // to seal a record", which saved a five-page document as three pages with a
+  // page count that merely described the loss. A document is saved complete or
+  // not at all; a record with some pages missing reads as `expired`, which asks
+  // for a re-scan rather than filing part of someone's paperwork.
+  if (pages.every((p) => present(p.filePath))) return 'readable';
+  if (pages.some((p) => present(p.filePath))) return 'expired';
 
   // EVERY directory, not any: a record's pages are discarded all-or-nothing
   // after its own seal, so a half-missing set was never a completed one.
@@ -331,9 +335,20 @@ export function scratchPagesState(
  */
 export async function sourceHashFor(source: {
   file?: { arrayBuffer: () => Promise<ArrayBuffer> } | null;
-  scratchPages?: ReadonlyArray<{ filePath: string; pageNumber?: number }> | null;
+  scratchPages?: ReadonlyArray<{ filePath: string; pageNumber?: number; whole?: boolean }> | null;
 }): Promise<string | null> {
   const hash = createHash('sha256');
+
+  // A scanned PDF stored whole IS the uploaded file, so it is identified the way
+  // an uploaded file is: by its own bytes, with no page ordinal folded in. That
+  // is what lets the same PDF added through the Document Manager and through
+  // Bulk Scan recognise each other as duplicates.
+  if (source.scratchPages?.length === 1 && source.scratchPages[0].whole) {
+    const bytes = readScratchPage(source.scratchPages[0].filePath);
+    if (!bytes) return null;
+    hash.update(bytes);
+    return hash.digest('hex');
+  }
 
   if (source.scratchPages?.length) {
     let read = 0;
@@ -361,6 +376,19 @@ export async function sourceHashFor(source: {
 function titleFromFileName(name: string): string {
   const base = name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
   return base || 'Untitled';
+}
+
+/** A scanned record whose pages could not all be read back. Never saved short. */
+export class IncompleteScanPagesError extends Error {
+  readonly code = 'SCAN_PAGES_EXPIRED';
+
+  constructor(source: UploadSourceFile) {
+    super(
+      `Some pages of ${source.file?.name || 'this scan'} are no longer on the server, so it was not saved `
+      + 'incomplete — scan the file again.',
+    );
+    this.name = 'IncompleteScanPagesError';
+  }
 }
 
 /**
@@ -404,10 +432,16 @@ async function toPages(source: UploadSourceFile, splitPages: boolean): Promise<{
   for (const p of pagesIn) {
     scratchPaths.push(p.filePath);
     const bytes = readScratchPage(p.filePath);
-    // A page that cannot be read back is skipped rather than failing the whole
-    // upload — the remaining pages are still worth keeping, and the page count
-    // recorded on the record tells the truth about what was stored.
-    if (!bytes) continue;
+    if (!bytes) {
+      // A scanned record that cannot be read back IN FULL is not saved. It used
+      // to skip the page and carry on, filing a shorter document than the one
+      // that was scanned. Refused instead, with the code the review screen
+      // already turns into "scan the file again".
+      if (processed) throw new IncompleteScanPagesError(source);
+      // A page produced by splitting an upload right now: nothing to compare it
+      // with, and the original is in hand — keep the remaining pages.
+      continue;
+    }
     pages.push({
       fileId: randomUUID(),
       bytes,

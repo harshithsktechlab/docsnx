@@ -174,8 +174,14 @@ async function tokenCall(params: Record<string, string>): Promise<OneDriveTokens
   };
 }
 
-export async function oneDriveExchangeCode(req: Request, code: string): Promise<OneDriveTokens> {
+export async function oneDriveExchangeCode(
+  req: Request,
+  code: string,
+  /** More than the drive's own, when mail was approved in the same step. */
+  scopes: string[] = ONEDRIVE_SCOPES,
+): Promise<OneDriveTokens> {
   return tokenCall({
+    scope: scopes.join(' '),
     code,
     redirect_uri: oneDriveRedirectUri(req),
     grant_type: 'authorization_code',
@@ -513,21 +519,6 @@ export async function findOneDriveRoot(session: OneDriveSession, cachedId?: stri
   } catch {
     return null;
   }
-}
-
-/**
- * A file directly inside a folder, by name. Graph names are case-insensitive and
- * unique within a folder, so there is at most one; none gives an empty list.
- */
-export async function findOneDriveChildByName(
-  session: OneDriveSession,
-  folderId: string,
-  name: string,
-): Promise<Array<{ id: string }>> {
-  const res = await graphFetch(session, `/me/drive/items/${seg(folderId)}:/${seg(name)}?$select=id,file`, { allow: [404] });
-  if (res.status === 404) return [];
-  const j = await res.json();
-  return j?.id && j?.file ? [{ id: String(j.id) }] : [];
 }
 
 export async function findOneDriveFolderPath(

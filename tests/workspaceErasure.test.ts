@@ -83,6 +83,9 @@ describe('WORKSPACE_TABLES covers every partitioned table', () => {
     // with the company (ON DELETE CASCADE). Personal's rows are kept on purpose:
     // erasing the personal workspace leaves the grant, as it does for Google.
     'storageConnections',
+    // Which files a move left on a company's old drive. Goes with the company
+    // (ON DELETE CASCADE); the drive's own folder is purged by `purgeExtraDrives`.
+    'storageCleanups',
   ]);
 
   it('finds the partitioned tables in the schema at all', () => {

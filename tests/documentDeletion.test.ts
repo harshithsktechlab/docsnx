@@ -60,6 +60,11 @@ const EXEMPT: Record<string, string> = {
   // or the admin is told a drive is empty while it can still be restored from.
   'lib/storageDrives/status.ts':
     'counts files held per drive — a trashed document still owns its file',
+  // Which item ids the records still use, so that deleting an old drive's leftovers can
+  // never touch one. A trashed document still names its file, and that file is in use
+  // until it is purged — leaving it out would let it be deleted.
+  'lib/storageDrives/refScan.ts':
+    'collects every id a record still names — a trashed document still owns its file',
   'lib/account/accountErasure.ts':
     'erasure — a soft-deleted row still owns files, and this is what removes them',
 };

@@ -1,10 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { isLockedNote, LOCKED_NOTE, UNAVAILABLE_NOTE } from '../src/lib/emailSync/types';
 import {
   cleanFilename, cleanSubject, isCandidateAttachment, parseSenderEmail, MIN_IMAGE_BYTES, MAX_ATTACHMENT_BYTES,
 } from '../src/lib/emailSync/rules';
 import { attachmentsFromMessage, GMAIL_LIST_FIELDS, GMAIL_MESSAGE_FIELDS } from '../src/lib/emailSync/gmail';
-import { attachmentsFromGraph, GRAPH_ATTACHMENT_SELECT, GRAPH_MESSAGE_SELECT } from '../src/lib/emailSync/outlook';
+import { attachmentsFromGraph, GRAPH_ATTACHMENT_SELECT, GRAPH_MESSAGE_SELECT, listOutlook } from '../src/lib/emailSync/outlook';
 import { digestCopy } from '../src/lib/emailSync/digest';
 
 /**
@@ -169,6 +169,24 @@ describe('listGmail with no new mail', () => {
     } finally {
       globalThis.fetch = real;
     }
+  });
+});
+
+describe('listOutlook query', () => {
+  it('puts the sorted property first in the filter, as Graph requires', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify({ access_token: 'a', value: [] }), { status: 200 });
+    });
+    try {
+      await listOutlook({ provider: 'outlook', refreshToken: 'r' }, new Date('2026-12-07T00:00:00Z'));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    const q = new URL(urls.find((u) => u.includes('/me/messages'))!).searchParams;
+    expect(q.get('$orderby')).toBe('receivedDateTime asc');
+    expect(q.get('$filter')).toMatch(/^receivedDateTime ge \S+ and hasAttachments eq true$/);
   });
 });
 

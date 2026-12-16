@@ -142,7 +142,15 @@ export default function useCategoryFields(categoryRef) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [moduleKey, documentKey, companyId]);
 
+  // TEMP [autofill-debug]: every change of the form's values, filled keys only.
+  useEffect(() => {
+    const filled = Object.fromEntries(Object.entries(values).filter(([, v]) => String(v ?? '').trim() !== ''));
+    console.log('[autofill-debug] values now', moduleKey + '/' + documentKey, filled);
+  }, [values, moduleKey, documentKey]);
+
   const setValue = useCallback((key, value) => {
+    // TEMP [autofill-debug]
+    console.log('[autofill-debug] setValue', key, JSON.stringify(value));
     setValues((prev) => ({ ...prev, [key]: value }));
     // Typed over an AI answer: it is the user's value now, so it loses the
     // badge and a later re-read will not overwrite it.
@@ -187,6 +195,8 @@ export default function useCategoryFields(categoryRef) {
   );
 
   const reset = useCallback(() => {
+    // TEMP [autofill-debug]: who wiped the form?
+    console.warn('[autofill-debug] reset() called', new Error().stack);
     setValues({});
     setSeeded(null);
     setErrors({});
@@ -245,19 +255,22 @@ export default function useCategoryFields(categoryRef) {
     // necessarily run by the time the caller reads it — React may also run one
     // twice. Called from an event handler, so `values` is current.
     const nextValues = { ...values };
+    // TEMP [autofill-debug]
+    console.log('[autofill-debug] applyAutofill incoming', incoming, 'spec keys', [...specByKey.keys()], 'values before', values);
 
     for (const [key, value] of Object.entries(incoming || {})) {
       const fieldSpec = specByKey.get(key);
       // A key with no input to land in is dropped rather than kept in state,
       // where it would be posted as a field this category does not have.
-      if (!fieldSpec) continue;
+      if (!fieldSpec) { console.log('[autofill-debug] dropped (no input for key)', key); continue; }
       const current = String(nextValues[key] ?? '').trim();
-      if (current && !aiFilled.has(key)) continue;
+      if (current && !aiFilled.has(key)) { console.log('[autofill-debug] skipped (already has value)', key, JSON.stringify(current)); continue; }
       nextValues[key] = asInputValue(value);
       nextErrors[key] = validateField(fieldSpec, nextValues[key]) || undefined;
       applied.push(key);
     }
 
+    console.log('[autofill-debug] applyAutofill applied', applied);
     setValues(nextValues);
     setAiFilled(new Set(applied));
     if (applied.length > 0) {

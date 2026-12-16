@@ -1561,7 +1561,7 @@ export interface WriteInput {
    * review time so the user could regroup them, and splitting again here would
    * renumber exactly what they rearranged.
    */
-  scratchPages?: ReadonlyArray<{ filePath: string; mimeType?: string; pageNumber?: number }>;
+  scratchPages?: ReadonlyArray<{ filePath: string; mimeType?: string; pageNumber?: number; whole?: boolean }>;
   /** The original upload's filename, when the pages came from the scanner. */
   sourceFileName?: string | null;
   /** Keep `scratchPages` on disk after sealing — see `UploadSourceFile.keepScratch`. */
@@ -1991,7 +1991,7 @@ export async function resolveDuplicateForWrite(
      */
     file?: { arrayBuffer: () => Promise<ArrayBuffer> } | null;
     /** A scanned record's pages, hashed the way `createRecord` hashes them. */
-    scratchPages?: ReadonlyArray<{ filePath: string; pageNumber?: number }> | null;
+    scratchPages?: ReadonlyArray<{ filePath: string; pageNumber?: number; whole?: boolean }> | null;
   },
 ): Promise<DuplicateMatch | null> {
   const specs = await loadCategoryFieldSpec(db, input.categoryKey);

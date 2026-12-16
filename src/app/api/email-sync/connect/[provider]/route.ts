@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getUserFromRequest, hasCompanyAccess, hasPersonalAccess } from '@/lib/auth';
 import { getRequestOrigin } from '@/lib/appUrl';
 import { isTrialEnded } from '@/lib/trial';
+import { sanitizeReturnTo } from '@/lib/googleDrive';
 import { gmailAuthUrl, isGmailConfigured } from '@/lib/emailSync/gmail';
 import { isOutlookConfigured, outlookAuthUrl } from '@/lib/emailSync/outlook';
 import { signEmailOAuthState } from '@/lib/emailSync/oauthState';
@@ -46,12 +47,14 @@ export async function GET(req: Request, ctx: { params: Promise<{ provider: strin
   const allowed = companyId ? await hasCompanyAccess(user, companyId) : hasPersonalAccess(user);
   if (!allowed) return backToSettings(req, 'forbidden');
 
+  const returnTo = new URL(req.url).searchParams.get('returnTo');
   const state = signEmailOAuthState({
     tenantId: user.tenantId,
     userId: user.id,
     provider,
     companyId,
     origin: getRequestOrigin(req),
+    ...(returnTo ? { returnTo: sanitizeReturnTo(returnTo) } : {}),
   });
   return NextResponse.redirect(provider === 'gmail' ? gmailAuthUrl(req, state) : outlookAuthUrl(req, state));
 }

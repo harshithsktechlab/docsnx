@@ -12,6 +12,8 @@ import { addDestination, destinationsOf, removeDestination } from '@/lib/emailSy
 import { isGmailConfigured } from '@/lib/emailSync/gmail';
 import { isOutlookConfigured } from '@/lib/emailSync/outlook';
 import { serverError } from '@/lib/routeError';
+import { gmailAccountStillInUse } from '@/lib/storageDrives/manage';
+import { isOneDriveConfigured, oneDriveAdminConsentUrl } from '@/lib/oneDrive';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,6 +39,8 @@ export async function GET(req: Request) {
       companies: await accessibleCompanies(user),
       personalAccess: hasPersonalAccess(user),
       providers: { gmail: isGmailConfigured(), outlook: isOutlookConfigured() },
+      // For a work or school admin who has to approve the app once.
+      microsoftAdminConsentUrl: isOneDriveConfigured() ? oneDriveAdminConsentUrl(req) : null,
     });
   } catch (e) {
     return serverError(e, 'email-sync connections');
@@ -151,8 +155,13 @@ export async function DELETE(req: Request) {
 
     // Best effort: tell Google the grant is no longer wanted. Microsoft has no
     // equivalent call; the user removes it at myaccount.microsoft.com if they wish.
+    // Revoking withdraws the whole Google account, so not while a drive or
+    // another mailbox here may be standing on the same one.
     if (result.provider === 'gmail') {
       try {
+        if (await gmailAccountStillInUse(user.tenantId, result.accountEmail)) {
+          return NextResponse.json({ ok: true });
+        }
         const { refreshToken } = authFor(result);
         await fetch('https://oauth2.googleapis.com/revoke', {
           method: 'POST',

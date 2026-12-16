@@ -69,6 +69,8 @@ import { toastStorageError } from '@/lib/storageToast';
 import { apiRequest } from '@/lib/net/apiRequest';
 import { useWorkspaceCompanyId, withCompany } from '@/lib/net/useWorkspaceApi';
 import { postUpload } from '@/lib/records/uploadRequest';
+import SavingProgress, { useInlineProgressFor } from '@/components/SavingProgress';
+import { startSaveJob, useSaveJob } from '@/lib/saveProgress';
 import { stashPendingFiles } from '@/lib/pendingUpload';
 import { utilityNavPath } from '@/lib/moduleRegistry';
 import CategoryMismatchDialog from '@/components/records/CategoryMismatchDialog';
@@ -230,6 +232,20 @@ export default function CategoryRecordForm({
    */
   const [aiFilled, setAiFilled] = useState(() => new Set());
   const [saving, setSaving] = useState(false);
+  /**
+   * The save's progress lives in a module-level store so it survives this
+   * dialog being left (the request does not stop). `mountedRef`: still here →
+   * the dialog and its toast report the outcome and the job is dropped; gone →
+   * the job is the report, shown by the floating card.
+   */
+  const [saveJobId, setSaveJobId] = useState(null);
+  const saveJob = useSaveJob(saveJobId);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  useInlineProgressFor('record', saveJob?.state === 'running');
   const [formError, setFormError] = useState('');
   /**
    * Where the user has to go to fix the failure in `formError`, when the server
@@ -812,6 +828,12 @@ export default function CategoryRecordForm({
     setSaving(true);
     setFormError('');
     setReconnectUrl('');
+    const job = startSaveJob({
+      kind: 'record',
+      title: spec?.category?.documentName || 'Your record',
+    });
+    setSaveJobId(job.id);
+    let jobOutcome = { ok: false, message: 'The save did not finish.' };
     try {
       // Same body either way. `PUT :id` re-seals the record in place, keeping
       // its attachment unless this submit carries a replacement file.
@@ -820,15 +842,21 @@ export default function CategoryRecordForm({
           ? `/api/modules/${moduleKey}/${documentKey}/${recordId}`
           : `/api/modules/${moduleKey}/${documentKey}`),
         body,
-        { method: editing ? 'PUT' : 'POST' },
+        {
+          method: editing ? 'PUT' : 'POST',
+          onUploadProgress: (percent) => job.setPercent(percent),
+          onUploadComplete: () => job.setWaiting(),
+        },
       );
       // A failure with no parsed body is a transport or proxy failure — the
       // branches below all read `json`, and none of them can say anything
       // useful about a 502 HTML page.
       if (!outcome.ok && (outcome.kind !== 'http' || !outcome.json)) {
-        setFormError(apiErrorMessage(outcome, {
+        const message = apiErrorMessage(outcome, {
           subject: 'record', action: 'saving this record',
-        }));
+        });
+        setFormError(message);
+        jobOutcome = { ok: false, message };
         return;
       }
       const res = { status: outcome.status, ok: outcome.ok };
@@ -860,6 +888,7 @@ export default function CategoryRecordForm({
         // line — that is precisely how a Drive grant with no file permission
         // reached the user as "Could not save this record" and nothing more.
         setFormError(json.error || json.message || 'Could not save this record');
+        jobOutcome = { ok: false, message: json.error || json.message || 'Could not save this record' };
         if (json.reconnectUrl) setReconnectUrl(json.reconnectUrl);
         return;
       }
@@ -873,6 +902,7 @@ export default function CategoryRecordForm({
       } else {
         toast.success(editing ? 'Record updated' : 'Record saved');
       }
+      jobOutcome = { ok: true, message: 'Your record is in the vault.' };
       onCreated?.(json.record);
       onClose();
     } catch (err) {
@@ -881,6 +911,9 @@ export default function CategoryRecordForm({
       console.error('[CategoryRecordForm] save threw', err);
       setFormError('Something went wrong saving this record. Please try again.');
     } finally {
+      if (mountedRef.current) job.discard();
+      else if (jobOutcome.ok) job.succeed({ summary: jobOutcome.message });
+      else job.fail(jobOutcome.message);
       setSaving(false);
     }
   };
@@ -1079,6 +1112,12 @@ export default function CategoryRecordForm({
             </>
           )}
         </div>
+
+        {saving && saveJob && (
+          <div className="px-1">
+            <SavingProgress job={saveJob} variant="compact" />
+          </div>
+        )}
 
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={saving}>

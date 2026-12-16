@@ -6,6 +6,7 @@ import { hasOneDriveFileScope, isOneDriveConfigured, parseOneDriveTokens } from 
 import {
   type StorageConnectionRow,
   findConnection,
+  findReplacedConnections,
   getPersonalProvider,
   getWriteTarget,
 } from './connections';
@@ -31,6 +32,8 @@ export interface DriveStatus {
   holds: { documents: number; stores: number };
   /** The connection's own quota cache, for drives stored in `storage_connections`. */
   quota: { usageBytes: number; limitBytes: number } | null;
+  /** Accounts of this provider the admin switched away from that DocsNX can still reach. */
+  previousAccounts: Array<{ accountEmail: string | null; holds: { documents: number; stores: number } }>;
 }
 
 export interface WorkspaceStorageStatus {
@@ -117,9 +120,15 @@ export async function getWorkspaceStorageStatus(
       }
       : fromRow(row);
 
+    const previousAccounts = [];
+    for (const old of await findReplacedConnections(tenant.id, listScope, provider)) {
+      previousAccounts.push({ accountEmail: old.accountEmail ?? null, holds: await countHeldBy(tenant.id, old.id) });
+    }
+
     drives.push({
       provider,
       label: STORAGE_PROVIDER_LABEL[provider],
+      previousAccounts,
       configured: configuredFor(provider),
       ...base,
       active: (companyId ? own : true) && target.provider === provider,

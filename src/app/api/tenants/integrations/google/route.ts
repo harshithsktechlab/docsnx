@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
 import { flushTenant } from '@/lib/vault/storeCache';
 import { serverError } from '@/lib/routeError';
+import { sharesGoogleAccount } from '@/lib/storageDrives/manage';
 import { requireTrialNotEnded } from '@/lib/planGate';
 
 export const dynamic = 'force-dynamic';
@@ -179,7 +180,12 @@ export async function DELETE(req: Request) {
 
     // Best-effort revoke at Google. A failure here must not strand the tenant with
     // credentials they cannot remove, so the local wipe happens either way.
-    const revoked = tenant.googleDriveTokens
+    // Revoking withdraws the whole Google account, so not while a company drive
+    // or a Gmail mailbox may be standing on the same account.
+    const keepGoogleGrant = Boolean(tenant.googleDriveTokens) && await sharesGoogleAccount(tenant, {
+      legacy: true, connectionId: null, accountEmail: tenant.googleAccountEmail ?? null,
+    });
+    const revoked = tenant.googleDriveTokens && !keepGoogleGrant
       ? await revokeDriveTokens(tenant.googleDriveTokens)
       : false;
 

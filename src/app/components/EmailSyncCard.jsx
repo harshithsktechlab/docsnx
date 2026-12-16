@@ -4,30 +4,19 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { AlertCircle, Loader2, Mail, ShieldCheck } from 'lucide-react';
-import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
+import ConnectDialog, { fetchConnectOptions } from '@/app/components/ConnectDialog';
+import { IntegrationSection, ProviderCard, ProviderGrid } from '@/app/components/IntegrationSection';
+import MailConsentNotes from '@/app/components/MailConsentNotes';
+import { offerFor } from '@/lib/connect/offer';
+import { RETURN_MESSAGES } from '@/lib/emailSync/returnMessages';
 
 const PROVIDERS = [
   { key: 'gmail', label: 'Gmail' },
   { key: 'outlook', label: 'Outlook' },
 ];
-
-const RETURN_MESSAGES = {
-  connected: ['success', 'Mailbox connected. We are checking for documents now.'],
-  shared: ['success', 'That mailbox was already connected, so it is now used here as well.'],
-  cancelled: ['error', 'Connection cancelled. Nothing was linked.'],
-  missing_scope: ['error', 'Permission to read attachments was not granted, so nothing was linked. Try again and keep that box ticked.'],
-  no_refresh_token: ['error', 'The provider did not allow ongoing access. Remove DocsNX from your account\'s connected apps, then try again.'],
-  not_configured: ['error', 'This provider is not set up on this server yet.'],
-  forbidden: ['error', 'You cannot connect a mailbox here.'],
-  invalid_state: ['error', 'That connection attempt expired. Please try again.'],
-  missing_code: ['error', 'The provider did not return a result. Please try again.'],
-  api_not_enabled: ['error', 'The Gmail API is not switched on for this app yet. Enable the Gmail API in the Google Cloud project, wait a minute, then try again.'],
-  access_refused: ['error', 'The provider refused access to the mailbox. Make sure the account is a listed test user and the mail permission box was ticked, then try again.'],
-  error: ['error', 'Could not connect the mailbox. Please try again.'],
-};
 
 /**
  * Per-person opt-in to the email attachment sync (Settings).
@@ -44,6 +33,8 @@ export default function EmailSyncCard({ workspaceId = null }) {
   const router = useRouter();
   const [data, setData] = useState(null);
   const [consentFor, setConsentFor] = useState(null);
+  // Set when this click can connect the drive in the same approval.
+  const [dialog, setDialog] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [pendingCount, setPendingCount] = useState(0);
 
@@ -79,6 +70,26 @@ export default function EmailSyncCard({ workspaceId = null }) {
   const connect = (provider) => {
     const q = here ? `?companyId=${encodeURIComponent(here)}` : '';
     window.location.href = `/api/email-sync/connect/${provider}${q}`;
+  };
+
+  // A new mailbox: offer the drive too when the workspace has none yet.
+  const startConnect = async (provider) => {
+    const vendor = provider === 'gmail' ? 'google' : 'microsoft';
+    const options = await fetchConnectOptions(here);
+    if (offerFor('mail', options?.[vendor]).storage) {
+      setDialog({ vendor, adminConsentUrl: options.adminConsentUrl });
+    } else {
+      setConsentFor(provider);
+    }
+  };
+
+  const copyAdminLink = async () => {
+    try {
+      await navigator.clipboard.writeText(data.microsoftAdminConsentUrl);
+      toast.success('Approval link copied.');
+    } catch {
+      toast.error('Could not copy the link.');
+    }
   };
 
   const patch = async (id, body) => {
@@ -141,76 +152,120 @@ export default function EmailSyncCard({ workspaceId = null }) {
   const personal = canMatchPersonal ? data.connections.filter((c) => c.destinations.includes(null)) : [];
   const shareable = personal.filter((c) => !c.destinations.includes(place) && !usedHere.has(c.provider));
 
-  return (
-    <Card>
-      <CardContent className="space-y-4 p-5">
-        <div className="flex items-start gap-3">
-          <Mail className="mt-0.5 size-5 text-muted-foreground" />
-          <div className="flex-1">
-            <h3 className="font-semibold">Sync my email{place ? ` — ${nameOf(place)}` : ''}</h3>
-            <p className="text-sm text-muted-foreground">
-              Find documents that arrive as email attachments, so you can review and save them in one place.
-            </p>
-          </div>
-          {pendingCount > 0 && (
-            <Button size="sm" onClick={() => router.push(place ? `/email-sync?company=${place}` : '/email-sync')}>
-              Review {pendingCount} document{pendingCount === 1 ? '' : 's'}
-            </Button>
-          )}
-        </div>
+  // One card per mailbox in view, plus one "connect" card per provider that is free here.
+  // Ordered Gmail then Outlook so the two providers always line up the same way.
+  const order = (key) => PROVIDERS.findIndex((p) => p.key === key);
+  const cards = [
+    ...shown.map((c) => ({ provider: c.provider, conn: c })),
+    ...connectable.map((p) => ({ provider: p.key, conn: null })),
+  ].sort((a, b) => order(a.provider) - order(b.provider));
+  const labelOf = (key) => PROVIDERS.find((p) => p.key === key)?.label || key;
 
-        {shown.map((c) => (
-          <div key={c.id} className="space-y-3 rounded-md border p-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="break-all font-medium">{c.accountEmail}</span>
-              <Badge variant="secondary">{c.provider === 'gmail' ? 'Gmail' : 'Outlook'}</Badge>
-              {place && c.destinations.includes(null) && <Badge variant="outline">Same as Personal</Badge>}
-              {c.needsReconnect && <Badge variant="destructive">Needs reconnecting</Badge>}
-            </div>
-            {c.needsReconnect ? (
-              <div className="flex items-center gap-2 text-sm text-destructive">
-                <AlertCircle className="size-4" /> Access was removed or expired. Reconnect to keep syncing.
-                <Button size="sm" variant="outline" onClick={() => setConsentFor(c.provider)}>Reconnect</Button>
-              </div>
-            ) : c.lastError ? (
-              <p className="flex items-start gap-2 text-sm text-destructive">
-                <AlertCircle className="mt-0.5 size-4 shrink-0" /> The last check failed: {c.lastError}
-              </p>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                {c.lastSyncAt ? `Last checked ${new Date(c.lastSyncAt).toLocaleString()}` : 'Not checked yet'} · checked hourly and when you open the app
-              </p>
-            )}
-            <label className="flex items-center justify-between gap-3 text-sm">
-              <span>Daily push when documents are waiting and I have not opened the app</span>
-              <Switch
-                checked={c.dailyDigestEnabled}
-                disabled={busyId === c.id}
-                onCheckedChange={(v) => patch(c.id, { dailyDigestEnabled: v })}
-              />
-            </label>
-            <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-              <span className="text-muted-foreground">
-                {!c.destinations.some(reachable)
-                  ? 'You no longer have access to the workspace it saved into.'
-                  : `Saves into: ${c.destinations.filter(reachable).map(nameOf).join(', ')}${c.destinations.filter(reachable).length > 1 ? ' — you choose for each document' : ''}`}
-              </span>
-              {place && c.destinations.includes(place) && c.destinations.length > 1 ? (
-                <Button size="sm" variant="ghost" disabled={busyId === c.id} onClick={() => patch(c.id, { unshare: place })}>
-                  {busyId === c.id ? <Loader2 className="size-4 animate-spin" /> : 'Stop using here'}
-                </Button>
-              ) : (
-                <Button size="sm" variant="ghost" className="text-destructive" disabled={busyId === c.id} onClick={() => disconnect(c)}>
-                  {busyId === c.id ? <Loader2 className="size-4 animate-spin" /> : 'Disconnect'}
-                </Button>
-              )}
-            </div>
-          </div>
-        ))}
+  return (
+    <>
+      <IntegrationSection
+        id="email-sync"
+        icon={<Mail size={20} />}
+        title="Email sync"
+        badge={<Badge variant="outline" className="normal-case">{nameOf(place)}</Badge>}
+        description="Find documents that arrive as email attachments, so you can review and save them in one place."
+        action={pendingCount > 0 ? (
+          <Button size="sm" onClick={() => router.push(place ? `/email-sync?company=${place}` : '/email-sync')}>
+            Review {pendingCount} document{pendingCount === 1 ? '' : 's'}
+          </Button>
+        ) : null}
+      >
+        {cards.length > 0 && (
+          <ProviderGrid>
+            {cards.map(({ provider, conn: c }) => {
+              if (!c) {
+                return (
+                  <ProviderCard
+                    key={`connect-${provider}`}
+                    icon={<Mail size={16} />}
+                    name={labelOf(provider)}
+                    status={<Badge variant="outline">Not connected</Badge>}
+                    footer={(
+                      <Button size="sm" onClick={() => startConnect(provider)} className="font-bold text-xs">
+                        Connect {labelOf(provider)}
+                      </Button>
+                    )}
+                  >
+                    <p className="text-xs leading-relaxed text-muted-foreground">
+                      {canMatchPersonal
+                        ? `Connect a different ${labelOf(provider)} mailbox for ${nameOf(place)}.`
+                        : `Find attachments in your ${labelOf(provider)} mail.`}
+                    </p>
+                  </ProviderCard>
+                );
+              }
+              const status = c.needsReconnect
+                ? <Badge variant="destructive">Needs reconnecting</Badge>
+                : c.lastError
+                  ? <Badge variant="warning">Check failed</Badge>
+                  : <Badge variant="success">Connected</Badge>;
+              return (
+                <ProviderCard
+                  key={c.id}
+                  icon={<Mail size={16} />}
+                  name={labelOf(c.provider)}
+                  status={status}
+                  account={c.accountEmail}
+                  accountHint={place && c.destinations.includes(null) ? 'Same as Personal' : null}
+                  footer={(
+                    <>
+                      {c.needsReconnect && (
+                        <Button size="sm" variant="outline" onClick={() => setConsentFor(c.provider)} className="font-bold text-xs">Reconnect</Button>
+                      )}
+                      {place && c.destinations.includes(place) && c.destinations.length > 1 ? (
+                        <Button size="sm" variant="ghost" className="ml-auto font-bold text-xs" disabled={busyId === c.id} onClick={() => patch(c.id, { unshare: place })}>
+                          {busyId === c.id ? <Loader2 className="size-4 animate-spin" /> : 'Stop using here'}
+                        </Button>
+                      ) : (
+                        <Button size="sm" variant="ghost" className="ml-auto font-bold text-xs text-danger-action hover:bg-destructive/10" disabled={busyId === c.id} onClick={() => disconnect(c)}>
+                          {busyId === c.id ? <Loader2 className="size-4 animate-spin" /> : 'Disconnect'}
+                        </Button>
+                      )}
+                    </>
+                  )}
+                >
+                  <div className="flex flex-col gap-3 text-xs">
+                    {c.needsReconnect ? (
+                      <p className="flex items-start gap-2 text-sm text-destructive">
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" /> Access was removed or expired. Reconnect to keep syncing.
+                      </p>
+                    ) : c.lastError ? (
+                      <p className="flex items-start gap-2 text-sm text-destructive">
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" /> The last check failed: {c.lastError}
+                      </p>
+                    ) : (
+                      <p className="text-muted-foreground">
+                        {c.lastSyncAt ? `Last checked ${new Date(c.lastSyncAt).toLocaleString()}` : 'Not checked yet'} · checked hourly and when you open the app
+                      </p>
+                    )}
+                    <p className="text-muted-foreground">
+                      {!c.destinations.some(reachable)
+                        ? 'You no longer have access to the workspace it saved into.'
+                        : <>Saves into: <span className="font-semibold text-foreground">{c.destinations.filter(reachable).map(nameOf).join(', ')}</span>{c.destinations.filter(reachable).length > 1 ? ' — you choose for each document' : ''}</>}
+                    </p>
+                    <label className="flex items-center justify-between gap-3 rounded-lg border border-border p-3 text-xs">
+                      <span>Daily push when documents are waiting and I have not opened the app</span>
+                      <Switch
+                        checked={c.dailyDigestEnabled}
+                        disabled={busyId === c.id}
+                        onCheckedChange={(v) => patch(c.id, { dailyDigestEnabled: v })}
+                      />
+                    </label>
+                  </div>
+                </ProviderCard>
+              );
+            })}
+          </ProviderGrid>
+        )}
 
         {canMatchPersonal && !consentFor && (shareable.length > 0 || (personal.length === 0 && inPlace.length === 0)) && (
-          <div className="space-y-2">
-            <h4 className="text-sm font-medium">Same as Personal</h4>
+          <div className="space-y-2 rounded-xl border border-border p-4">
+            <h3 className="text-sm font-bold">Same as Personal</h3>
             {shareable.length === 0 ? (
               <p className="text-xs text-muted-foreground">No mailbox is connected in Personal yet.</p>
             ) : (
@@ -231,42 +286,35 @@ export default function EmailSyncCard({ workspaceId = null }) {
           </div>
         )}
 
-        {consentFor ? (
-          <div className="space-y-3 rounded-md border border-primary/40 bg-primary/5 p-4 text-sm">
+        {consentFor && (
+          <div className="space-y-3 rounded-xl border border-primary/40 bg-primary/5 p-4 text-sm">
             <div className="flex items-center gap-2 font-medium"><ShieldCheck className="size-4" /> Before you connect</div>
-            <ul className="list-disc space-y-1 pl-5 text-muted-foreground">
-              <li>DocsNX reads only the <b>subject</b>, the <b>sender&apos;s address</b> and the <b>attachment name</b> of your mail. It does not read the message text.</li>
-              <li>An attachment is downloaded only after you tick it and press Continue. It then goes through the usual upload and categorising step.</li>
-              <li>You can untick anything you do not want, and disconnect at any time.</li>
-              <li>{consentFor === 'gmail'
-                ? 'Google will ask you to allow "read" access to Gmail — that is the narrowest permission Google offers that lets attachments be downloaded. DocsNX uses it only as described here.'
-                : 'Microsoft will ask you to allow "Read your mail" — the narrowest permission Microsoft offers that lets attachments be downloaded. DocsNX uses it only as described here.'}</li>
-            </ul>
+            <MailConsentNotes provider={consentFor} />
+            {consentFor === 'outlook' && data.microsoftAdminConsentUrl && (
+              <p className="text-xs text-muted-foreground">
+                Work or school account asking for admin approval? Send your IT admin this{' '}
+                <button type="button" className="font-semibold underline" onClick={copyAdminLink}>approval link</button>.
+              </p>
+            )}
             <div className="flex gap-2">
               <Button size="sm" onClick={() => connect(consentFor)}>I agree — connect {consentFor === 'gmail' ? 'Gmail' : 'Outlook'}</Button>
               <Button size="sm" variant="ghost" onClick={() => setConsentFor(null)}>Cancel</Button>
             </div>
           </div>
-        ) : offered.length === 0 && shown.length === 0 ? (
-          <p className="text-sm text-muted-foreground">Email sync is not available on this server yet.</p>
-        ) : (
-          <div className="space-y-2">
-            {canMatchPersonal && connectable.length > 0 && (
-              <h4 className="text-sm font-medium">Connect a different email</h4>
-            )}
-            <div className="flex flex-wrap gap-2">
-              {connectable.map((p) => (
-                <Button key={p.key} variant="outline" size="sm" onClick={() => setConsentFor(p.key)}>
-                  Connect {p.label}
-                </Button>
-              ))}
-              {offered.length > 0 && connectable.length === 0 && (
-                <span className="text-xs text-muted-foreground">Both mailbox types are connected.</span>
-              )}
-            </div>
-          </div>
         )}
-      </CardContent>
-    </Card>
+
+        {!consentFor && offered.length === 0 && shown.length === 0 && (
+          <p className="text-sm text-muted-foreground">Email sync is not available on this server yet.</p>
+        )}
+      </IntegrationSection>
+      {dialog && (
+        <ConnectDialog
+          {...dialog}
+          companyId={here}
+          returnTo={here ? `/settings?company=${here}` : '/settings'}
+          onClose={() => setDialog(null)}
+        />
+      )}
+    </>
   );
 }

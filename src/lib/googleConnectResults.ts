@@ -43,6 +43,24 @@ export interface ConnectResult {
 }
 
 export const CONNECT_RESULTS: Record<string, ConnectResult> = {
+  busy: {
+    ok: false,
+    message: 'Your files are still being moved or deleted, so the account was not switched.',
+    detail: 'A move or a delete of old data is still running, so nothing was changed. Press Switch account again when it has finished.',
+    tone: 'info',
+  },
+  switched: {
+    ok: true,
+    message: 'Google Drive account switched. Your files are being moved to the new account.',
+    detail: 'Google Drive now uses the new account. Your files are being copied to it from the previous account; nothing is deleted from the previous account.',
+    tone: 'info',
+  },
+  same_account: {
+    ok: false,
+    message: 'That is the account already connected, so nothing was switched.',
+    detail: 'You signed in with the Google account that is already connected, so there is nothing to move. To switch, press Switch account again and choose a different Google account.',
+    tone: 'info',
+  },
   connected: {
     ok: true,
     message: 'Google Drive connected.',
@@ -136,6 +154,24 @@ export function connectResult(status: string | null | undefined): ConnectResult 
  * declined or the app is not allowed for that account.
  */
 export const ONEDRIVE_RESULTS: Record<string, ConnectResult> = {
+  busy: {
+    ok: false,
+    message: 'Your files are still being moved or deleted, so the account was not switched.',
+    detail: 'A move or a delete of old data is still running, so nothing was changed. Press Switch account again when it has finished.',
+    tone: 'info',
+  },
+  switched: {
+    ok: true,
+    message: 'OneDrive account switched. Your files are being moved to the new account.',
+    detail: 'OneDrive now uses the new account. Your files are being copied to it from the previous account; nothing is deleted from the previous account.',
+    tone: 'info',
+  },
+  same_account: {
+    ok: false,
+    message: 'That is the account already connected, so nothing was switched.',
+    detail: 'You signed in with the Microsoft account that is already connected, so there is nothing to move. To switch, press Switch account again and choose a different Microsoft account.',
+    tone: 'info',
+  },
   connected: {
     ok: true,
     message: 'OneDrive connected.',

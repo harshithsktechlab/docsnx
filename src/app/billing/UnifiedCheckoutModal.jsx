@@ -53,7 +53,7 @@ import { allowedCycles, defaultCycle, isSellable } from '@/lib/planCycles';
  */
 const CYCLE_LABELS = { MONTHLY: 'Monthly', YEARLY: 'Yearly', ONE_TIME: 'One Time' };
 
-export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, currentUser, onSuccess, initialDiscountCode = '', upgrade = null, onRemovePlan = null }) {
+export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, currentUser, onSuccess, initialDiscountCode = '', upgrade = null, onRemovePlan = null, initialAddons = null }) {
   const [addons, setAddons] = useState([]);
   /**
    * `addonId -> { duration, quantity }`.
@@ -124,7 +124,8 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
       setDiscountCode(initialDiscountCode || '');
       setDiscountResult(null);
       setPendingAutoApply(Boolean(initialDiscountCode));
-      setSelectedAddons({});
+      // A caller selling one specific thing opens with it already in the cart.
+      setSelectedAddons(initialAddons || {});
       // Seeded per line, so a cart of two plans opens with each on the term it
       // actually sells rather than both on MONTHLY.
       setPlanDurations(Object.fromEntries(cartPlans.map((p) => [p.id, defaultCycle(p, currency)])));
@@ -156,6 +157,10 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
       // Per COMPANY, not a business-wide pool — the wording has to say so or a
       // customer buying "3" expects three employees and gets three per company.
       return { axis: 'business', unit: 'user in each company', label: 'Additional users per company' };
+    }
+    // Sold by the pack, and belongs to neither half of the account.
+    if (addon?.migrationGb > 0) {
+      return { axis: null, unit: `${addon.migrationGb} GB of migration`, label: 'Extra migration packs' };
     }
     return null;
   };
@@ -227,7 +232,7 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
   /** Capacity add-ons for an axis this cart does not cover are hidden; the rest always show. */
   const visibleAddons = addons.filter((addon) => {
     const capacity = capacityOf(addon);
-    return !capacity || cartAxes[capacity.axis];
+    return !capacity?.axis || cartAxes[capacity.axis];
   });
   const fetchAddons = async () => {
     setLoading(true);
@@ -251,6 +256,8 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
 
   /** The term an add-on opens on: the cheapest one it actually sells. */
   const defaultAddonDuration = (addon) => {
+    // Migration GB is used up, not rented: only ever a one-time purchase.
+    if (addon?.migrationGb > 0) return 'ONE_TIME';
     if (addon?.priceYearly !== null && addon?.priceYearly !== undefined) return 'YEARLY';
     if (addon?.priceOneTime !== null && addon?.priceOneTime !== undefined) return 'ONE_TIME';
     if (addon?.price !== null && addon?.price !== undefined) return 'MONTHLY';
@@ -741,8 +748,8 @@ export default function UnifiedCheckoutModal({ isOpen, onClose, plan, plans, cur
                             value={duration}
                             onChange={(e) => handleDurationChange(addon.id, e.target.value)}
                           >
-                            {addon.price !== null && addon.price !== undefined && addon.price !== "" && <option value="MONTHLY">Monthly</option>}
-                            {addon.priceYearly !== null && addon.priceYearly !== undefined && addon.priceYearly !== "" && <option value="YEARLY">Yearly</option>}
+                            {!(addon.migrationGb > 0) && addon.price !== null && addon.price !== undefined && addon.price !== "" && <option value="MONTHLY">Monthly</option>}
+                            {!(addon.migrationGb > 0) && addon.priceYearly !== null && addon.priceYearly !== undefined && addon.priceYearly !== "" && <option value="YEARLY">Yearly</option>}
                             {addon.priceOneTime !== null && addon.priceOneTime !== undefined && addon.priceOneTime !== "" && <option value="ONE_TIME">One Time</option>}
                           </select>
                           <span className="text-sm font-bold">

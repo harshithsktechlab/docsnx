@@ -55,6 +55,9 @@ const tenantScopedTables = [
   // Holds encrypted OAuth tokens, so a missing policy would be a credential leak.
   'storage_connections',
   'storage_migrations',
+  // Which files a move left on the old drive, for the "delete old data" step (drizzle/0112).
+  'storage_cleanups',
+  'storage_cleanup_files',
   'payments',
   // Vault. These hold wrapped key material and Drive pointers — a missing
   // policy here would let one tenant enumerate another's wrapped keys.

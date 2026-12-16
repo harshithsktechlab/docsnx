@@ -3,6 +3,8 @@ import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { withTenant } from '../db';
 import { companies, storageConnections, storageMigrations } from '@/db/schema';
 import { ACTIONS, auditSentence, writeAudit } from '../audit';
+import { getMigrationAllowance } from './allowance';
+import { hasOpenCleanup, settleAfterCleanRun } from './cleanup';
 import { getWriteTarget } from './connections';
 import { disconnectDrive } from './manage';
 import {
@@ -53,6 +55,10 @@ export interface MigrationView {
   doneFiles: number;
   error: string | null;
   finishedAt: string | null;
+  /** Uploaded by this run, and left on the old drive because the allowance ran out. */
+  movedBytes: number;
+  deferredFiles: number;
+  deferredBytes: number;
 }
 
 function view(row: typeof storageMigrations.$inferSelect): MigrationView {
@@ -67,6 +73,9 @@ function view(row: typeof storageMigrations.$inferSelect): MigrationView {
     doneFiles: row.doneFiles,
     error: row.lastError ?? null,
     finishedAt: row.finishedAt ? row.finishedAt.toISOString() : null,
+    movedBytes: row.movedBytes,
+    deferredFiles: row.deferredFiles,
+    deferredBytes: row.deferredBytes,
   };
 }
 
@@ -211,6 +220,56 @@ export async function getMigrationStatus(args: {
   return view(row);
 }
 
+export interface LeftBehind {
+  jobId: string;
+  files: number;
+  /** Roughly, from the sizes on record. */
+  bytes: number;
+  movedBytes: number;
+  /** The user chose to skip them. */
+  dismissed: boolean;
+}
+
+/** The last finished run that covered a workspace (`null` = Personal). */
+async function lastRunCovering(tenantId: string, companyId: string | null) {
+  const key = companyId ?? PERSONAL_SCOPE;
+  const [row] = await withTenant(tenantId, (tx) =>
+    tx.select().from(storageMigrations)
+      .where(and(
+        eq(storageMigrations.tenantId, tenantId),
+        sql`${storageMigrations.status} IN ('done', 'partial')`,
+        sql`(${storageMigrations.scopeWorkspaces} IS NULL OR ${storageMigrations.scopeWorkspaces} @> ${JSON.stringify([key])}::jsonb)`,
+      ))
+      .orderBy(desc(storageMigrations.createdAt))
+      .limit(1),
+  );
+  return row ?? null;
+}
+
+/** What the allowance did not cover for this workspace, if anything. */
+export async function getLeftBehind(tenantId: string, companyId: string | null): Promise<LeftBehind | null> {
+  const row = await lastRunCovering(tenantId, companyId);
+  if (!row || row.deferredFiles <= 0) return null;
+  return {
+    jobId: row.id,
+    files: row.deferredFiles,
+    bytes: row.deferredBytes,
+    movedBytes: row.movedBytes,
+    dismissed: Boolean(row.deferredDismissedAt),
+  };
+}
+
+/** "Skip": stop asking about what that run left behind. The files stay where they are. */
+export async function dismissLeftBehind(tenantId: string, companyId: string | null): Promise<void> {
+  const row = await lastRunCovering(tenantId, companyId);
+  if (!row) return;
+  await withTenant(tenantId, (tx) =>
+    tx.update(storageMigrations)
+      .set({ deferredDismissedAt: new Date(), updatedAt: new Date() })
+      .where(and(eq(storageMigrations.id, row.id), eq(storageMigrations.tenantId, tenantId))),
+  );
+}
+
 /**
  * Unlinks the drives a run emptied. Only drives the run READ from (or the one the
  * switch just left) are considered: a drive the user keeps connected on purpose
@@ -236,20 +295,27 @@ export async function retireEmptied(args: {
 
   const retired: StorageProvider[] = [];
   for (const d of await linkedDrives(tenant)) {
-    if (targets.has(d.key) || !keys.has(d.key)) continue;
+    // An account the admin switched away from is always a candidate: it is never written to.
+    if (targets.has(d.key) || !(keys.has(d.key) || d.replaced)) continue;
 
-    const isLegacy = d.companyId === null && d.provider === 'google_drive';
-    const row = isLegacy ? null : await withTenant(tenantId, (tx) => tx.query.storageConnections.findFirst({
+    const isLegacy = !d.replaced && d.companyId === null && d.provider === 'google_drive';
+    const row = isLegacy ? null : d.replaced ? { id: d.connectionId! } : await withTenant(tenantId, (tx) => tx.query.storageConnections.findFirst({
       where: and(
         eq(storageConnections.tenantId, tenantId),
         d.companyId ? eq(storageConnections.companyId, d.companyId) : isNull(storageConnections.companyId),
         eq(storageConnections.provider, d.provider),
+        isNull(storageConnections.replacedAt),
       ),
     }));
     const held = await countHeldBy(tenantId, row ? row.id : null);
     if (held.documents + held.stores > 0) continue;
+    // Files this move left on it may still be deleted by the admin, which needs the sign-in.
+    // It is unlinked once they are, or when the admin disconnects it.
+    if (await hasOpenCleanup(tenantId, d.key)) continue;
 
-    const result = await disconnectDrive(args.actor, tenant, d.companyId, d.provider, false, args.req);
+    const result = d.replaced
+      ? await disconnectDrive(args.actor, tenant, d.companyId, d.provider, false, args.req, { connectionId: d.connectionId })
+      : await disconnectDrive(args.actor, tenant, d.companyId, d.provider, false, args.req);
     if (result.ok) retired.push(d.provider);
   }
   return retired;
@@ -313,6 +379,8 @@ export async function runMigrationJob(args: {
         tenantId,
         actor,
         scope: current?.scopeWorkspaces ?? null,
+        allowanceBytes: (await getMigrationAllowance(tenantId)).remainingBytes,
+        jobId,
         hooks: {
           onProgress: async (p) => {
             // A file at a time is far more often than anyone needs to see: write
@@ -343,7 +411,8 @@ export async function runMigrationJob(args: {
       // store failed, the drive stays so the files on it can still be reached
       // and the user can fix the cause and retry; its file counts alone cannot
       // prove it is empty (a store we could not read has refs we never saw).
-      if (outcome.failedStores === 0) {
+      // The same goes for files the allowance left behind.
+      if (outcome.failedStores === 0 && outcome.deferredFiles === 0) {
         try {
           retired = [...retired, ...(await retireEmptied({
             actor, tenantId, sourceKeys: new Set(outcome.sourceKeys), leave, req,
@@ -351,6 +420,8 @@ export async function runMigrationJob(args: {
         } catch (error) {
           console.error('[storage-migrate] could not unlink the emptied drive:', error);
         }
+        // Everything wanted is on the new drive: the old copies can now be offered for deletion.
+        await settleAfterCleanRun(tenantId);
       }
 
       const [again] = await withTenant(tenantId, (tx) =>
@@ -383,6 +454,8 @@ export async function runMigrationJob(args: {
           movedFiles: outcome.movedFiles,
           totalFiles: outcome.totalFiles,
           doneFiles: outcome.doneFiles,
+          deferredFiles: outcome.deferredFiles,
+          deferredBytes: outcome.deferredBytes,
         } : {}),
         finishedAt: new Date(),
         heartbeatAt: new Date(),
@@ -391,11 +464,12 @@ export async function runMigrationJob(args: {
       .where(and(eq(storageMigrations.id, jobId), eq(storageMigrations.tenantId, tenantId)));
 
     // A switch with nothing to move is routine; only a run that did something is worth a line.
-    if (outcome && (outcome.movedFiles > 0 || outcome.failedStores > 0 || retired.length > 0)) {
+    if (outcome && (outcome.movedFiles > 0 || outcome.failedStores > 0 || outcome.deferredFiles > 0 || retired.length > 0)) {
       const notes = [
         `${outcome.movedFiles} file(s) copied to the new drive`,
         retired.length ? `${retired.map((p) => STORAGE_PROVIDER_LABEL[p]).join(' and ')} unlinked` : null,
         outcome.failedStores ? `${outcome.failedStores} store(s) could not be moved` : null,
+        outcome.deferredFiles ? `${outcome.deferredFiles} file(s) left behind: over the migration allowance` : null,
       ].filter(Boolean).join('; ');
       await writeAudit({
         tenantId,

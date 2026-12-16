@@ -14,6 +14,9 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { PhoneInput } from '@/components/ui/PhoneInput';
 import PageContainer from '@/app/components/PageContainer';
+import ConnectDialog, { fetchConnectOptions } from '@/app/components/ConnectDialog';
+import { offerFor } from '@/lib/connect/offer';
+import { RETURN_MESSAGES } from '@/lib/emailSync/returnMessages';
 import { apiCall } from '@/lib/net/apiRequest';
 import { clientLogout } from '@/lib/clientAuth';
 import { connectResult, DRIVE_CHECKBOX_LABEL } from '@/lib/googleConnectResults';
@@ -181,6 +184,7 @@ export default function OnboardingWizard() {
    * exactly as it did before the admin ever left for Google.
    */
   const [connectIssue, setConnectIssue] = useState(null);
+  const [showConnect, setShowConnect] = useState(false);
   /** The same value, reachable from the async check that started before it. */
   const connectIssueRef = useRef(null);
   /**
@@ -271,9 +275,15 @@ export default function OnboardingWizard() {
    * admin back to the step that failed.
    */
   useEffect(() => {
-    const status = new URLSearchParams(window.location.search).get('google');
-    const result = connectResult(status);
-    if (!result) return;
+    const params = new URLSearchParams(window.location.search);
+    // Gmail may have been approved in the same step.
+    const mail = RETURN_MESSAGES[params.get('email_sync')];
+    if (mail) toast[mail[0]](mail[1], { id: 'onboarding-mail' });
+    const result = connectResult(params.get('google'));
+    if (!result) {
+      if (mail) router.replace('/onboarding');
+      return;
+    }
     if (result.ok) {
       toast.success(result.message, { id: 'onboarding-drive' });
     } else {
@@ -472,8 +482,10 @@ export default function OnboardingWizard() {
     }
   };
 
-  const handleConnectDrive = () => {
-    window.location.href = '/api/auth/google?returnTo=/onboarding';
+  const handleConnectDrive = async () => {
+    const options = await fetchConnectOptions(null);
+    if (offerFor('storage', options?.google).mail) setShowConnect(true);
+    else window.location.href = '/api/auth/google?returnTo=/onboarding';
   };
 
   const handleAddMember = async () => {
@@ -1230,6 +1242,9 @@ export default function OnboardingWizard() {
         )}
 
       </Card>
+      {showConnect && (
+        <ConnectDialog vendor="google" returnTo="/onboarding" onClose={() => setShowConnect(false)} />
+      )}
     </BarePage>
   );
 }

@@ -29,7 +29,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Access denied. Super Admin only.' }, { status: 403 });
     }
 
-    const { name, description, price, priceYearly, priceOneTime, priceUsd, priceYearlyUsd, priceOneTimeUsd, billingCycle, aiCredits, extraMembers, extraMembersPerCompany, extraCompanies, storageLimitGB, isActive } = await req.json();
+    const { name, description, price, priceYearly, priceOneTime, priceUsd, priceYearlyUsd, priceOneTimeUsd, billingCycle, aiCredits, extraMembers, extraMembersPerCompany, extraCompanies, storageLimitGB, migrationGb, isActive } = await req.json();
 
     if (!name) {
       return NextResponse.json({ error: 'name is required.' }, { status: 400 });
@@ -54,6 +54,7 @@ export async function POST(req: Request) {
       extraMembersPerCompany: extraMembersPerCompany !== undefined ? Number(extraMembersPerCompany) : 0,
       extraCompanies: extraCompanies !== undefined ? Number(extraCompanies) : 0,
       storageLimitGB: storageLimitGB !== undefined ? Number(storageLimitGB) : 0,
+      migrationGb: Math.max(0, Math.trunc(Number(migrationGb) || 0)),
       isActive: isActive !== undefined ? isActive : true,
     }).returning();
 

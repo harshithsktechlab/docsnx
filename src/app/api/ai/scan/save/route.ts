@@ -78,6 +78,7 @@ import { homeScopeForModule, isRecordScope, scopeForCategory } from '@/lib/recor
 import { contextForClient } from '@/lib/clients/clientScope';
 import { vaultErrorResponse } from '@/lib/vault/vaultErrors';
 import { storageLimitResponse } from '@/lib/uploadErrors';
+import { scratchPagesForRecord } from '@/lib/records/scanWholePdf';
 import {
   discardScratchPages,
   scratchPagesState,
@@ -145,7 +146,10 @@ export async function POST(req: Request) {
     // `discardScratchPages` confines every path to a scan scratch directory,
     // the same guard every read of these paths goes through.
     if (body?.mode === 'finalize') {
-      const paths = Array.isArray(files) ? files.map((f: any) => f?.filePath) : [];
+      // The pages AND the original PDF a whole-PDF record was stored from.
+      const paths = Array.isArray(files)
+        ? files.flatMap((f: any) => [f?.filePath, f?.sourcePath])
+        : [];
       discardScratchPages(paths);
       return NextResponse.json({ success: true });
     }
@@ -448,9 +452,9 @@ export async function POST(req: Request) {
             // The scanner already split these into pages at review time; the
             // upload service reads them back rather than splitting again, which
             // would renumber what the user has just regrouped.
-            scratchPages: recordFiles.map((f: any) => ({
-              filePath: f.filePath, mimeType: f.mimeType, pageNumber: f.pageNumber,
-            })),
+            // One complete PDF when the record is all of one PDF, else every page
+            // image — see scratchPagesForRecord.
+            scratchPages: scratchPagesForRecord(recordFiles),
             sourceFileName: recordFiles[0]?.originalName || recordFiles[0]?.fileName || null,
             // The scan's keywords, for the keyword index — hashed, never kept.
             contentText: typeof extracted.searchText === 'string'
@@ -766,9 +770,8 @@ async function checkBatch({
         continue;
       }
 
-      const scratchPages = recordFiles.map((f: any) => ({
-        filePath: f.filePath, mimeType: f.mimeType, pageNumber: f.pageNumber,
-      }));
+      // The same choice the write makes, so the check and the save agree.
+      const scratchPages = scratchPagesForRecord(recordFiles);
       const pagesState = scratchPages.length > 0 ? scratchPagesState(scratchPages) : 'readable';
       const expired = () => fail({
         error: 'The scanned pages for this record are no longer on the server — scan the file again.',

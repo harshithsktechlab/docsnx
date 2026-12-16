@@ -3,7 +3,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
-  AlertCircle, ChevronLeft, ChevronRight, FileText, Loader2, RotateCcw, RotateCw, Save,
+  AlertCircle, ChevronLeft, ChevronRight, FileText, Loader2, Maximize, RotateCcw, RotateCw, Save,
+  ZoomIn, ZoomOut,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { fetchRecordBlob } from '@/lib/sharePrintHelper';
@@ -135,6 +136,21 @@ export default function FilePreviewPane({
   });
 
   const kind = previewKind(servedType);
+
+  /**
+   * ── ZOOM (images only) ────────────────────────────────────────────────────
+   *
+   * 0 = the whole image fitted inside the frame; otherwise a multiple of the
+   * frame's width, scrolled inside it. A full-page scan (an e-Aadhaar PDF is
+   * stored as one A4 JPEG) is mostly small print, which fitting to the frame
+   * shows too small to read, so the member can step in. Keyed to the document
+   * like the page and the turn: zoom made on one must not follow into the next.
+   */
+  const [zoomState, setZoomState] = useState({ key: sourceKey, level: 0 });
+  const zoom = zoomState.key === sourceKey ? zoomState.level : 0;
+  const setZoom = (level) => setZoomState({ key: sourceKey, level });
+  const zoomIn = () => setZoom(ZOOM_STEPS[Math.min(ZOOM_STEPS.length - 1, ZOOM_STEPS.indexOf(zoom) + 1)]);
+  const zoomOut = () => setZoom(ZOOM_STEPS[Math.max(0, ZOOM_STEPS.indexOf(zoom) - 1)]);
 
   /**
    * ── THE TURN: SAVED ON THE RECORD, KEYED TO ITS DOCUMENT ──────────────────
@@ -403,6 +419,48 @@ export default function FilePreviewPane({
         <RotateCw size={14} />
         <span className="text-xs">Rotate right</span>
       </Button>
+      {kind === 'image' && (
+        <>
+          <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2"
+            aria-label="Zoom out"
+            title="Zoom out"
+            disabled={zoom === 0}
+            onClick={zoomOut}
+          >
+            <ZoomOut size={14} />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2"
+            aria-label="Fit to window"
+            title="Fit the whole page in the window"
+            disabled={zoom === 0}
+            onClick={() => setZoom(0)}
+          >
+            <Maximize size={14} />
+            <span className="text-xs">Fit</span>
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2"
+            aria-label="Zoom in"
+            title="Zoom in"
+            disabled={zoom === ZOOM_STEPS[ZOOM_STEPS.length - 1]}
+            onClick={zoomIn}
+          >
+            <ZoomIn size={14} />
+          </Button>
+        </>
+      )}
       {dirty && (
         <Button
           type="button"
@@ -465,10 +523,30 @@ export default function FilePreviewPane({
   }
 
   if (kind === 'image') {
+    const fitted = zoom === 0;
     return (
-      <div className={frame}>
-        <div className={centred}>
-          <img src={shownUrl} alt={name} className="max-h-full max-w-full rounded-lg object-contain shadow" />
+      <div
+        className={frame}
+        // The same definite height the PDF gets, or `max-h-full` below has
+        // nothing to resolve against and a tall page overflows instead of fitting.
+        style={tall ? { height: 'max(380px, calc(100vh - 320px))', maxHeight: 'none' } : undefined}
+      >
+        {/* `m-auto` on the image rather than centring the box: a centred flex box
+            clips the top and left of anything larger than itself, which is
+            exactly what a zoomed page is. */}
+        <div className="flex min-h-0 flex-1 overflow-auto">
+          <img
+            src={shownUrl}
+            alt={name}
+            title={fitted ? 'Click to enlarge' : 'Click to fit the page'}
+            onClick={() => setZoom(fitted ? ZOOM_STEPS[1] : 0)}
+            className={`m-auto shrink-0 rounded-lg shadow ${
+              fitted ? 'max-h-full max-w-full cursor-zoom-in object-contain' : 'h-auto max-w-none cursor-zoom-out'
+            }`}
+            style={fitted
+              ? (tall ? undefined : { maxHeight: '65vh' })
+              : { width: `${zoom * 100}%` }}
+          />
         </div>
         {turnBar}
         {pager}
@@ -527,6 +605,9 @@ export default function FilePreviewPane({
     </div>
   );
 }
+
+/** Zoom levels: 0 is "fit the whole image", the rest are multiples of the frame width. */
+const ZOOM_STEPS = [0, 1, 1.5, 2, 3];
 
 /** Any number of degrees as one of 0 | 90 | 180 | 270. Junk is upright. */
 function normaliseTurn(degrees) {

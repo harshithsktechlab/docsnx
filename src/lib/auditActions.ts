@@ -202,6 +202,7 @@ export const ACTIONS = {
     company_source_changed: 'storage.company_source_changed',
     migration_started: 'storage.migration_started',
     migration_completed: 'storage.migration_completed',
+    old_data_deleted: 'storage.old_data_deleted',
   },
   /** A person linked or unlinked a mailbox for attachment sync. */
   email_sync: {

@@ -37,6 +37,7 @@ const EMPTY_FORM = {
   extraMembersPerCompany: 0,
   extraCompanies: 0,
   storageLimitGB: 0,
+  migrationGb: 0,
   isActive: true,
 };
 
@@ -101,6 +102,7 @@ export default function AddonsPage() {
       extraMembersPerCompany: addon.extraMembersPerCompany || 0,
       extraCompanies: addon.extraCompanies || 0,
       storageLimitGB: addon.storageLimitGB || 0,
+      migrationGb: addon.migrationGb || 0,
       isActive: addon.isActive ?? true,
     });
     setEditAddon(addon);
@@ -129,6 +131,7 @@ export default function AddonsPage() {
         extraMembersPerCompany: Number(formData.extraMembersPerCompany),
         extraCompanies: Number(formData.extraCompanies),
         storageLimitGB: Number(formData.storageLimitGB),
+        migrationGb: Number(formData.migrationGb),
         isActive: formData.isActive,
       };
 
@@ -304,6 +307,11 @@ export default function AddonsPage() {
                 <div className="flex flex-col gap-2">
                   <Label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Storage (GB)</Label>
                   <Input className="h-11 rounded-xl" type="number" min="0" step="1" placeholder="0" value={formData.storageLimitGB} onChange={e => setFormData(prev => ({ ...prev, storageLimitGB: e.target.value }))} disabled={saving} />
+                </div>
+                <div className="flex flex-col gap-2">
+                  <Label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Extra migration (GB)</Label>
+                  <Input className="h-11 rounded-xl" type="number" min="0" step="1" placeholder="0" value={formData.migrationGb} onChange={e => setFormData(prev => ({ ...prev, migrationGb: e.target.value }))} disabled={saving} />
+                  <p className="text-xs text-muted-foreground">Data a customer can move between drives. Set a one-time price; it is not sold monthly or yearly.</p>
                 </div>
               </div>
 
@@ -485,6 +493,11 @@ export default function AddonsPage() {
                     {addon.storageLimitGB > 0 && (
                        <span className="text-xs font-semibold text-muted-foreground bg-purple-500/10 text-purple-500 px-2 py-1 rounded-md border border-purple-500/20 inline-block w-fit">
                          +{addon.storageLimitGB} GB Storage
+                       </span>
+                    )}
+                    {addon.migrationGb > 0 && (
+                       <span className="text-xs font-semibold text-muted-foreground bg-emerald-500/10 text-emerald-500 px-2 py-1 rounded-md border border-emerald-500/20 inline-block w-fit">
+                         +{addon.migrationGb} GB Migration
                        </span>
                     )}
                   </div>

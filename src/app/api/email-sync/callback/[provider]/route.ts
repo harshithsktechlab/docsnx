@@ -1,24 +1,19 @@
 import { NextResponse } from 'next/server';
-import { withTenant } from '@/lib/db';
 import { getUserFromRequest, hasCompanyAccess, hasPersonalAccess, loadAuthUser } from '@/lib/auth';
 import { getAppBaseUrl } from '@/lib/appUrl';
-import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
+import { sanitizeReturnTo } from '@/lib/googleDrive';
+import { isAdminApprovalError } from '@/lib/oneDrive';
 import { verifyEmailOAuthState } from '@/lib/emailSync/oauthState';
-import { gmailAccountEmail, gmailExchangeCode, gmailHasReadScope } from '@/lib/emailSync/gmail';
-import { outlookAccountEmail, outlookExchangeCode, outlookHasReadScope } from '@/lib/emailSync/outlook';
-import { sealRefreshToken } from '@/lib/emailSync/connections';
-import { saveConnectedMailbox } from '@/lib/emailSync/shares';
-import { syncConnection } from '@/lib/emailSync/sync';
+import { gmailExchangeCode, gmailHasReadScope } from '@/lib/emailSync/gmail';
+import { outlookExchangeCode, outlookHasReadScope } from '@/lib/emailSync/outlook';
+import { connectMailbox } from '@/lib/emailSync/connect';
 import { ReauthRequiredError } from '@/lib/emailSync/types';
 
 export const dynamic = 'force-dynamic';
 
-/** First sync reads this far back, so the first list is not empty. */
-const FIRST_SYNC_LOOKBACK_DAYS = 7;
-
-function backTo(req: Request, status: string, origin?: string, companyId?: string | null) {
-  const url = new URL('/settings', origin || getAppBaseUrl(req));
-  if (companyId) url.searchParams.set('company', companyId);
+function backTo(req: Request, status: string, origin?: string, companyId?: string | null, returnTo?: string) {
+  const url = new URL(returnTo ? sanitizeReturnTo(returnTo) : '/settings', origin || getAppBaseUrl(req));
+  if (companyId && !returnTo) url.searchParams.set('company', companyId);
   url.searchParams.set('email_sync', status);
   return NextResponse.redirect(url);
 }
@@ -35,11 +30,15 @@ export async function GET(req: Request, ctx: { params: Promise<{ provider: strin
   const { provider } = await ctx.params;
   const { searchParams } = new URL(req.url);
   const state = verifyEmailOAuthState(searchParams.get('state'));
-  const back = (status: string) => backTo(req, status, state?.origin, state?.companyId);
+  const back = (status: string) => backTo(req, status, state?.origin, state?.companyId, state?.returnTo);
 
   try {
     if (!state || state.provider !== provider) return back('invalid_state');
-    if (searchParams.get('error')) return back('cancelled');
+    if (searchParams.get('error')) {
+      return back(isAdminApprovalError(searchParams.get('error'), searchParams.get('error_description'))
+        ? 'admin_approval'
+        : 'cancelled');
+    }
 
     // Loaded from the signed state, with the same refusals a session gets
     // (removed, sign-in off, seat not active). Not from the cookie, which is
@@ -72,39 +71,14 @@ export async function GET(req: Request, ctx: { params: Promise<{ provider: strin
     if (!hasScope) return back('missing_scope');
     if (!tokens.refreshToken) return back('no_refresh_token');
 
-    const accountEmail = provider === 'gmail'
-      ? await gmailAccountEmail(tokens.accessToken)
-      : await outlookAccountEmail(tokens.accessToken);
-    if (!accountEmail) return back('error');
-
-    const sealed = sealRefreshToken(tokens.refreshToken);
-    const { row: conn, addedHere } = await withTenant(user.tenantId, async (tx) => {
-      const saved = await saveConnectedMailbox(tx, {
-        tenantId: user.tenantId,
-        userId: user.id,
-        provider,
-        accountEmail,
-        refreshToken: sealed,
-        cursorAt: new Date(Date.now() - FIRST_SYNC_LOOKBACK_DAYS * 86_400_000),
-      }, state.companyId);
-
-      await writeAudit({
-        tenantId: user.tenantId,
-        userId: user.id,
-        action: ACTIONS.email_sync.connect,
-        // The address names the mailbox; never log a token.
-        details: auditSentence('connect', { kind: 'Email sync', name: `${accountEmail} (${provider})` }),
-        req,
-        entityType: 'email_connections',
-        entityId: saved.row.id,
-      }, tx);
-      return saved;
-    });
-
-    // First look right away, so the person lands on a list rather than a promise.
-    // Best-effort: the hourly job is the safety net.
-    await syncConnection(conn).catch(() => undefined);
-    return back(addedHere ? 'shared' : 'connected');
+    return back(await connectMailbox({
+      req,
+      user,
+      provider: state.provider,
+      companyId: state.companyId,
+      refreshToken: tokens.refreshToken,
+      accessToken: tokens.accessToken,
+    }));
   } catch (err) {
     const message = err instanceof Error ? err.message : 'unknown';
     console.error('[email-sync] callback failed:', message);

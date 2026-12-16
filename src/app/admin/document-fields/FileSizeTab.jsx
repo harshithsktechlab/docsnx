@@ -61,6 +61,18 @@ export default function FileSizeTab() {
   const [scanDefaults, setScanDefaults] = useState({ files: 15, pages: 40, mb: 60 });
   const [scanCeilings, setScanCeilings] = useState({ files: 50, pages: 200, mb: 100 });
 
+  /** Free drive-to-drive migration per account in GB ('' = default). */
+  const [migrationGb, setMigrationGb] = useState('');
+  const [savedMigrationGb, setSavedMigrationGb] = useState('');
+  const [migrationDefault, setMigrationDefault] = useState(10);
+  const [migrationCeiling, setMigrationCeiling] = useState(10000);
+
+  /** Daily "delete the old drive's data?" reminders after a switch ('' = default). */
+  const [reminderDays, setReminderDays] = useState('');
+  const [savedReminderDays, setSavedReminderDays] = useState('');
+  const [reminderDefault, setReminderDefault] = useState(5);
+  const [reminderCeiling, setReminderCeiling] = useState(30);
+
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -90,6 +102,16 @@ export default function FileSizeTab() {
         };
         setScan(loaded);
         setSavedScan(loaded);
+        const gb = data.maxMigrationGb == null ? '' : String(data.maxMigrationGb);
+        setMigrationGb(gb);
+        setSavedMigrationGb(gb);
+        if (data.defaultMigrationGb) setMigrationDefault(data.defaultMigrationGb);
+        if (data.migrationCeilingGb) setMigrationCeiling(data.migrationCeilingGb);
+        const days = data.oldDriveReminderDays == null ? '' : String(data.oldDriveReminderDays);
+        setReminderDays(days);
+        setSavedReminderDays(days);
+        if (data.defaultOldDriveReminderDays) setReminderDefault(data.defaultOldDriveReminderDays);
+        if (data.oldDriveReminderDaysCeiling) setReminderCeiling(data.oldDriveReminderDaysCeiling);
         if (data.scanDefaults) {
           setScanDefaults({
             files: data.scanDefaults.files,
@@ -126,7 +148,11 @@ export default function FileSizeTab() {
   };
   const allScanValid = SCAN_FIELDS.every((f) => scanValid(f.key));
   const scanDirty = SCAN_FIELDS.some((f) => scan[f.key] !== savedScan[f.key]);
-  const dirty = fileDirty || scanDirty;
+  const migrationValid = migrationGb === ''
+    || (Number.isInteger(Number(migrationGb)) && Number(migrationGb) >= 1 && Number(migrationGb) <= migrationCeiling);
+  const reminderValid = reminderDays === ''
+    || (Number.isInteger(Number(reminderDays)) && Number(reminderDays) >= 1 && Number(reminderDays) <= reminderCeiling);
+  const dirty = fileDirty || scanDirty || migrationGb !== savedMigrationGb || reminderDays !== savedReminderDays;
 
   // The Fields tab guards its unsaved edits the same way, and for the same
   // reason: a tab switch here keeps the component mounted, but a reload does not.
@@ -138,7 +164,7 @@ export default function FileSizeTab() {
   }, [dirty]);
 
   const save = useCallback(async () => {
-    if (!valid || !allScanValid) return;
+    if (!valid || !allScanValid || !migrationValid || !reminderValid) return;
     setSaving(true);
     setError(null);
     setSuccess(null);
@@ -151,16 +177,20 @@ export default function FileSizeTab() {
           maxScanFiles: scan.files === '' ? null : Number(scan.files),
           maxScanPages: scan.pages === '' ? null : Number(scan.pages),
           maxScanBytes: scan.mb === '' ? null : Number(scan.mb) * MB,
+          maxMigrationGb: migrationGb === '' ? null : Number(migrationGb),
+          oldDriveReminderDays: reminderDays === '' ? null : Number(reminderDays),
         }),
       });
       if (data.success) {
         setSavedMb(parsed);
         setSavedScan(scan);
+        setSavedMigrationGb(migrationGb);
+        setSavedReminderDays(reminderDays);
         setSuccess('Upload limits saved.');
       } else setError(data.error || 'Could not save the upload limit');
     } catch { setError('Could not save the upload limit'); }
     setSaving(false);
-  }, [valid, parsed, allScanValid, scan]);
+  }, [valid, parsed, allScanValid, scan, migrationValid, migrationGb, reminderValid, reminderDays]);
 
   if (loading) {
     return (
@@ -270,11 +300,83 @@ export default function FileSizeTab() {
         })}
       </div>
 
+      <div className="space-y-3 rounded-lg border bg-card/50 p-5">
+        <div className="space-y-1">
+          <label htmlFor="migrationGb" className="block text-sm font-medium">Free drive migration</label>
+          <p className="text-xs text-muted-foreground">
+            How much data each account can move between Google Drive and OneDrive for free, in total
+            across all its switches. Customers buy more with a migration add-on.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <input
+            id="migrationGb"
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={migrationCeiling}
+            step={1}
+            placeholder={String(migrationDefault)}
+            value={migrationGb}
+            onChange={(e) => { setMigrationGb(e.target.value); setSuccess(null); }}
+            disabled={saving}
+            className={cn(
+              'h-9 w-32 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm',
+              'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+              'disabled:cursor-not-allowed disabled:opacity-50',
+              !migrationValid && 'border-destructive focus-visible:ring-destructive',
+            )}
+          />
+          <span className="text-sm text-muted-foreground">GB</span>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {migrationValid
+            ? `Leave blank for the default of ${migrationDefault} GB.`
+            : `Enter a whole number between 1 and ${migrationCeiling}, or leave blank for the default.`}
+        </p>
+      </div>
+
+      <div className="space-y-3 rounded-lg border bg-card/50 p-5">
+        <div className="space-y-1">
+          <label htmlFor="reminderDays" className="block text-sm font-medium">Old drive data reminder</label>
+          <p className="text-xs text-muted-foreground">
+            After a customer switches drive and all their files have moved, they get one bell notification a
+            day, for this many days, asking whether to delete the old copy. Deleting, or the last day, stops it.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <input
+            id="reminderDays"
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={reminderCeiling}
+            step={1}
+            placeholder={String(reminderDefault)}
+            value={reminderDays}
+            onChange={(e) => { setReminderDays(e.target.value); setSuccess(null); }}
+            disabled={saving}
+            className={cn(
+              'h-9 w-32 rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm',
+              'focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+              'disabled:cursor-not-allowed disabled:opacity-50',
+              !reminderValid && 'border-destructive focus-visible:ring-destructive',
+            )}
+          />
+          <span className="text-sm text-muted-foreground">days</span>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {reminderValid
+            ? `Leave blank for the default of ${reminderDefault} days.`
+            : `Enter a whole number between 1 and ${reminderCeiling}, or leave blank for the default.`}
+        </p>
+      </div>
+
       <div className="flex items-center gap-2">
         <button
           type="button"
           onClick={save}
-          disabled={!dirty || !valid || !allScanValid || saving}
+          disabled={!dirty || !valid || !allScanValid || !migrationValid || !reminderValid || saving}
           className={cn(
             'inline-flex h-9 items-center justify-center gap-2 rounded-md px-4 text-sm font-medium',
             'bg-primary text-primary-foreground transition-colors hover:bg-primary/90',
@@ -287,7 +389,7 @@ export default function FileSizeTab() {
         {dirty && !saving && (
           <button
             type="button"
-            onClick={() => { setValueMb(String(savedMb)); setScan(savedScan); setError(null); }}
+            onClick={() => { setValueMb(String(savedMb)); setScan(savedScan); setMigrationGb(savedMigrationGb); setReminderDays(savedReminderDays); setError(null); }}
             className="inline-flex h-9 items-center justify-center rounded-md border border-input bg-background px-4 text-sm font-medium transition-colors hover:bg-accent"
           >
             Discard

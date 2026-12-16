@@ -34,7 +34,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const {
   createOneDriveSession, uploadOneDriveFile, downloadOneDriveFile, deleteOneDriveFile, moveOneDriveFile,
-  ensureOneDriveFolderPath, findOneDriveChildByName, ensureOneDriveRoot, findOneDriveRoot, getOneDriveQuota, hasOneDriveFileScope,
+  ensureOneDriveFolderPath, ensureOneDriveRoot, findOneDriveRoot, getOneDriveQuota, hasOneDriveFileScope,
   parseOneDriveTokens, serializeOneDriveTokens, OneDriveError, OneDriveReauthError, SIMPLE_UPLOAD_MAX, UPLOAD_CHUNK, oneDriveAuthUrl,
 } = await import('@/lib/oneDrive');
 const { isRevokedGrantError, isQuotaError } = await import('@/lib/googleDrive');
@@ -280,22 +280,5 @@ describe('admin approval', () => {
     expect(isAdminApprovalError('access_denied', 'AADSTS90094: The grant requires admin permission.')).toBe(true);
     expect(isAdminApprovalError('access_denied', 'AADSTS65004: User declined to consent')).toBe(false);
     expect(isAdminApprovalError(null, null)).toBe(false);
-  });
-});
-
-describe('finding a file by name', () => {
-  it('addresses it by path inside the folder and returns its id', async () => {
-    responder = () => json({ id: 'f1', file: {} });
-    const found = await findOneDriveChildByName(session(), 'folder1', 'doc-1__f-x.enc');
-    expect(found).toEqual([{ id: 'f1' }]);
-    expect(calls[0].method).toBe('GET');
-    expect(calls[0].url).toContain('/me/drive/items/folder1:/doc-1__f-x.enc');
-  });
-
-  it('says nothing found for a 404, and ignores a folder of that name', async () => {
-    responder = () => json({ error: { code: 'itemNotFound' } }, 404);
-    expect(await findOneDriveChildByName(session(), 'folder1', 'nope')).toEqual([]);
-    responder = () => json({ id: 'd1', folder: {} });
-    expect(await findOneDriveChildByName(session(), 'folder1', 'a-folder')).toEqual([]);
   });
 });

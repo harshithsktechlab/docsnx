@@ -142,7 +142,9 @@ export function attachmentsFromGraph(msg: GraphMessage, atts: GraphAttachment[])
 export async function listOutlook(auth: ConnectionAuth, since: Date): Promise<ListResult> {
   const { accessToken, rotated } = await refresh(auth.refreshToken);
   const from = new Date(since.getTime() - CURSOR_OVERLAP_MS).toISOString();
-  const filter = `hasAttachments eq true and receivedDateTime ge ${from}`;
+  // Graph rejects the query (400 InefficientFilter) unless the $orderby property
+  // comes first in $filter.
+  const filter = `receivedDateTime ge ${from} and hasAttachments eq true`;
   let url: string | undefined =
     `${GRAPH}/me/messages?$filter=${encodeURIComponent(filter)}` +
     `&$orderby=${encodeURIComponent('receivedDateTime asc')}` +

@@ -83,9 +83,14 @@ export async function loadHolderSets(
  */
 export function heldByAny(tenantId: string, memberIds: readonly string[]): SQL {
   const ids = [...memberIds];
+  // Raw, aliased column names on purpose: inside the relational query builder
+  // (`db.query.documents.findMany`) drizzle rewrites every table-qualified column
+  // in a `where` to the outer `documents` alias, which turned this subquery into
+  // `"documents"."document_id"` and made the whole listing fail with a 500.
+  const idList = sql.join(ids.map((id) => sql`${id}`), sql`, `);
   return or(
     inArray(documents.holderId, ids),
-    sql`${documents.id} IN (SELECT ${documentHolders.documentId} FROM ${documentHolders}
-      WHERE ${documentHolders.tenantId} = ${tenantId} AND ${inArray(documentHolders.userId, ids)})`,
+    sql`${documents.id} IN (SELECT dh.document_id FROM document_holders dh
+      WHERE dh.tenant_id = ${tenantId} AND dh.user_id IN (${idList}))`,
   )!;
 }

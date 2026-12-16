@@ -29,8 +29,6 @@ function fakeDrive(name: string) {
         names.set(id, fileName);
         return { id };
       }),
-      findByName: vi.fn(async (_folder: string, fileName: string) =>
-        [...names].filter(([id, nm]) => nm === fileName && files.has(id)).map(([id]) => ({ id }))),
       download: vi.fn(async (id: string) => {
         const f = files.get(id);
         if (!f) throw Object.assign(new Error('missing'), { code: 'VAULT_FILE_MISSING' });
@@ -50,6 +48,7 @@ let stores: Map<string, any>;          // "company|module|doc" -> store
 let pointerQueue: any[][];             // rows per workspace, in order
 let connectionRows: any[];
 let companyRows: any[];
+let documentRows: any[];
 let updates: Array<{ table: any; values: any }>;
 let destThrows: any = null;
 let replacedOverride: Set<string> | null = null;
@@ -67,6 +66,7 @@ vi.mock('@/lib/db', async () => {
       from: (table: any) => ({
         where: async () => {
           if (table === schema.companies) return companyRows;
+          if (table === schema.documents) return documentRows;
           if (table === schema.storageConnections) return connectionRows;
           if (table === schema.vaultJsonFiles) return pointerQueue.shift() ?? [];
           return [];
@@ -86,6 +86,11 @@ vi.mock('@/lib/storageDrives/resolve', () => ({
   resolveStorageForObject: vi.fn(async () => (
     { backend: oldDrive.backend, rootFolderId: 'old-root', connectionId: null, provider: 'google_drive' }
   )),
+}));
+
+const recordOldFiles = vi.fn(async (..._a: any[]) => {});
+vi.mock('@/lib/storageDrives/cleanup', () => ({
+  recordOldFiles: (...a: any[]) => recordOldFiles(...a),
 }));
 
 vi.mock('@/lib/vault/storeCache', () => ({ flushTenant: vi.fn() }));
@@ -135,6 +140,7 @@ beforeEach(() => {
   pointerQueue = [[pointerRow('identity', 'pan_card', 'g-store')]];
   connectionRows = [{ id: DEST_CONN, companyId: null, provider: 'onedrive', tokens: 'sealed', status: 'active' }];
   companyRows = [];
+  documentRows = [];
   updates = [];
   rewriteCalls = [];
   destThrows = null;
@@ -191,7 +197,7 @@ describe('moving a store and its files', () => {
   });
 });
 
-describe('reconnecting a drive that still holds the earlier copies', () => {
+describe('a drive that still holds earlier copies', () => {
   /** A first move, then the records pointing back at the originals — as after a switch back. */
   async function moveThenPointBack() {
     await migrateTenantFiles({ tenantId: 't1', actor });
@@ -201,63 +207,49 @@ describe('reconnecting a drive that still holds the earlier copies', () => {
     rewriteCalls = [];
   }
 
-  it('reuses identical leftovers instead of uploading them again', async () => {
+  it('uploads everything again — an identical file already there is not reused', async () => {
     await moveThenPointBack();
     const leftovers = new Set(destDrive.files.keys());
 
     const out = await migrateTenantFiles({ tenantId: 't1', actor });
 
-    expect(destDrive.backend.upload).not.toHaveBeenCalled();
-    expect(destDrive.files.size).toBe(3);
     expect(out.status).toBe('done');
+    expect(destDrive.backend.upload).toHaveBeenCalledTimes(3);
     const rec = stores.get('identity|pan_card').records[REC];
     for (const r of [rec.driveFileId, rec.pages[0].driveFileId, rec.attachments[0].driveFileId, rec.attachments[0].thumb.driveFileId]) {
-      expect(leftovers.has(r.slice(`c:${DEST_CONN}:`.length))).toBe(true);
+      expect(leftovers.has(r.slice(`c:${DEST_CONN}:`.length))).toBe(false);
     }
   });
 
-  it('uploads a fresh copy when the leftover differs, and keeps the leftover', async () => {
+  it('leaves the files that were already there untouched', async () => {
     await moveThenPointBack();
-    oldDrive.files.set(OLD_PAGE, Buffer.from('page-bytes-edited'));
-
-    await migrateTenantFiles({ tenantId: 't1', actor });
-
-    expect(destDrive.backend.upload).toHaveBeenCalledTimes(1);
-    expect(destDrive.backend.remove).not.toHaveBeenCalled();
-    expect([...destDrive.files.values()].map((b) => b.toString())).toContain('page-bytes-edited');
-  });
-
-  it('never removes a reused file, even when the record changed mid-move', async () => {
-    await moveThenPointBack();
-    replacedOverride = new Set(); // nothing was flipped
+    const leftovers = new Set(destDrive.files.keys());
 
     await migrateTenantFiles({ tenantId: 't1', actor });
 
     expect(destDrive.backend.remove).not.toHaveBeenCalled();
-    expect(destDrive.files.size).toBe(3);
+    for (const id of leftovers) expect(destDrive.files.has(id)).toBe(true);
+    expect(destDrive.files.size).toBe(6);
   });
 
-  it('never removes a reused file when the flip fails', async () => {
+  it('charges the allowance for the new copies', async () => {
     await moveThenPointBack();
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { rewriteStoreRefs } = await import('@/lib/vault/vaultRecords');
-    (rewriteStoreRefs as any).mockRejectedValueOnce(new Error('lock lost'));
 
-    const out = await migrateTenantFiles({ tenantId: 't1', actor });
+    const out = await migrateTenantFiles({ tenantId: 't1', actor, allowanceBytes: 0 });
 
-    expect(out.status).toBe('failed');
-    expect(destDrive.backend.remove).not.toHaveBeenCalled();
-    expect(destDrive.files.size).toBe(3);
-    spy.mockRestore();
+    expect(out).toMatchObject({ movedFiles: 0, movedBytes: 0, deferredFiles: 3 });
+    expect(destDrive.backend.upload).not.toHaveBeenCalled();
   });
 
-  it('uploads as usual when looking for a leftover fails', async () => {
-    destDrive.backend.findByName.mockRejectedValueOnce(new Error('list failed'));
+  it('still skips a record that already names the destination', async () => {
+    await migrateTenantFiles({ tenantId: 't1', actor });
+    destDrive.backend.upload.mockClear();
+    pointerQueue = [[pointerRow('identity', 'pan_card', `c:${DEST_CONN}:store`)]];
 
-    const out = await migrateTenantFiles({ tenantId: 't1', actor });
+    const again = await migrateTenantFiles({ tenantId: 't1', actor });
 
-    expect(out.status).toBe('done');
-    expect(destDrive.backend.upload).toHaveBeenCalled();
+    expect(again.movedFiles).toBe(0);
+    expect(destDrive.backend.upload).not.toHaveBeenCalled();
   });
 });
 
@@ -279,17 +271,6 @@ describe('progress', () => {
     expect(dones).toContain(1);
     expect(dones).toContain(2);
     expect(dones).toEqual([...dones].sort((a, b) => a - b));
-  });
-
-  it('counts a file that is reused as done too', async () => {
-    await migrateTenantFiles({ tenantId: 't1', actor });
-    stores.set('identity|pan_card', { records: { [REC]: recordWithFiles() }, __pointer: 'g-store' });
-    pointerQueue = [[pointerRow('identity', 'pan_card', 'g-store')], [pointerRow('identity', 'pan_card', 'g-store')]];
-
-    const out = await migrateTenantFiles({ tenantId: 't1', actor });
-
-    expect(out.totalFiles).toBe(3);
-    expect(out.doneFiles).toBe(3);
   });
 
   it('still reaches 100% when a store fails, and says it failed', async () => {
@@ -443,6 +424,70 @@ describe('when something goes wrong', () => {
     expect(out.status).toBe('partial');
     spy.mockRestore();
   });
+});
+
+describe('the data migration allowance', () => {
+  const REC2 = '66666666-6666-4666-8666-666666666666';
+  // Record one: page (10) + photo (11) + thumbnail (11) = 32 bytes. Record two: 40.
+  const FIRST = 32;
+
+  beforeEach(() => {
+    oldDrive.files.set('g-second', Buffer.alloc(40, 7));
+    stores.get('identity|pan_card').records[REC2] = { id: REC2, userId: OWNER, driveFileId: 'g-second' };
+  });
+
+  it('moves what fits and leaves the rest where it is', async () => {
+    const out = await migrateTenantFiles({ tenantId: 't1', actor, allowanceBytes: FIRST + 5 });
+    expect(out).toMatchObject({ status: 'done', movedFiles: 3, movedBytes: FIRST, deferredFiles: 1, deferredBytes: 40 });
+    const records = stores.get('identity|pan_card').records;
+    expect(records[REC].driveFileId).toContain(`c:${DEST_CONN}:`);
+    expect(records[REC2].driveFileId).toBe('g-second');
+    expect(destDrive.files.size).toBe(3);
+  });
+
+  it('never splits a record: files already copied for it are removed', async () => {
+    delete stores.get('identity|pan_card').records[REC2];
+    const out = await migrateTenantFiles({ tenantId: 't1', actor, allowanceBytes: FIRST - 1 });
+    expect(out).toMatchObject({ movedFiles: 0, movedBytes: 0, deferredFiles: 3 });
+    expect(destDrive.files.size).toBe(0);
+    expect(stores.get('identity|pan_card').records[REC].driveFileId).toBe(OLD_PAGE);
+  });
+
+  it('does not download a record the database already shows cannot fit', async () => {
+    documentRows = [{ id: REC, fileSize: 500, attachmentSize: 0 }, { id: REC2, fileSize: 500, attachmentSize: 0 }];
+    const out = await migrateTenantFiles({ tenantId: 't1', actor, allowanceBytes: 10 });
+    expect(out).toMatchObject({ deferredFiles: 4, deferredBytes: 1000 });
+    expect(oldDrive.backend.download).not.toHaveBeenCalled();
+  });
+
+  it('charges the job for what it uploaded', async () => {
+    const { storageMigrations } = await import('@/db/schema');
+    await migrateTenantFiles({ tenantId: 't1', actor, allowanceBytes: 1000, jobId: 'job-1' });
+    expect(updates.filter((u) => u.table === storageMigrations)).toHaveLength(1);
+  });
+
+});
+
+describe('old files left for the admin to delete', () => {
+  it('notes every old file and the old store file before the records are repointed', async () => {
+    await migrateTenantFiles({ tenantId: 't1', actor });
+    expect(recordOldFiles).toHaveBeenCalledTimes(1);
+    const call = (recordOldFiles.mock.calls[0] as any[])[0];
+    expect([...call.refs].sort()).toEqual([OLD_PAGE, OLD_PHOTO, OLD_THUMB, 'g-store'].sort());
+    expect(call.tenantId).toBe('t1');
+    // recorded BEFORE the records stop naming them
+    const { rewriteStoreRefs } = await import('@/lib/vault/vaultRecords');
+    expect((recordOldFiles as any).mock.invocationCallOrder[0])
+      .toBeLessThan((rewriteStoreRefs as any).mock.invocationCallOrder[0]);
+  });
+
+  it('records nothing when nothing needed moving', async () => {
+    pointerQueue = [[pointerRow('identity', 'pan_card', `c:${DEST_CONN}:store`)]];
+    stores.get('identity|pan_card').records[REC] = { id: REC, userId: OWNER };
+    await migrateTenantFiles({ tenantId: 't1', actor });
+    expect(recordOldFiles).not.toHaveBeenCalled();
+  });
+
 });
 
 describe('hashes', () => {

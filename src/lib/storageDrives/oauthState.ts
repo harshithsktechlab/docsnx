@@ -30,6 +30,12 @@ export interface StorageOAuthState {
    * drive my older files are on", which must not silently redirect new files.
    */
   activate: boolean;
+  /**
+   * "Switch account": the new sign-in REPLACES the workspace's current account
+   * for this provider, and its files are moved across. Without it a connect over
+   * an existing one only refreshes that sign-in.
+   */
+  replace: boolean;
 }
 
 export function signStorageOAuthState(state: StorageOAuthState): string {
@@ -57,6 +63,7 @@ export function verifyStorageOAuthState(raw: string | null | undefined): Storage
       provider: d.provider,
       companyId: typeof d.companyId === 'string' ? d.companyId : null,
       activate: d.activate !== false,
+      replace: d.replace === true,
     };
   } catch {
     return null;

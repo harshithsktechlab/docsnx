@@ -7,6 +7,7 @@ import { FontSizeProvider } from "@/components/FontSizeProvider";
 import { Toaster } from "@/components/ui/sonner";
 import ShareGate from "@/components/ShareGate";
 import CreditBorrowDialog from "@/app/components/CreditBorrowDialog";
+import { SaveProgressHost } from "@/components/SavingProgress";
 import { APP_NAME, APP_TAGLINE, APP_OG_IMAGE, APP_MARK } from "@/lib/brand";
 import { getAppBaseUrl } from "@/lib/appUrl";
 
@@ -101,6 +102,8 @@ export default function RootLayout({ children }) {
             */}
             <ShareGate />
             <CreditBorrowDialog />
+            {/* Saves still running after the page that began them was left. */}
+            <SaveProgressHost />
             <Toaster />
           </ThemeProvider>
         </FontSizeProvider>

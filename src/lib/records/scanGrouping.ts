@@ -128,3 +128,54 @@ export async function splitMixedSingleDocuments<R extends ScanRecordLike>(
 
   return out;
 }
+
+/**
+ * ── ONE PDF IS ONE DOCUMENT ────────────────────────────────────────────────
+ * Every PDF page reaches the model as its own image, so "which pages belong
+ * together" is a judgement it can get wrong: a 10-page health report came back
+ * as several records. An uploaded multi-page file is ONE document whatever it
+ * holds, so the grouping is corrected here rather than trusted.
+ *
+ * For each multi-page upload, every one of its pages ends up in a single
+ * record: the one that already holds the most of them (the earliest on a tie).
+ * Its pages are removed from every other record, and a record left with no
+ * pages is dropped. The kept record keeps its own title, category and holder.
+ *
+ * Grouping DIFFERENT uploads is left alone (front and back of a card are two
+ * uploads of one document); only splitting one upload is refused. A single
+ * image is one page and is never touched.
+ */
+export function keepEachPdfWhole<R extends ScanRecordLike>(
+  records: readonly R[],
+  pages: readonly (ScanPage & { totalPages?: number | null })[],
+): R[] {
+  const pagesBySource = new Map<string, number[]>();
+  pages.forEach((page, idx) => {
+    if ((page?.totalPages ?? 1) <= 1) return;
+    const key = sourceOf(page, idx);
+    const list = pagesBySource.get(key);
+    if (list) list.push(idx);
+    else pagesBySource.set(key, [idx]);
+  });
+
+  const hadPages = records.map((r) => (r.fileIndices || []).length > 0);
+  const out = records.map((r) => ({ ...r, fileIndices: [...(r.fileIndices || [])] }) as R & { fileIndices: number[] });
+
+  for (const all of pagesBySource.values()) {
+    const mine = new Set(all);
+    let primary = -1;
+    let best = 0;
+    out.forEach((r, i) => {
+      const n = r.fileIndices.filter((idx) => mine.has(idx)).length;
+      if (n > best) { best = n; primary = i; }
+    });
+    if (primary < 0) continue;
+
+    out.forEach((r, i) => {
+      if (i !== primary) r.fileIndices = r.fileIndices.filter((idx) => !mine.has(idx));
+    });
+    out[primary].fileIndices = [...new Set([...out[primary].fileIndices, ...all])].sort((a, b) => a - b);
+  }
+
+  return out.filter((r, i) => !hadPages[i] || r.fileIndices.length > 0);
+}

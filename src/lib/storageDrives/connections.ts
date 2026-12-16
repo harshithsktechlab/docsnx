@@ -1,4 +1,4 @@
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 import { withTenant } from '../db';
 import { companies, storageConnections, tenants } from '@/db/schema';
 import type { StorageProvider } from './types';
@@ -49,6 +49,23 @@ export async function getWriteTarget(
   return { scopeCompanyId: null, provider: await getPersonalProvider(tenantId) };
 }
 
+/** A connection the admin switched away from to another account of the same provider (0113). */
+export const isReplaced = (row: Pick<StorageConnectionRow, 'replacedAt'>) => row.replacedAt != null;
+
+/**
+ * The drive identity used to ask "is this the drive a workspace writes to / the
+ * drive a move emptied". A live connection is `<company|null>:<provider>`. A
+ * REPLACED one gets its id appended, because the live connection of the same
+ * workspace and provider shares the first two parts and the two must never be
+ * confused — retiring the old account must not retire the new one.
+ */
+export function driveKeyOfRow(row: Pick<StorageConnectionRow, 'companyId' | 'provider' | 'id' | 'replacedAt'>): string {
+  return isReplaced(row)
+    ? `${row.companyId}:${row.provider}:${row.id}`
+    : `${row.companyId}:${row.provider}`;
+}
+
+/** The live connection of a workspace for a provider. A replaced one is never it. */
 export async function findConnection(
   tenantId: string,
   scopeCompanyId: string | null,
@@ -62,10 +79,31 @@ export async function findConnection(
           ? eq(storageConnections.companyId, scopeCompanyId)
           : isNull(storageConnections.companyId),
         eq(storageConnections.provider, provider),
+        isNull(storageConnections.replacedAt),
       ),
     }),
   );
   return row ?? null;
+}
+
+/** Earlier accounts of this workspace and provider that still hold a grant. */
+export async function findReplacedConnections(
+  tenantId: string,
+  scopeCompanyId: string | null,
+  provider: StorageProvider,
+): Promise<StorageConnectionRow[]> {
+  const rows = await withTenant(tenantId, (tx) =>
+    tx.select().from(storageConnections).where(and(
+      eq(storageConnections.tenantId, tenantId),
+      scopeCompanyId
+        ? eq(storageConnections.companyId, scopeCompanyId)
+        : isNull(storageConnections.companyId),
+      eq(storageConnections.provider, provider),
+      isNotNull(storageConnections.replacedAt),
+      isNotNull(storageConnections.tokens),
+    )),
+  );
+  return rows.filter((r) => r.status !== 'disconnected');
 }
 
 export async function getConnectionById(
@@ -142,6 +180,40 @@ export async function saveConnection(
         .returning();
       return row;
     }
+    const [row] = await tx
+      .insert(storageConnections)
+      .values({
+        tenantId,
+        companyId: scopeCompanyId,
+        provider,
+        tokens: values.sealedTokens,
+        accountEmail: values.accountEmail,
+      })
+      .returning();
+    return row;
+  });
+}
+
+/**
+ * "Switch account": the workspace's live connection for this provider becomes a
+ * REPLACED one and a fresh connection for the new account takes its place.
+ *
+ * Both rows stay, so every reference naming the old one (`c:<oldId>:<item>`)
+ * still opens, and the ordinary move can copy those files to the new account —
+ * overwriting the old row's tokens instead would make them unreachable.
+ */
+export async function replaceConnection(
+  tenantId: string,
+  scopeCompanyId: string | null,
+  provider: StorageProvider,
+  previous: StorageConnectionRow,
+  values: { sealedTokens: string; accountEmail: string | null },
+): Promise<StorageConnectionRow> {
+  return withTenant(tenantId, async (tx) => {
+    await tx
+      .update(storageConnections)
+      .set({ replacedAt: new Date(), enabled: false, updatedAt: new Date() })
+      .where(and(eq(storageConnections.id, previous.id), eq(storageConnections.tenantId, tenantId)));
     const [row] = await tx
       .insert(storageConnections)
       .values({

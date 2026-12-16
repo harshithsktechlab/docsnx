@@ -66,7 +66,8 @@ export async function GET(req: Request) {
   // flow exactly as it was.
   const companyId = searchParams.get('companyId');
   const activate = searchParams.get('activate') !== '0';
-  const extended = Boolean(companyId) || !activate;
+  const replace = searchParams.get('replace') === '1';
+  const extended = Boolean(companyId) || !activate || replace;
   if (companyId && !(await companyOfTenant(user.tenantId, companyId))) {
     return backTo(req, returnTo, 'forbidden');
   }
@@ -108,6 +109,7 @@ export async function GET(req: Request) {
         provider: 'google_drive',
         companyId: companyId || null,
         activate,
+        replace,
       })
       : signOAuthState({
         tenantId: user.tenantId,

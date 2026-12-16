@@ -6,7 +6,12 @@ import { isOneDriveConfigured, oneDriveAdminConsentUrl } from '@/lib/oneDrive';
 import { serverError } from '@/lib/routeError';
 import { companyOfTenant } from '@/lib/storageDrives/connections';
 import { disconnectDrive, setDriveEnabled, activateDrive, followPersonalDrive, type ManageResult } from '@/lib/storageDrives/manage';
-import { ensureMigration, getMigrationStatus, hasActiveMigration } from '@/lib/storageDrives/migrationJob';
+import { getMigrationAllowance } from '@/lib/storageDrives/allowance';
+import { hasDeletingCleanup, listCleanups, skipCleanup } from '@/lib/storageDrives/cleanup';
+import { resumeStaleCleanups, startCleanupDelete } from '@/lib/storageDrives/cleanupJob';
+import {
+  dismissLeftBehind, ensureMigration, getLeftBehind, getMigrationStatus, hasActiveMigration,
+} from '@/lib/storageDrives/migrationJob';
 import { getWorkspaceStorageStatus } from '@/lib/storageDrives/status';
 import { STORAGE_PROVIDERS } from '@/lib/storageDrives/types';
 
@@ -15,8 +20,11 @@ export const dynamic = 'force-dynamic';
 /**
  * A workspace's storage drives — Personal, or one company.
  *
- *   GET     status of every drive this workspace can hold, and which one it writes to
+ *   GET     status of every drive this workspace can hold, which one it writes to,
+ *           the data migration allowance and anything it did not cover
  *   PUT     { companyId?, action: 'use', provider } | { companyId, action: 'same_as_personal' }
+ *           | { companyId?, action: 'retry_migration' | 'dismiss_remaining' }
+ *           | { companyId?, action: 'delete_old_data' | 'skip_old_data', cleanupId }
  *   PATCH   { companyId?, provider, enabled }     pause / resume
  *   DELETE  { companyId?, provider, confirm? }    disconnect
  *
@@ -32,6 +40,9 @@ const putSchema = workspace.and(z.discriminatedUnion('action', [
   z.object({ action: z.literal('use'), provider }),
   z.object({ action: z.literal('same_as_personal') }),
   z.object({ action: z.literal('retry_migration') }),
+  z.object({ action: z.literal('dismiss_remaining') }),
+  z.object({ action: z.literal('delete_old_data'), cleanupId: z.string().uuid() }),
+  z.object({ action: z.literal('skip_old_data'), cleanupId: z.string().uuid() }),
 ]));
 const patchSchema = workspace.and(z.object({ provider, enabled: z.boolean() }));
 const deleteSchema = workspace.and(z.object({ provider, confirm: z.boolean().optional() }));
@@ -69,11 +80,18 @@ export async function GET(req: Request) {
     const ws = await resolveCompany(user.tenantId, new URL(req.url).searchParams.get('companyId'));
     if (!ws.ok) return ws.response;
 
+    // Also resumes a delete whose runner died with a restart.
+    await resumeStaleCleanups({ tenantId: user.tenantId, actor: user, req });
+
     return NextResponse.json({
       success: true,
       storage: await getWorkspaceStorageStatus(user.tenant, ws.companyId),
+      // Files a move left on an old drive, and whether they were deleted.
+      oldData: await listCleanups(user.tenantId, ws.companyId),
       // Also resumes a move whose runner died with a restart.
       migration: await getMigrationStatus({ tenantId: user.tenantId, actor: user, req }),
+      allowance: await getMigrationAllowance(user.tenantId),
+      leftBehind: await getLeftBehind(user.tenantId, ws.companyId),
       // For a work or school admin who has to approve the app once.
       oneDriveAdminConsentUrl: isOneDriveConfigured() ? oneDriveAdminConsentUrl(req) : null,
     });
@@ -91,9 +109,47 @@ export async function PUT(req: Request) {
     const ws = await resolveCompany(user.tenantId, parsed.data.companyId);
     if (!ws.ok) return ws.response;
 
+    if (parsed.data.action === 'skip_old_data') {
+      const ok = await skipCleanup(user.tenantId, ws.companyId, parsed.data.cleanupId);
+      return ok
+        ? NextResponse.json({ success: true })
+        : NextResponse.json({ success: false, error: 'Nothing to skip here.' }, { status: 404 });
+    }
+
+    if (parsed.data.action === 'delete_old_data') {
+      // Files must not be moving while others are deleted: a move could point a record at one.
+      if (await hasActiveMigration(user.tenantId)) {
+        return NextResponse.json({
+          success: false, status: 'MIGRATION_RUNNING',
+          error: 'Your files are still being moved. Delete the old data once that finishes.',
+          message: 'Your files are still being moved. Delete the old data once that finishes.',
+        }, { status: 409 });
+      }
+      const started = await startCleanupDelete({
+        tenantId: user.tenantId, companyId: ws.companyId, cleanupId: parsed.data.cleanupId, actor: user, req,
+      });
+      return started.ok
+        ? NextResponse.json({ success: true })
+        : NextResponse.json({ success: false, status: started.code, error: started.message, message: started.message }, { status: 409 });
+    }
+
+    // A switch must not start while old files are being deleted.
+    if (await hasDeletingCleanup(user.tenantId)) {
+      return NextResponse.json({
+        success: false, status: 'CLEANUP_RUNNING',
+        error: 'Your old drive data is being deleted. Try again when that finishes.',
+        message: 'Your old drive data is being deleted. Try again when that finishes.',
+      }, { status: 409 });
+    }
+
     if (parsed.data.action === 'retry_migration') {
       const migration = await ensureMigration({ tenantId: user.tenantId, actor: user, req, workspace: ws.companyId });
       return NextResponse.json({ success: true, migration });
+    }
+
+    if (parsed.data.action === 'dismiss_remaining') {
+      await dismissLeftBehind(user.tenantId, ws.companyId);
+      return NextResponse.json({ success: true });
     }
 
     let result: ManageResult;
@@ -141,6 +197,14 @@ export async function DELETE(req: Request) {
     if (!parsed.success) return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
     const ws = await resolveCompany(user.tenantId, parsed.data.companyId);
     if (!ws.ok) return ws.response;
+
+    if (await hasDeletingCleanup(user.tenantId)) {
+      return NextResponse.json({
+        success: false, status: 'CLEANUP_RUNNING',
+        error: 'Your old drive data is being deleted. Disconnect once that finishes.',
+        message: 'Your old drive data is being deleted. Disconnect once that finishes.',
+      }, { status: 409 });
+    }
 
     // A drive that files are being moved off must stay connected until the move ends.
     if (await hasActiveMigration(user.tenantId)) {

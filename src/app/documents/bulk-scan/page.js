@@ -41,6 +41,12 @@ import {
 } from '@/lib/records/uploadTypes';
 import { prepareUploadBatch } from '@/lib/records/fileSnapshot';
 import { postUpload } from '@/lib/records/uploadRequest';
+import SavingProgress, { useInlineProgressFor } from '@/components/SavingProgress';
+import {
+  startSaveJob, useSaveJob, getActiveJob, takeFinishedJob, dismissSaveJob,
+} from '@/lib/saveProgress';
+import { decideBulkResume } from '@/lib/records/bulkSaveResume';
+import { fileUnitsOf } from '@/lib/records/scanFileUnits';
 import { AI_ERROR_CODES, aiErrorMessageFor } from '@/lib/aiErrors';
 import HolderSelect, { unmatchedHolderError } from '@/app/components/HolderSelect';
 import { holdersForWrite } from '@/lib/records/holderScope';
@@ -250,6 +256,66 @@ export default function BulkScanPage() {
    * nothing has ever shown which records did not make it.
    */
   const [saveResults, setSaveResults] = useState([]);
+  /**
+   * ── THE SAVE OUTLIVES THIS PAGE ─────────────────────────────────────────
+   * Leaving mid-save does not stop it (the requests are already out), but this
+   * component's state dies with it. Progress therefore lives in
+   * src/lib/saveProgress.ts: the save feeds a job there, and a page opened
+   * while it runs (or after it ended unseen) picks the job up — see the resume
+   * effect below.
+   *
+   * `mountedRef` is read by the save's closure, which can outlive this
+   * instance: still mounted → the grid and toasts report the outcome, so the
+   * job is dropped; gone → the job is the report.
+   */
+  const [saveJobId, setSaveJobId] = useState(null);
+  const saveJob = useSaveJob(saveJobId);
+  const mountedRef = useRef(true);
+  const resumedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  useInlineProgressFor('bulk', status === 'saving');
+
+  // ── Opened while a save is running, or after one ended unseen ─────────────
+  useEffect(() => {
+    const decision = decideBulkResume(getActiveJob('bulk'), getActiveJob('bulk') ? null : takeFinishedJob('bulk'));
+    if (decision.action === 'none') return;
+    if (decision.action === 'follow') {
+      resumedRef.current = true;
+      setSaveJobId(decision.job.id);
+      setStatus('saving');
+      return;
+    }
+    if (decision.action === 'complete') {
+      setSaveResults(decision.results);
+      setStatus('completed');
+    } else if (decision.tone === 'error') {
+      toast.error(decision.message, { duration: 12000 });
+    } else {
+      toast.success(decision.message);
+    }
+    dismissSaveJob(decision.job.id);
+  }, []);
+
+  // The save this instance is following belongs to an earlier instance of the
+  // page (it was left mid-save), whose closure can no longer update this one's
+  // state — so the end of it is picked up here.
+  useEffect(() => {
+    if (!resumedRef.current || !saveJob || saveJob.state === 'running') return;
+    resumedRef.current = false;
+    if (saveJob.state === 'done' && saveJob.results) {
+      setSaveResults(saveJob.results);
+      setStatus('completed');
+    } else {
+      // The earlier instance's closure already toasted how it went; this one
+      // only has to get out of the saving screen.
+      setStatus('upload');
+    }
+    takeFinishedJob('bulk');
+    dismissSaveJob(saveJob.id);
+  }, [saveJob]);
 
   /**
    * ╔══════════════════════════════════════════════════════════════════════════╗
@@ -961,14 +1027,13 @@ export default function BulkScanPage() {
    * list. That is how a Certificate of Incorporation ended up listed under a
    * PAN card: the member deleted the extra row, and its file was quietly filed
    * on row one, where nothing offered to take it back out. A deleted record now
-   * takes its pages with it and says so. A page that belongs somewhere else is
-   * moved there first, with the control on its own row (`moveFile`).
+   * takes its files with it and says so.
    *
    * @param {number} index
    */
   const deleteRecord = (index) => {
-    const dropped = (proposedRecords[index]?.fileIndices || [])
-      .filter((i) => uploadedFiles[i]).length;
+    // Documents, not pages: a five-page PDF is one file that will not be saved.
+    const dropped = fileUnitsOf(proposedRecords[index]?.fileIndices, uploadedFiles).length;
     if (dropped > 0) {
       toast.message(
         dropped === 1
@@ -986,49 +1051,6 @@ export default function BulkScanPage() {
         const i = Number(key);
         if (i < index) next[i] = value;
         else if (i > index) next[i - 1] = value;
-      }
-      return next;
-    });
-  };
-
-  /**
-   * Take one page out of a record: drop it, or move it to another row.
-   *
-   * `to` is the index of the receiving record, `'new'` for a fresh record that
-   * holds only this page, or `null` to leave the page out of the save.
-   *
-   * Both rows are cleared of what the last save said about them — their pages
-   * changed, so the duplicate verdict no longer describes them. A moved page
-   * goes to a NEW record rather than guessing a category for it: the member
-   * files it from the picker like any other row.
-   *
-   * @param {number} from     index of the record the page is in
-   * @param {number} fileIdx  index into `uploadedFiles`
-   * @param {number | 'new' | null} to
-   */
-  const moveFile = (from, fileIdx, to) => {
-    setProposedRecords(prev => {
-      const source = prev[from];
-      if (!source || !(source.fileIndices || []).includes(fileIdx)) return prev;
-
-      const next = prev.map((r, i) => {
-        if (i === from) {
-          return withoutIssue({ ...r, fileIndices: r.fileIndices.filter((n) => n !== fileIdx) });
-        }
-        if (typeof to === 'number' && i === to) {
-          return withoutIssue({ ...r, fileIndices: [...new Set([...(r.fileIndices || []), fileIdx])] });
-        }
-        return r;
-      });
-
-      if (to === 'new') {
-        const name = uploadedFiles[fileIdx]?.originalName || uploadedFiles[fileIdx]?.fileName || 'New record';
-        next.push({
-          title: name,
-          category: 'document',
-          fileIndices: [fileIdx],
-          extractedData: { name, fields: {} },
-        });
       }
       return next;
     });
@@ -1311,7 +1333,30 @@ export default function BulkScanPage() {
     return { ok: true, results };
   };
 
+  /**
+   * Ends a tracked save. Still here → the grid and toasts already said how it
+   * went, so the job is dropped; gone (the page was left mid-save) → the job
+   * carries the outcome for the floating card and for the next visit.
+   */
+  const endSaveJob = (job, { ok, message, results }) => {
+    if (mountedRef.current) job.discard();
+    else if (ok) job.succeed({ summary: message, results });
+    else job.fail(message);
+  };
+
   const handleSave = async () => {
+    const ctx = { job: null, outcome: null };
+    try {
+      await saveBatch(ctx);
+    } finally {
+      // Every way out of the save ends its job, so a bar is never left running.
+      if (ctx.job) {
+        endSaveJob(ctx.job, ctx.outcome ?? { ok: false, message: 'The save did not finish. Check Documents before saving again.' });
+      }
+    }
+  };
+
+  const saveBatch = async (ctx) => {
     // The button is disabled in this state; this catches the path where a
     // permission changed under a screen that has been open a while.
     if (blockedRecords.length > 0) {
@@ -1412,7 +1457,17 @@ export default function BulkScanPage() {
      * See src/lib/records/scanBatch.ts.
      */
     setStatus('saving');
-    setLoaderText('Checking every record before saving...');
+    ctx.job = startSaveJob({
+      kind: 'bulk',
+      title: `Saving ${payload.length} record${payload.length === 1 ? '' : 's'}`,
+    });
+    setSaveJobId(ctx.job.id);
+    // The sentence under the bar and the step counter, kept in one place.
+    const say = (text, done = 0, total = 0) => {
+      setLoaderText(text);
+      ctx.job.setStep(done, total, text);
+    };
+    say('Checking every record before saving...');
     try {
       const { res, json } = await post({ mode: 'check', records: payload, files: uploadedFiles });
       if (!res.ok || !json?.success) {
@@ -1436,12 +1491,12 @@ export default function BulkScanPage() {
       return;
     }
 
-    setLoaderText('Saving records to Google Drive...');
+    say('Saving records to Google Drive...');
     let outcome;
     try {
       outcome = await postRecordsInChunks(
         payload,
-        (done, total) => setLoaderText(`Saving records to Google Drive... ${done} of ${total}`),
+        (done, total) => say(`Saving records to Google Drive... ${done} of ${total}`, done, total),
         { atomic: true },
       );
     } catch (err) {
@@ -1463,12 +1518,20 @@ export default function BulkScanPage() {
       post({ mode: 'finalize', files: uploadedFiles }).catch(() => {});
       setSaveResults(results);
       setStatus('completed');
-      toast.success(`Saved all ${results.length} record${results.length === 1 ? '' : 's'}`);
+      const savedMessage = `Saved all ${results.length} record${results.length === 1 ? '' : 's'}`;
+      ctx.outcome = { ok: true, message: savedMessage, results };
+      toast.success(savedMessage);
       return;
     }
 
     // ── Undo the part that landed ─────────────────────────────────────────
-    setLoaderText('A record could not be saved. Undoing the rest of the batch...');
+    say('A record could not be saved. Undoing the rest of the batch...');
+    ctx.outcome = {
+      ok: false,
+      message: failure
+        ? `Nothing was saved. '${failure.title || 'A record'}' could not be saved${failure.error ? `: ${failure.error}` : ''}.`
+        : `${outcome.error || 'The batch could not be saved.'} Check Documents before saving again.`,
+    };
     const tokens = results.filter((r) => r.success && r.rollbackToken).map((r) => r.rollbackToken);
     let undoFailed = 0;
     if (tokens.length > 0) {
@@ -1575,9 +1638,22 @@ export default function BulkScanPage() {
     if (resolved.length === 0) return;
 
     setStatus('saving');
-    setLoaderText(keepBoth
+    const dupJob = startSaveJob({
+      kind: 'bulk',
+      title: keepBoth
+        ? `Saving ${resolved.length} record${resolved.length === 1 ? '' : 's'} as copies`
+        : `Updating ${resolved.length} existing record${resolved.length === 1 ? '' : 's'}`,
+    });
+    setSaveJobId(dupJob.id);
+    const dupSay = (text, done = 0, total = 0) => {
+      setLoaderText(text);
+      dupJob.setStep(done, total, text);
+    };
+    dupSay(keepBoth
       ? `Saving ${resolved.length} record${resolved.length === 1 ? '' : 's'} as separate copies...`
       : `Updating ${resolved.length} existing record${resolved.length === 1 ? '' : 's'}...`);
+    // What the job reports if this page has been left by the time it ends.
+    let dupOutcome = { ok: false, message: 'The update did not finish. Check Documents before trying again.' };
 
     try {
       const outcome = await postRecordsInChunks(
@@ -1589,12 +1665,20 @@ export default function BulkScanPage() {
           // arrives with one.
           ...(keepBoth ? { keepBoth: true } : { replaceId: r.existingId }),
         })),
-        (done, total) => setLoaderText(
+        (done, total) => dupSay(
           keepBoth
             ? `Saving ${total} record${total === 1 ? '' : 's'} as separate copies... ${done} of ${total}`
             : `Updating ${total} existing record${total === 1 ? '' : 's'}... ${done} of ${total}`,
+          done,
+          total,
         ),
       );
+      if (outcome.ok) {
+        const n = outcome.results.filter((r) => r.success).length;
+        dupOutcome = { ok: true, message: `${n} record${n === 1 ? '' : 's'} saved.` };
+      } else {
+        dupOutcome = { ok: false, message: outcome.error || 'Some records could not be saved. Check Documents.' };
+      }
 
       if (!outcome.ok && outcome.error) toast.error(outcome.error);
 
@@ -1641,6 +1725,8 @@ export default function BulkScanPage() {
       console.error('[bulk-scan] duplicate resolve threw', err);
       toast.error('Something went wrong updating those records. Check Documents before trying again.');
       setStatus('completed');
+    } finally {
+      endSaveJob(dupJob, dupOutcome);
     }
   };
 
@@ -1839,7 +1925,20 @@ export default function BulkScanPage() {
       )}
 
       {/* STEP 2: Scanning / Processing Loader */}
-      {(status === 'scanning' || status === 'saving') && (
+      {status === 'saving' && (
+        <Card className="glass-card static py-12 flex flex-col items-center justify-center text-center min-h-[320px]">
+          <CardContent className="flex w-full flex-col items-center justify-center">
+            {/* The real bar and the rotating reassurance. `saveJob` is null for
+                a moment between the status flip and the job's first render, so
+                the plain loader text covers that gap. */}
+            {saveJob
+              ? <SavingProgress job={saveJob} title="Saving Records" />
+              : <p className="text-sm text-muted-foreground">{loaderText}</p>}
+          </CardContent>
+        </Card>
+      )}
+
+      {status === 'scanning' && (
         <Card className="glass-card static py-12 flex flex-col items-center justify-center text-center min-h-[320px]">
           <CardContent className="flex flex-col items-center justify-center">
             <div className="relative mb-6">
@@ -1847,16 +1946,14 @@ export default function BulkScanPage() {
               <Sparkles size={20} className="text-accent absolute top-0.5 right-0.5 animate-pulse" />
             </div>
             <h3 className="text-lg font-bold text-foreground mb-2">
-              {status === 'scanning' ? 'Scanning Documents' : 'Saving Records'}
+              Scanning Documents
             </h3>
             <p className="text-sm text-muted-foreground max-w-md">
               {loaderText}
             </p>
-            {status === 'scanning' && (
-              <div className="w-64 mt-6">
-                <Progress value={45} className="h-1.5 animate-pulse" />
-              </div>
-            )}
+            <div className="w-64 mt-6">
+              <Progress value={45} className="h-1.5 animate-pulse" />
+            </div>
           </CardContent>
         </Card>
       )}
@@ -2293,72 +2390,37 @@ export default function BulkScanPage() {
                       )}
                     </div>
 
-                    {/* Grouped Files List.
-                        Each page can be moved to another record, to a record
-                        of its own, or left out of the save. Deleting a whole
-                        record no longer hands its pages to the first record,
-                        so this row is the only way a page changes owner. */}
-                    <div className="mt-2 bg-muted/20 border border-border/40 p-4 rounded-xl flex flex-col gap-2.5">
-                      <span className="text-xs font-bold text-muted-foreground flex items-center gap-1.5">
-                        Associated Pages / Files <Badge variant="secondary" className="px-1.5 py-0 h-4 text-xs">{fileIndices.length}</Badge>
-                      </span>
-
-                      {fileIndices.length === 0 ? (
-                        <p className="text-xs text-faint italic py-1">
-                          No files linked to this record. It will be saved as details only, with no document attached.
-                        </p>
-                      ) : (
-                        <div className="flex flex-col gap-2 mt-1">
-                          {fileIndices.map((fileIdx) => {
-                            const fileMeta = uploadedFiles[fileIdx];
-                            if (!fileMeta) return null;
-                            return (
-                              <div
-                                key={fileIdx}
-                                className="flex items-center gap-2 p-2 bg-card border border-border/20 rounded-lg text-xs"
-                              >
-                                <span className="flex items-center gap-2 font-semibold text-foreground truncate min-w-0 flex-1">
-                                  <FolderDot size={14} className="text-primary/70 flex-shrink-0" />
-                                  <span className="truncate">{fileMeta.fileName}</span>
-                                </span>
-                                <Select
-                                  value=""
-                                  onValueChange={(v) => moveFile(rIdx, fileIdx, v === 'new' ? 'new' : Number(v))}
-                                >
-                                  <SelectTrigger
-                                    aria-label={`Move ${fileMeta.fileName} to another record`}
-                                    className="h-7 w-32 shrink-0 px-2 text-xs text-muted-foreground"
-                                  >
-                                    <SelectValue placeholder="Move to…" />
-                                  </SelectTrigger>
-                                  <SelectContent>
-                                    {fileIndices.length > 1 && <SelectItem value="new">A new record</SelectItem>}
-                                    {proposedRecords.map((other, oIdx) => (
-                                      oIdx === rIdx ? null : (
-                                        <SelectItem key={oIdx} value={String(oIdx)}>
-                                          {other.title || `Record ${oIdx + 1}`}
-                                        </SelectItem>
-                                      )
-                                    ))}
-                                  </SelectContent>
-                                </Select>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon"
-                                  aria-label={`Remove ${fileMeta.fileName} from this record`}
-                                  title="Remove from this record (it will not be saved)"
-                                  onClick={() => moveFile(rIdx, fileIdx, null)}
-                                  className="size-7 shrink-0 text-danger-action hover:bg-destructive/10"
-                                >
-                                  <Trash2 size={13} />
-                                </Button>
-                              </div>
-                            );
-                          })}
+                    {/* The documents this record was made from — just names.
+                        One line per uploaded FILE (a five-page PDF is one line,
+                        "5 pages", never five images). There is no Move / Remove
+                        here: the category and sub-category above already decide
+                        where a record belongs, and the record's own delete
+                        button drops it with its files. */}
+                    {(() => {
+                      const units = fileUnitsOf(fileIndices, uploadedFiles);
+                      if (units.length === 0) {
+                        return (
+                          <p className="mt-2 px-1 text-xs text-faint italic">
+                            No files linked to this record. It will be saved as details only, with no document attached.
+                          </p>
+                        );
+                      }
+                      return (
+                        <div className="mt-2 flex flex-col gap-1 px-1">
+                          {units.map((unit) => (
+                            <p key={unit.key} className="flex items-center gap-2 text-xs text-muted-foreground">
+                              <FolderDot size={14} className="text-primary/70 shrink-0" />
+                              <span className="truncate font-medium text-foreground/80">{unit.label}</span>
+                              {unit.pageCount > 1 && (
+                                <Badge variant="secondary" className="px-1.5 py-0 h-4 text-[10px] shrink-0">
+                                  {unit.pageCount} pages
+                                </Badge>
+                              )}
+                            </p>
+                          ))}
                         </div>
-                      )}
-                    </div>
+                      );
+                    })()}
 
                   </CardContent>
                 </Card>

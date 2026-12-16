@@ -1,5 +1,6 @@
 import jwt from 'jsonwebtoken';
 import { isAllowedAppOrigin } from '@/lib/appUrl';
+import { sanitizeReturnTo } from '@/lib/googleDrive';
 import { isEmailProvider, type EmailProvider } from './types';
 
 /**
@@ -19,6 +20,8 @@ export interface EmailOAuthState {
   /** Workspace the approved files should upload into; null = personal. */
   companyId: string | null;
   origin?: string;
+  /** Page to come back to when it was not Settings (onboarding, billing). */
+  returnTo?: string;
 }
 
 export function signEmailOAuthState(state: EmailOAuthState): string {
@@ -42,6 +45,7 @@ export function verifyEmailOAuthState(raw: string | null | undefined): EmailOAut
       provider: d.provider,
       companyId: typeof d.companyId === 'string' ? d.companyId : null,
       origin: isAllowedAppOrigin(d.origin) ? d.origin : undefined,
+      returnTo: typeof d.returnTo === 'string' ? sanitizeReturnTo(d.returnTo) : undefined,
     };
   } catch {
     return null;

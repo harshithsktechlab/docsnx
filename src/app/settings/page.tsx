@@ -355,7 +355,7 @@ export default function SettingsPage() {
           <TabsTrigger value="account">Account</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="integrations" className="space-y-6">
+        <TabsContent value="integrations" className="space-y-10">
           {/* Personal picks Google Drive or OneDrive; a company follows Personal or has its own. */}
           <StorageCard
             key={workspaceId || 'personal'}

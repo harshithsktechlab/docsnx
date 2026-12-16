@@ -22,7 +22,6 @@ let ops: Op[] = [];
 
 function fakeDrive(name: string, provider: 'google_drive' | 'onedrive', connectionId: string | null) {
   const files = new Map<string, Buffer>();
-  const names = new Map<string, string>();
   let n = 0;
   const backend = {
     provider,
@@ -31,11 +30,8 @@ function fakeDrive(name: string, provider: 'google_drive' | 'onedrive', connecti
       ops.push({ drive: name, op: 'upload', args: [a.name, a.existingId ?? null] });
       const id = a.existingId ?? `${name}-file-${++n}`;
       files.set(id, Buffer.isBuffer(a.body) ? a.body : Buffer.from(a.body));
-      names.set(id, a.name);
       return { id };
     }),
-    findByName: vi.fn(async (_folderId: string, name: string) =>
-      [...names].filter(([id, n2]) => n2 === name && files.has(id)).map(([id]) => ({ id }))),
     download: vi.fn(async (id: string) => {
       ops.push({ drive: name, op: 'download', args: [id] });
       const f = files.get(id);
@@ -276,30 +272,19 @@ describe('record stores', () => {
     expect(Object.keys(store.records).sort()).toEqual(['r1', 'r2', 'r3']);
   });
 
-  it('switching BACK reuses the store file still on that drive instead of adding a second one', async () => {
+  it('switching BACK writes a new store file and leaves the old one where it is', async () => {
     await put('r1');
     const original = pointer!.driveFileId;
     active = 'onedrive';
     await put('r2');
     active = 'google';
     await put('r3');
-    // Same file, overwritten with the current content — not a same-named twin.
-    expect(GOOGLE.backend.upload).toHaveBeenLastCalledWith(expect.objectContaining({ existingId: original }));
-    expect(pointer!.driveFileId).toBe(original);
-    expect(GOOGLE.files.size).toBe(1);
-  });
-
-  it('still creates a fresh file when the lookup finds nothing or fails', async () => {
-    await put('r1');
-    active = 'onedrive';
-    await put('r2');
-    expect(ONEDRIVE.backend.findByName).toHaveBeenCalledTimes(1);
-    expect(ONEDRIVE.backend.upload).toHaveBeenCalledWith(expect.objectContaining({ existingId: null }));
-
-    active = 'google';
-    GOOGLE.backend.findByName.mockRejectedValueOnce(new Error('boom'));
-    await put('r3');
+    // A move always copies: the earlier store file is not reused, not touched, not moved.
     expect(GOOGLE.backend.upload).toHaveBeenLastCalledWith(expect.objectContaining({ existingId: null }));
+    expect(pointer!.driveFileId).not.toBe(original);
     expect(isLegacyGoogleRef(pointer!.driveFileId)).toBe(true);
+    expect(GOOGLE.files.has(original)).toBe(true);
+    expect(GOOGLE.backend.move).not.toHaveBeenCalled();
+    expect(GOOGLE.backend.remove).not.toHaveBeenCalled();
   });
 });

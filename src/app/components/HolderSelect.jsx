@@ -24,17 +24,18 @@
  * added as a member, and the only way out was to abandon the half-filled
  * upload, walk to the Members screen, and start the document again.
  *
- * So the picker carries the way out. "+" opens the Members screen's add dialog
- * in a NEW TAB — deliberately not a navigation and deliberately not an
- * embedded quick-add form:
+ * So the picker carries the way out. "+" opens the Add User dialog right over
+ * the form, in the same window:
  *
- *   • a new tab because this form is never unmounted, so the attached file, the
- *     scan results and every typed field are still there when the user gets
- *     back. A same-tab navigation loses the file, and a File cannot be stashed
- *     and restored.
- *   • the real dialog rather than a cut-down copy because adding a member means
- *     an invite and a permission matrix, and a second, simpler,
- *     subtly-different add form is how those two drift apart.
+ *   • the form underneath is never unmounted, so the attached file, the scan
+ *     results and every typed field are exactly as they were when the dialog
+ *     closes. (Navigating away would lose the file — a File cannot be stashed
+ *     and restored — which is why this once opened a second browser tab.)
+ *   • the dialog is the Users screen's own (`AddMemberDialog`), not a cut-down
+ *     copy: adding a member means an invite and a permission matrix, and a
+ *     second, simpler, subtly-different add form is how those two drift apart.
+ *   • once the member exists this picker selects them, and every other picker
+ *     on the page gets them in its list.
  *
  * Admins only: `POST /api/users` is TENANT_ADMIN-gated, so for anyone else the
  * button is a promise the server would refuse. `canAddMembers` comes from
@@ -59,6 +60,7 @@ import {
   Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
 import { useParams } from 'next/navigation';
+import AddMemberDialog from '@/app/components/AddMemberDialog';
 import { useMembers } from '@/hooks/useMembers';
 import { apiCall } from '@/lib/net/apiRequest';
 import { findMember, indexMembers } from '@/lib/records/holderMatch';
@@ -177,7 +179,7 @@ export default function HolderSelect({
    */
   onNeedsChoiceChange,
 }) {
-  const { members, canAddMembers } = useMembers();
+  const { members, canAddMembers, refresh } = useMembers();
   const [pickerOpen, setPickerOpen] = useState(false);
   /**
    * ── "BELONGS TO" MEANS SOMETHING ELSE IN A COMPANY ───────────────────────
@@ -206,7 +208,7 @@ export default function HolderSelect({
   /**
    * The inline rename. `null` when not editing, else the draft name.
    *
-   * Inline for the same reason "+" opens a new tab rather than navigating: this
+   * Inline for the same reason "+" opens a dialog rather than navigating: this
    * form is never unmounted, and the attached file and scan results must still
    * be here when the name is fixed. The name typed at sign-up is often not the
    * one on the documents ("Acme" vs "Acme Pvt Ltd"), and before this there was
@@ -298,20 +300,17 @@ export default function HolderSelect({
     onNeedsChoiceChangeRef.current?.(needsChoice);
   }, [needsChoice]);
 
-  const openAddMember = () => {
-    const params = new URLSearchParams({ add: '1', close: '1' });
-    if (suggestedName) params.set('name', suggestedName);
-    // In a company, ITS Members screen: that is what adds the person to this
-    // company rather than to the household.
-    const path = companyId ? `/business/${companyId}/users` : '/users';
-    // window.open, not <a target="_blank">: the Members tab closes ITSELF once
-    // the member is added, and window.close() is only reliable for a window
-    // that a script opened. Called straight from the click, so it counts as a
-    // user gesture and is not treated as a pop-up.
-    const opened = window.open(`${path}?${params.toString()}`, '_blank');
-    // Blocked anyway? Then a same-tab navigation, which costs this form but
-    // does not strand the user with a button that does nothing.
-    if (!opened) window.location.assign(`${path}?${params.toString()}`);
+  const [addOpen, setAddOpen] = useState(false);
+
+  /**
+   * The member was just created from the dialog. Put them in every picker's
+   * list, then — only if this picker is still untouched — choose them: the
+   * admin clicked "+" on THIS picker precisely to file the record under them.
+   * A choice already made is never overwritten.
+   */
+  const handleMemberCreated = async (user) => {
+    await refresh();
+    if (user?.id && untouched) onChangeRef.current(multiple ? [user.id] : user.id);
   };
 
   const startRename = (name) => {
@@ -352,6 +351,7 @@ export default function HolderSelect({
   };
 
   const addMemberButton = canAddMembers && (
+    <>
     <Button
       // type="button" is load-bearing: this control sits inside <form>s
       // whose submit handler saves the record, and a bare <button>
@@ -360,13 +360,26 @@ export default function HolderSelect({
       variant="outline"
       size="icon"
       className="h-10 w-10 shrink-0"
-      onClick={openAddMember}
+      onClick={() => setAddOpen(true)}
       disabled={disabled}
       aria-label="Add a user"
       title="Add a user"
     >
       <Plus size={16} />
     </Button>
+    {/* Mounted only while open: the Power Scan grid renders one picker per
+        row, and a dialog (with its permission matrix) per row is waste. */}
+    {addOpen && (
+      <AddMemberDialog
+        open
+        onOpenChange={setAddOpen}
+        companyId={companyId || null}
+        workspaceName={companyName || null}
+        initialName={suggestedName}
+        onCreated={handleMemberCreated}
+      />
+    )}
+    </>
   );
 
   if (companyId && multiple) {
@@ -594,12 +607,15 @@ export default function HolderSelect({
                 >
                   Use as company name
                 </Button>
-                <Button
-                  type="button" variant="link" className="h-auto p-0 text-xs font-medium"
-                  onClick={openAddMember}
-                >
-                  Add as user
-                </Button>
+                {/* Gated like the "+": the dialog is mounted by `addMemberButton`. */}
+                {canAddMembers && (
+                  <Button
+                    type="button" variant="link" className="h-auto p-0 text-xs font-medium"
+                    onClick={() => setAddOpen(true)}
+                  >
+                    Add as user
+                  </Button>
+                )}
               </span>
             ) : null}
           </div>

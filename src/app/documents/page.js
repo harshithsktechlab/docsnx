@@ -78,6 +78,8 @@ import {
 } from '@/lib/records/uploadTypes';
 import { prepareUploadFile } from '@/lib/records/fileSnapshot';
 import { postUpload, uploadErrorMessage } from '@/lib/records/uploadRequest';
+import SavingProgress, { useInlineProgressFor } from '@/components/SavingProgress';
+import { startSaveJob, useSaveJob } from '@/lib/saveProgress';
 import PageContainer from '@/app/components/PageContainer';
 import MultiPageCapture from '@/app/components/MultiPageCapture';
 import { stashPendingFiles, takePendingFiles, takePendingHint, pendingFileCount, onPendingFiles } from '@/lib/pendingUpload';
@@ -102,7 +104,18 @@ import { toastApiError } from '@/lib/net/toastApiError';
  * scrolling box is laid out in its overflow area and scrolls off the top with
  * it, so there the overlay is `fixed` and stays put over the dialog.
  */
-function ProcessingOverlay({ title, message, position = 'absolute inset-0 z-20 rounded-xl' }) {
+function ProcessingOverlay({ title, message, job = null, position = 'absolute inset-0 z-20 rounded-xl' }) {
+  // A tracked save shows the real bar and the rotating reassurance; the plain
+  // spinner-and-sentence remains for anything without a job.
+  if (job) {
+    return (
+      <div className={`${position} bg-background/80 backdrop-blur-sm flex flex-col items-center justify-center p-6`}>
+        <div className="sticky top-24 flex w-full justify-center">
+          <SavingProgress job={job} variant="overlay" title={title} />
+        </div>
+      </div>
+    );
+  }
   return (
     <div className={`${position} bg-background/80 backdrop-blur-sm flex flex-col items-center justify-center p-6`}>
       {/* Sticky, because the add form is taller than a phone screen and Save
@@ -340,6 +353,21 @@ export default function DocumentsPage() {
   /** The OCR picked the holder, so the field says so rather than looking chosen. */
   const [holderFromScan, setHolderFromScan] = useState(false);
   const [uploading, setUploading] = useState(false);
+  /**
+   * The save's progress lives in a module-level store (src/lib/saveProgress.ts),
+   * not in this page's state: leaving the page does not stop the upload, so the
+   * progress has to outlive it. `mountedRef` says whether the person is still
+   * here to be told by the form itself.
+   */
+  const [saveJobId, setSaveJobId] = useState(null);
+  const saveJob = useSaveJob(saveJobId);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  // This page draws its own bar while uploading; the floating card sits out.
+  useInlineProgressFor('single', saveJob?.state === 'running');
   /**
    * How much of the file has gone out, or -1 before the first progress event.
    *
@@ -892,6 +920,8 @@ export default function DocumentsPage() {
       pendingCategoryId: pendingAutofill?.categoryId ?? '',
       specSettled,
     });
+    // TEMP [autofill-debug]
+    if (pendingAutofill) console.log('[autofill-debug] pending effect decision', decision, { specSettled, fieldCount: uploadFields.fields.length, job: pendingAutofill });
     if (decision === 'wait') return;
 
     const job = pendingAutofill;
@@ -1093,6 +1123,8 @@ export default function DocumentsPage() {
       // Named after the sub-category it was filed under and the person it
       // belongs to (the route builds it); only the classifier's own name when
       // it could not place the document.
+      // TEMP [autofill-debug]
+      console.log('[autofill-debug] /api/documents/autofill answered', { kind: outcome.kind, fields: outcome.fields, holder: outcome.holderName, json });
       scanHolderRef.current = outcome.holderName || '';
       scanDetailRef.current = json.titleDetail || '';
       applyAutoTitle(outcome.title);
@@ -1442,6 +1474,18 @@ export default function DocumentsPage() {
 
     setUploading(true);
     setFormError('');
+    const job = startSaveJob({ kind: 'single', title: name || 'Your document' });
+    setSaveJobId(job.id);
+    // Still here: the form shows the outcome itself (toast / inline error), so
+    // the job is dropped. Gone: the job IS the outcome, left for the floating
+    // card to report.
+    let jobSettled = false;
+    const settleJob = (ok, message) => {
+      jobSettled = true;
+      if (mountedRef.current) job.discard();
+      else if (ok) job.succeed({ summary: message || '' });
+      else job.fail(message || 'Upload failed');
+    };
 
     const formData = new FormData();
     // `files` is the plural field the route reads — it stays the shared write
@@ -1498,13 +1542,16 @@ export default function DocumentsPage() {
        * survives to the branches that need it.
        */
       const outcome = await postUpload(scoped('/api/documents'), formData, {
-        onUploadProgress: (percent) => setUploadPercent(percent),
+        onUploadProgress: (percent) => { setUploadPercent(percent); job.setPercent(percent); },
+        onUploadComplete: () => job.setWaiting(),
       });
 
       // The transport itself failed — no response at all, or one that was not
       // JSON. `uploadErrorMessage` names which of the four it was.
       if (!outcome.ok && (outcome.kind !== 'http' || !outcome.json)) {
-        setFormError(uploadErrorMessage(outcome, 'document'));
+        const message = uploadErrorMessage(outcome, 'document');
+        setFormError(message);
+        settleJob(false, message);
         return;
       }
 
@@ -1524,6 +1571,9 @@ export default function DocumentsPage() {
         setDuplicateDoc({ ...json, existingTitle: json.existingTitle || name });
         setShowDuplicateModal(true);
         awaitingAnswer = true;
+        // A question for the person, not an outcome: nothing to report.
+        job.discard();
+        jobSettled = true;
         return;
       }
 
@@ -1542,6 +1592,8 @@ export default function DocumentsPage() {
           });
           setShowDuplicateModal(true);
           awaitingAnswer = true;
+          job.discard();
+          jobSettled = true;
           return;
         }
 
@@ -1552,6 +1604,7 @@ export default function DocumentsPage() {
             ? `Saved as “${json.document?.title || name}”`
             : answer === 'replace' ? 'Document replaced' : 'Document uploaded',
         );
+        settleJob(true, 'Your document is in the vault.');
         settleEmailUpload(file);
         closeAddForm();
         fetchDocuments();
@@ -1560,6 +1613,7 @@ export default function DocumentsPage() {
         // rendered its messages from the same spec these inputs came from.
         if (json.fieldErrors) uploadFields.showErrors(json.fieldErrors);
         setFormError(json.error || 'Upload failed');
+        settleJob(false, json.error || 'Upload failed');
       }
     } catch (err) {
       // Anything left is a bug in this handler rather than a transport failure
@@ -1567,7 +1621,11 @@ export default function DocumentsPage() {
       // discarded `err` here used to be.
       console.error('[documents] upload handler threw', err);
       setFormError('Something went wrong saving this document. Please try again.');
+      settleJob(false, 'Something went wrong saving this document.');
     } finally {
+      // Any path above that did not settle (e.g. a storage-error toast) ends
+      // the job here, so a bar can never be left running.
+      if (!jobSettled) settleJob(false, 'The save did not finish.');
       setUploading(false);
       setUploadPercent(-1);
       if (!awaitingAnswer) {
@@ -1756,19 +1814,35 @@ export default function DocumentsPage() {
         // 330s ceiling an upload needs — a phone photo on mobile data outruns the
         // 45s a JSON request gets — and the uploading/waiting boundary that
         // separates "nothing was sent, retry" from "this may already have saved".
-        const upload = await postUpload(scoped('/api/documents'), uploadFormData);
+        const editJob = startSaveJob({ kind: 'single', title: title || 'Your document' });
+        setSaveJobId(editJob.id);
+        // Same rule as the add form: still here → the dialog reports it, so the
+        // job is dropped; gone → the job is the report.
+        const endEditJob = (ok, message) => {
+          if (mountedRef.current) editJob.discard();
+          else if (ok) editJob.succeed({ summary: message });
+          else editJob.fail(message);
+        };
+        const upload = await postUpload(scoped('/api/documents'), uploadFormData, {
+          onUploadProgress: (percent) => editJob.setPercent(percent),
+          onUploadComplete: () => editJob.setWaiting(),
+        });
         if (!upload.ok && (upload.kind !== 'http' || !upload.json)) {
-          setEditError(uploadErrorMessage(upload, 'document'));
+          const message = uploadErrorMessage(upload, 'document');
+          setEditError(message);
+          endEditJob(false, message);
           return;
         }
         const res = { ok: upload.ok, status: upload.status };
         const uploadJson = upload.json;
         if (uploadJson.success) {
           toast.success('Document updated');
+          endEditJob(true, 'The new file is in the vault.');
           setEditingDoc(null);
           fetchDocuments();
           return;
         }
+        endEditJob(false, uploadJson.error || 'File upload failed');
         showServerErrors({ ...uploadJson, error: uploadJson.error || 'File upload failed' });
         setEditSaving(false);
         return;
@@ -2449,7 +2523,8 @@ export default function DocumentsPage() {
         <Card ref={addFormRef} className="relative scroll-mt-20 border-border/50 bg-card backdrop-blur shadow-glass p-6 md:p-8 animate-scale-in">
           {uploading && (
             <ProcessingOverlay
-              title="Processing your document"
+              title="Saving your document"
+              job={saveJob}
               message={
                 uploadPercent >= 0 && uploadPercent < 100
                   ? `Uploading — ${uploadPercent}%`
@@ -3222,7 +3297,8 @@ export default function DocumentsPage() {
             {editSaving && editFile && (
               <ProcessingOverlay
                 position="fixed inset-0 z-50 rounded-xl"
-                title="Processing your document"
+                job={saveJob}
+                title="Saving your document"
                 message="Uploading the replacement file and saving it securely — this can take a few moments."
               />
             )}

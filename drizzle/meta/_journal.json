@@ -778,6 +778,34 @@
       "when": 1788144123000,
       "tag": "0110_storage_migration_scope",
       "breakpoints": true
+    },
+    {
+      "idx": 111,
+      "version": "7",
+      "when": 1788230523000,
+      "tag": "0111_migration_limit",
+      "breakpoints": true
+    },
+    {
+      "idx": 112,
+      "version": "7",
+      "when": 1788316923000,
+      "tag": "0112_old_drive_cleanup",
+      "breakpoints": true
+    },
+    {
+      "idx": 113,
+      "version": "7",
+      "when": 1788403323000,
+      "tag": "0113_replaced_connections",
+      "breakpoints": true
+    },
+    {
+      "idx": 114,
+      "version": "7",
+      "when": 1788489723000,
+      "tag": "0114_cleanup_source_key_length",
+      "breakpoints": true
     }
   ]
 }

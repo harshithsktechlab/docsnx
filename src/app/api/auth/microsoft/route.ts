@@ -26,6 +26,8 @@ function backTo(req: Request, returnTo: string, status: string) {
  *   ?returnTo=   allow-listed internal path
  *   ?companyId=  connect for this company's OWN drive; omit for Personal
  *   ?activate=0  reconnect without making it the drive new files go to
+ *   ?replace=1   "switch account": the account signed in next replaces this workspace's
+ *                current OneDrive account, and the files are moved to it
  *
  * Connecting binds a grant for the whole workspace, so — like Google — it is the
  * tenant admin's. The state is signed, short-lived and carries everything the
@@ -61,6 +63,7 @@ export async function GET(req: Request) {
         provider: 'onedrive',
         companyId: companyId || null,
         activate: searchParams.get('activate') !== '0',
+        replace: searchParams.get('replace') === '1',
       }),
     ),
   );

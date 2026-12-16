@@ -368,6 +368,7 @@ Your tasks are:
 1. GROUP THE FILES INTO LOGICAL RECORDS.
    - For standalone single-page identity documents (such as PAN cards, Aadhaar cards, driving licenses), each file MUST be its own separate record. Even if there are 10 PAN cards in the batch, you must output 10 separate records (one for each file index). Do NOT group them together.
    - For multi-page documents (passports, medical reports, utility bills, insurance policies, bank statements, agreements), all pages belonging to the same document must be grouped into a single record by listing all of their file indices in "fileIndices".
+   - Pages of ONE uploaded PDF are listed as consecutive indices with the same source name and "page N of M". ONE uploaded PDF is ALWAYS exactly ONE record, whatever its pages contain: a 5-page medical report, or a PDF whose pages look like different reports or sections, is still a single document. NEVER split the pages of one PDF across several records.
    - Every uploaded file must be assigned to exactly one record. Do not drop or miss any file.
 
 2. FILE EACH RECORD AGAINST THE MASTER TAXONOMY BELOW.
@@ -425,7 +426,7 @@ Return only the raw JSON. Do not wrap in markdown code blocks.`;
         }
       }
 
-      const fileListText = `Uploaded files in order:\n` + files.map((f, i) => `Index ${i}: filename="${f.fileName}", mimeType="${f.mimeType}", contentType="${f.extractedText ? 'text' : 'image'}"`).join('\n');
+      const fileListText = `Uploaded files in order:\n` + files.map((f, i) => `Index ${i}: filename="${f.fileName}"${f.originalName && f.totalPages > 1 ? `, source="${f.originalName}", page ${f.pageNumber} of ${f.totalPages}` : ''}, mimeType="${f.mimeType}", contentType="${f.extractedText ? 'text' : 'image'}"`).join('\n');
       contents.push(fileListText);
 
       const res = await generateContent(clientInfo, contents);

@@ -1,15 +1,19 @@
 import { and, eq, isNotNull, ne } from 'drizzle-orm';
 import { withTenant } from '../db';
-import { storageConnections, tenants } from '@/db/schema';
+import { emailConnections, storageConnections, tenants } from '@/db/schema';
 import { ACTIONS, auditSentence, writeAudit } from '../audit';
 import { revokeDriveTokens } from '../googleDrive';
+import { hasOpenCleanup, markCleanupUnavailable } from './cleanup';
 import { flushTenant } from '../vault/storeCache';
 import {
   activateProvider,
+  driveKeyOfRow,
   findConnection,
+  getConnectionById,
   followPersonal,
   getWriteTarget,
 } from './connections';
+import { countFileRefsOn } from './refScan';
 import { countHeldBy } from './status';
 import { STORAGE_PROVIDER_LABEL, type StorageProvider } from './types';
 
@@ -142,6 +146,30 @@ export async function setDriveEnabled(
   return { ok: true };
 }
 
+async function gmailMailboxes(tenantId: string): Promise<Array<{ email: string | null }>> {
+  return withTenant(tenantId, (tx) =>
+    tx.select({ email: emailConnections.accountEmail }).from(emailConnections).where(and(
+      eq(emailConnections.tenantId, tenantId),
+      eq(emailConnections.provider, 'gmail'),
+    )),
+  );
+}
+
+/**
+ * For disconnecting a Gmail mailbox (its row already deleted): is that Google
+ * account still behind a drive or another mailbox here?
+ */
+export async function gmailAccountStillInUse(tenantId: string, accountEmail: string): Promise<boolean> {
+  const [tenant] = await withTenant(tenantId, (tx) =>
+    tx.select({ tokens: tenants.googleDriveTokens, email: tenants.googleAccountEmail })
+      .from(tenants).where(eq(tenants.id, tenantId)),
+  );
+  return sharesGoogleAccount(
+    { id: tenantId, googleDriveTokens: tenant?.tokens, googleAccountEmail: tenant?.email },
+    { legacy: false, connectionId: null, accountEmail },
+  );
+}
+
 /**
  * Whether another stored Google grant could belong to the SAME Google account as
  * the one being disconnected.
@@ -169,6 +197,8 @@ export async function sharesGoogleAccount(
     )),
   );
   for (const r of rows) others.push(r.email ?? null);
+  // A connected Gmail mailbox stands on the same Google approval.
+  for (const r of await gmailMailboxes(tenant.id)) others.push(r.email ?? null);
   if (others.length === 0) return false;
 
   const mine = disconnecting.accountEmail?.trim().toLowerCase() || null;
@@ -197,22 +227,50 @@ export async function disconnectDrive(
   provider: StorageProvider,
   confirm: boolean,
   req: Request,
+  /** An account the admin switched away from has a row of its own; address it by id. */
+  opts?: { connectionId?: string },
 ): Promise<ManageResult> {
-  const legacy = !companyId && provider === 'google_drive';
-  const row = legacy ? null : await findConnection(tenant.id, companyId, provider);
+  const byId = Boolean(opts?.connectionId);
+  const legacy = !byId && !companyId && provider === 'google_drive';
+  const row = legacy
+    ? null
+    : byId
+      ? await getConnectionById(tenant.id, opts!.connectionId!)
+      : await findConnection(tenant.id, companyId, provider);
 
   if (legacy ? !tenant.googleDriveTokens : !row) {
     return { ok: false, code: 'NOT_FOUND', message: `${label[provider]} is not connected.` };
   }
 
   const holds = await countHeldBy(tenant.id, legacy ? null : row!.id);
-  const holdsAnything = holds.documents + holds.stores > 0;
+  // The counts above miss pages and photos that a partial move left behind.
+  const refs = holds.documents + holds.stores > 0
+    ? { files: 0, unreadable: 0 }
+    : await countFileRefsOn(tenant.id, legacy ? null : row!.id, actor.id);
+  const holdsAnything = holds.documents + holds.stores + refs.files + refs.unreadable > 0;
   if (holdsAnything && !confirm) {
+    const on = `on this ${label[provider]}`;
     return {
       ok: false,
       code: 'HAS_FILES',
       holds,
-      message: `${holds.documents} document(s) and ${holds.stores} record store(s) are on this ${label[provider]}. They will stop opening in DocsNX until it is reconnected.`,
+      message: holds.documents + holds.stores > 0
+        ? `${holds.documents} document(s) and ${holds.stores} record store(s) are ${on}. They will stop opening in DocsNX until it is reconnected.`
+        : refs.files > 0
+          ? `${refs.files} file(s) of your records are still ${on}. They will stop opening in DocsNX until it is reconnected.`
+          : `DocsNX could not check whether files are still ${on}. Any that are will stop opening until it is reconnected.`,
+    };
+  }
+
+  // Files a move left on this drive that the admin can still choose to delete: they can
+  // only be deleted while it is connected, so say so before it goes.
+  const sourceKey = legacy ? 'null:google_drive' : driveKeyOfRow(row!);
+  if (!confirm && await hasOpenCleanup(tenant.id, sourceKey)) {
+    return {
+      ok: false,
+      code: 'HAS_FILES',
+      holds,
+      message: `The copies of your files that were left in this ${label[provider]} when you switched drives can still be deleted from DocsNX. After disconnecting you will have to delete them in ${label[provider]} yourself.`,
     };
   }
 
@@ -284,6 +342,9 @@ export async function disconnectDrive(
       entityId: legacy ? tenant.id : row!.id,
     }, tx);
   });
+
+  await markCleanupUnavailable(tenant.id, sourceKey, `${label[provider]} was disconnected, so DocsNX can no longer delete from it.`)
+    .catch((error) => console.error('[storage-cleanup] could not close the cleanup:', error));
 
   return { ok: true, revoked };
 }

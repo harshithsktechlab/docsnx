@@ -18,6 +18,9 @@ import { formatDate } from '@/lib/dateHelper';
 import { toast } from 'sonner';
 import UnifiedCheckoutModal from './UnifiedCheckoutModal';
 import PageContainer from '@/app/components/PageContainer';
+import ConnectDialog, { fetchConnectOptions } from '@/app/components/ConnectDialog';
+import { offerFor } from '@/lib/connect/offer';
+import { RETURN_MESSAGES } from '@/lib/emailSync/returnMessages';
 import { apiCall } from '@/lib/net/apiRequest';
 import { resolveCurrentPlan } from './currentPlan';
 import WorkspaceTabs from '@/app/components/WorkspaceTabs';
@@ -47,6 +50,7 @@ export default function BillingPage() {
   const [loadingPayments, setLoadingPayments] = useState(false);
   const [processingPlanId, setProcessingPlanId] = useState(null);
   const [showDrivePrompt, setShowDrivePrompt] = useState(false);
+  const [showConnect, setShowConnect] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [selectedPlanForCheckout, setSelectedPlanForCheckout] = useState(null);
   // Code carried over from the signup form, pre-applied on the checkout that
@@ -189,8 +193,15 @@ export default function BillingPage() {
    */
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    // Gmail may have been approved in the same step.
+    const mail = RETURN_MESSAGES[params.get('email_sync')];
+    if (mail) toast[mail[0]](mail[1], { id: 'billing-mail' });
+    params.delete('email_sync');
     const result = connectResult(params.get('google'));
-    if (!result) return;
+    if (!result) {
+      if (mail) router.replace(params.toString() ? `/billing?${params}` : '/billing');
+      return;
+    }
     if (result.ok) toast.success(result.message, { id: 'billing-drive' });
     else toast.error(result.detail, { id: 'billing-drive', duration: 10000 });
     params.delete('google');
@@ -1271,8 +1282,14 @@ export default function BillingPage() {
             </Button>
             <Button
               type="button"
-              onClick={() => {
-                window.location.href = '/api/auth/google?returnTo=/billing';
+              onClick={async () => {
+                const options = await fetchConnectOptions(null);
+                if (offerFor('storage', options?.google).mail) {
+                  setShowDrivePrompt(false);
+                  setShowConnect(true);
+                } else {
+                  window.location.href = '/api/auth/google?returnTo=/billing';
+                }
               }}
               className="bg-blue-600 hover:bg-blue-700 text-white font-bold"
             >
@@ -1281,6 +1298,10 @@ export default function BillingPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {showConnect && (
+        <ConnectDialog vendor="google" returnTo="/billing" onClose={() => setShowConnect(false)} />
+      )}
       
       {/*
         The account has two halves now. A former household has no company yet

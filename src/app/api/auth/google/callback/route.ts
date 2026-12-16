@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
-import { db, withTenant } from '@/lib/db';
-import { tenants, users } from '@/db/schema';
+import { db } from '@/lib/db';
+import { users } from '@/db/schema';
 import { getUserFromRequest } from '@/lib/auth';
 import { getAppBaseUrl } from '@/lib/appUrl';
 import {
@@ -8,13 +8,13 @@ import {
   getGoogleOAuthClient,
   hasDriveFileScope,
   sanitizeReturnTo,
-  serializeDriveTokens,
   verifyOAuthState,
 } from '@/lib/googleDrive';
 import { eq } from 'drizzle-orm';
-import { writeAudit, ACTIONS, auditSentence } from '@/lib/audit';
-import { activateProvider, companyOfTenant, getWriteTarget, saveConnection } from '@/lib/storageDrives/connections';
-import { ensureMigration } from '@/lib/storageDrives/migrationJob';
+import { companyOfTenant } from '@/lib/storageDrives/connections';
+import { saveGoogleDriveGrant } from '@/lib/storageDrives/grant';
+import { finishCombinedConnect } from '@/lib/connect/finish';
+import { verifyCombinedState } from '@/lib/connect/state';
 import { verifyStorageOAuthState } from '@/lib/storageDrives/oauthState';
 
 export const dynamic = 'force-dynamic';
@@ -49,6 +49,9 @@ function backTo(req: Request, returnTo: string, status: string, origin?: string)
  */
 export async function GET(req: Request) {
   const rawState = new URL(req.url).searchParams.get('state');
+  // Drive and Gmail approved in one step.
+  const combined = verifyCombinedState(rawState);
+  if (combined?.vendor === 'google') return finishCombinedConnect(req, combined);
   const originalState = verifyOAuthState(rawState);
   // A company's own drive, or a reconnect that must not move new files, arrives
   // with the extended state. Same fields plus the workspace and `activate`.
@@ -115,90 +118,21 @@ export async function GET(req: Request) {
     // wrong one. Best-effort: a failure here must not void a working grant.
     const accountEmail = await fetchGoogleAccountEmail(oauth2Client);
 
-    // ── A COMPANY'S OWN GOOGLE DRIVE ──────────────────────────────────────
-    // Lives in `storage_connections`; the tenant row stays the Personal grant.
-    if (extendedState?.companyId) {
-      if (!(await companyOfTenant(initiator.tenantId, extendedState.companyId))) return back('forbidden');
-      const connection = await saveConnection(initiator.tenantId, extendedState.companyId, 'google_drive', {
-        sealedTokens: serializeDriveTokens(tokens) ?? '',
-        accountEmail,
-      });
-      if (extendedState.activate) {
-        const before = await getWriteTarget(initiator.tenantId, extendedState.companyId);
-        await activateProvider(initiator.tenantId, extendedState.companyId, 'google_drive');
-        await ensureMigration({
-          tenantId: initiator.tenantId, actor: initiator, req,
-          leave: { provider: before.provider, companyId: before.scopeCompanyId },
-          workspace: extendedState.companyId,
-        });
-      }
-      await withTenant(initiator.tenantId, async (tx) => {
-        await writeAudit({
-          tenantId: initiator.tenantId,
-          userId: initiator.id,
-          companyId: extendedState.companyId,
-          action: ACTIONS.google_drive.connect,
-          details: auditSentence('connect', {
-            kind: 'Google Drive',
-            name: accountEmail || 'an unnamed Google account',
-            note: tokens?.refresh_token ? null : 'without a refresh token, so it will need reconnecting',
-          }),
-          req,
-          entityType: 'storage_connections',
-          entityId: connection.id,
-        }, tx);
-      });
-      return back('connected');
+    if (extendedState?.companyId && !(await companyOfTenant(initiator.tenantId, extendedState.companyId))) {
+      return back('forbidden');
     }
 
-    // Personal. Re-granting the drive the workspace already writes to changes
-    // nothing about where files go; connecting Google AFTER choosing OneDrive is
-    // an explicit "use Google again" unless the flow said not to switch.
-    const switchToGoogle = extendedState ? extendedState.activate : true;
-    const personalBefore = await getWriteTarget(initiator.tenantId, null);
-
-    await withTenant(initiator.tenantId, async (tx) => {
-      await tx
-        .update(tenants)
-        .set({
-          googleDriveTokens: serializeDriveTokens(tokens), // encrypted at rest
-          googleDriveEnabled: true,
-          googleAccountEmail: accountEmail,
-          // A reconnect may land on a different Google account, where the old
-          // folder and file ids mean nothing. Clear them so the next sync
-          // rediscovers or recreates the folder instead of writing into a 404.
-          googleDriveFolderId: null,
-          googleDriveFileIds: null,
-          ...(switchToGoogle ? { personalStorageProvider: 'google_drive' } : {}),
-          updatedAt: new Date(),
-        })
-        .where(eq(tenants.id, initiator.tenantId));
-
-      await writeAudit({
-        tenantId: initiator.tenantId,
-        userId: initiator.id,
-        action: ACTIONS.google_drive.connect,
-        // Never log the tokens themselves — only that a grant was stored.
-        details: auditSentence('connect', {
-          kind: 'Google Drive',
-          name: accountEmail || 'an unnamed Google account',
-          note: tokens?.refresh_token ? null : 'without a refresh token, so it will need reconnecting',
-        }),
-        req,
-        entityType: 'tenants',
-        entityId: initiator.tenantId,
-      }, tx);
+    const outcome = await saveGoogleDriveGrant({
+      req,
+      initiator,
+      companyId: extendedState?.companyId ?? null,
+      tokens,
+      accountEmail,
+      activate: extendedState ? extendedState.activate : true,
+      replace: extendedState?.replace ?? false,
     });
 
-    if (switchToGoogle) {
-      await ensureMigration({
-        tenantId: initiator.tenantId, actor: initiator, req,
-        leave: { provider: personalBefore.provider, companyId: personalBefore.scopeCompanyId },
-        workspace: null,
-      });
-    }
-
-    return back('connected');
+    return back(outcome);
   } catch (error) {
     console.error('Google OAuth callback error:', error);
     return back('error');

@@ -15,6 +15,10 @@ import {
   SCAN_FILES_CEILING,
   SCAN_PAGES_CEILING,
 } from '@/lib/records/uploadTypes';
+import {
+  DEFAULT_FREE_MIGRATION_GB, FREE_MIGRATION_GB_CEILING,
+  DEFAULT_OLD_DRIVE_REMINDER_DAYS, OLD_DRIVE_REMINDER_DAYS_CEILING,
+} from '@/lib/storageDrives/limits';
 import { serverError } from '@/lib/routeError';
 
 export async function GET(req: Request) {
@@ -27,10 +31,18 @@ export async function GET(req: Request) {
       maxScanFiles: systemConfigs.maxScanFiles,
       maxScanPages: systemConfigs.maxScanPages,
       maxScanBytes: systemConfigs.maxScanBytes,
+      maxMigrationGb: systemConfigs.maxMigrationGb,
+      oldDriveReminderDays: systemConfigs.oldDriveReminderDays,
     }).from(systemConfigs).limit(1);
 
     return NextResponse.json({
       success: true,
+      maxMigrationGb: config?.maxMigrationGb ?? null,
+      defaultMigrationGb: DEFAULT_FREE_MIGRATION_GB,
+      migrationCeilingGb: FREE_MIGRATION_GB_CEILING,
+      oldDriveReminderDays: config?.oldDriveReminderDays ?? null,
+      defaultOldDriveReminderDays: DEFAULT_OLD_DRIVE_REMINDER_DAYS,
+      oldDriveReminderDaysCeiling: OLD_DRIVE_REMINDER_DAYS_CEILING,
       maxUploadBytes: config?.maxUploadBytes ?? null,
       defaultMaxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES,
       ceilingBytes: UPLOAD_LIMIT_CEILING_BYTES,
@@ -93,6 +105,32 @@ export async function PUT(req: Request) {
       scanUpdate[f.key] = v;
     }
 
+    // Free drive-to-drive migration per account: absent leaves it, null resets.
+    const migrationUpdate: { maxMigrationGb?: number | null } = {};
+    if (body.maxMigrationGb !== undefined) {
+      const gb = body.maxMigrationGb === null ? null : Number(body.maxMigrationGb);
+      if (gb !== null && (!Number.isInteger(gb) || gb < 1 || gb > FREE_MIGRATION_GB_CEILING)) {
+        return NextResponse.json(
+          { error: `Free drive migration must be a whole number of GB from 1 to ${FREE_MIGRATION_GB_CEILING}.` },
+          { status: 400 },
+        );
+      }
+      migrationUpdate.maxMigrationGb = gb;
+    }
+
+    // Days the "delete the old drive's data?" reminder is sent: absent leaves it, null resets.
+    const reminderUpdate: { oldDriveReminderDays?: number | null } = {};
+    if (body.oldDriveReminderDays !== undefined) {
+      const days = body.oldDriveReminderDays === null ? null : Number(body.oldDriveReminderDays);
+      if (days !== null && (!Number.isInteger(days) || days < 1 || days > OLD_DRIVE_REMINDER_DAYS_CEILING)) {
+        return NextResponse.json(
+          { error: `Old-drive reminder days must be a whole number from 1 to ${OLD_DRIVE_REMINDER_DAYS_CEILING}.` },
+          { status: 400 },
+        );
+      }
+      reminderUpdate.oldDriveReminderDays = days;
+    }
+
     const n = maxUploadBytes !== undefined && maxUploadBytes !== null ? Number(maxUploadBytes) : null;
 
     if (n !== null) {
@@ -131,7 +169,7 @@ export async function PUT(req: Request) {
     }
 
     await db.update(systemConfigs)
-      .set({ maxUploadBytes: n, ...scanUpdate, updatedAt: new Date() })
+      .set({ maxUploadBytes: n, ...scanUpdate, ...migrationUpdate, ...reminderUpdate, updatedAt: new Date() })
       .where(eq(systemConfigs.id, config.id));
 
     setMaxUploadBytes(n);
@@ -159,7 +197,11 @@ export async function PUT(req: Request) {
       action: ACTIONS.system_config.upload_limit_updated,
       details: auditSentence('update', {
         kind: 'upload limit',
-        note: `${mbValue}${scanNote}`,
+        note: `${mbValue}${scanNote}${'maxMigrationGb' in migrationUpdate
+          ? `; free drive migration ${migrationUpdate.maxMigrationGb ?? `default (${DEFAULT_FREE_MIGRATION_GB})`} GB`
+          : ''}${'oldDriveReminderDays' in reminderUpdate
+          ? `; old-drive reminders ${reminderUpdate.oldDriveReminderDays ?? `default (${DEFAULT_OLD_DRIVE_REMINDER_DAYS})`} day(s)`
+          : ''}`,
       }),
       tenantId: user.tenantId,
       userId: user.id,
@@ -167,7 +209,7 @@ export async function PUT(req: Request) {
       req,
     });
 
-    return NextResponse.json({ success: true, maxUploadBytes: n, ...scanUpdate });
+    return NextResponse.json({ success: true, maxUploadBytes: n, ...scanUpdate, ...migrationUpdate, ...reminderUpdate });
   } catch (error) {
     return serverError(error, 'updating upload limit settings');
   }

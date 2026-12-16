@@ -120,7 +120,26 @@ async function main() {
 
   await runFollowUpPass();
 
+  await runOldDriveReminders();
+
   await pruneReadNotifications();
+}
+
+/**
+ * "Delete the old copy of your files?" — one bell notice a day, for the number
+ * of days the super admin set, for each drive switch still waiting for an answer.
+ * Whether one is due (once a day, not past the limit, not already answered) is
+ * decided inside `sendDueReminders`, so running this twice in a day sends once.
+ */
+async function runOldDriveReminders() {
+  if (dryRun) return;
+  try {
+    const { sendDueReminders } = await import('../src/lib/storageDrives/cleanup');
+    const sent = await sendDueReminders();
+    console.log(`[plan-expiry] old-drive reminders sent: ${sent}`);
+  } catch (err) {
+    console.error('[plan-expiry] old-drive reminders failed:', err);
+  }
 }
 
 /**
