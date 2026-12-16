@@ -28,23 +28,26 @@ export default function LandingNav() {
   }, []);
 
   return (
-    <nav className={`fixed top-0 w-full z-50 transition-all duration-300 border-b ${scrolled ? 'bg-background/80 backdrop-blur-glass border-border shadow-sm' : 'bg-transparent border-transparent'}`}>
+    <nav
+      style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
+      className={`fixed inset-x-0 top-0 z-50 w-full transition-all duration-300 border-b ${scrolled ? 'bg-background/80 backdrop-blur-glass border-border shadow-sm' : 'bg-transparent border-transparent'}`}
+    >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex justify-between items-center h-20">
           <div className="flex items-center gap-3">
             {/* Neither the mark nor the wordmark depends on the theme any
                 more, so the brand no longer waits for `mounted` — it is in
                 the server HTML and there is no blank corner on first paint. */}
-            <Link href="/" className="flex items-center gap-2">
+            <Link href="/" className="flex min-w-0 items-center gap-2">
               <Image
                 src={APP_MARK}
                 unoptimized
                 alt={APP_NAME}
                 width={40}
                 height={40}
-                className="object-contain w-auto h-auto rounded-lg border border-border/50 p-0.5 bg-background/50 shadow-sm"
+                className="h-10 w-10 shrink-0 rounded-lg border border-border/50 bg-background/50 p-0.5 object-contain shadow-sm"
               />
-              <BrandWordmark className="text-2xl font-black tracking-tight" />
+              <BrandWordmark className="whitespace-nowrap text-2xl font-black tracking-tight" />
             </Link>
           </div>
           
@@ -88,7 +91,10 @@ export default function LandingNav() {
 
       {/* Mobile Menu */}
       {mobileMenuOpen && (
-        <div className="md:hidden border-t border-border bg-background/95 backdrop-blur-glass p-4 flex flex-col gap-4 shadow-xl absolute w-full top-20 left-0">
+        <div
+          style={{ top: 'calc(5rem + env(safe-area-inset-top, 0px))' }}
+          className="absolute left-0 flex w-full flex-col gap-4 border-t border-border bg-background/95 p-4 shadow-xl backdrop-blur-glass md:hidden"
+        >
           <a href="#features" onClick={() => setMobileMenuOpen(false)} className="text-base font-medium text-foreground p-3 rounded-md hover:bg-muted/50 transition-colors">Features</a>
           <a href="#security" onClick={() => setMobileMenuOpen(false)} className="text-base font-medium text-foreground p-3 rounded-md hover:bg-muted/50 transition-colors">Security</a>
           <a href="#pricing" onClick={() => setMobileMenuOpen(false)} className="text-base font-medium text-foreground p-3 rounded-md hover:bg-muted/50 transition-colors">Pricing</a>
