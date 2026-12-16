@@ -38,6 +38,7 @@ export default function LandingNav() {
             <Link href="/" className="flex items-center gap-2">
               <Image
                 src={APP_MARK}
+                unoptimized
                 alt={APP_NAME}
                 width={40}
                 height={40}

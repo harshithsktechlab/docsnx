@@ -263,6 +263,7 @@ export default async function LandingPage() {
           <Link href="/" aria-label="DocsNX home" className="inline-block mb-6 rounded-xl leading-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background">
             <Image
               src={APP_MARK}
+              unoptimized
               alt={APP_NAME}
               width={64}
               height={64}
