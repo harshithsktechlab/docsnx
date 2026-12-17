@@ -87,6 +87,8 @@ export default function FilePreviewPane({
   /** A modal with room to spare: give a PDF most of the viewport's height
    *  instead of the 350px minimum, which showed a whole page as a postage stamp. */
   tall = false,
+  /** The parent has a definite height: take all of it, with no cap of its own. */
+  fill = false,
   /** False where a turn would mislead: a preview of a file about to be uploaded. */
   allowRotate = true,
 }) {
@@ -552,7 +554,7 @@ export default function FilePreviewPane({
               fitted ? 'max-h-full max-w-full cursor-zoom-in object-contain' : 'h-auto max-w-none cursor-zoom-out'
             }`}
             style={fitted
-              ? (tall ? undefined : { maxHeight: '65vh' })
+              ? (tall || fill ? undefined : { maxHeight: '65vh' })
               : { width: `${zoom * 100}%` }}
           />
         </div>

@@ -46,7 +46,7 @@ import {
   startSaveJob, useSaveJob, getActiveJob, takeFinishedJob, dismissSaveJob,
 } from '@/lib/saveProgress';
 import { decideBulkResume } from '@/lib/records/bulkSaveResume';
-import { fileUnitsOf } from '@/lib/records/scanFileUnits';
+import { fileUnitsOf, sourceFileOf } from '@/lib/records/scanFileUnits';
 import { AI_ERROR_CODES, aiErrorMessageFor } from '@/lib/aiErrors';
 import HolderSelect, { unmatchedHolderError } from '@/app/components/HolderSelect';
 import { holdersForWrite } from '@/lib/records/holderScope';
@@ -68,6 +68,7 @@ import ScanRecordFields, {
   scanRecordErrors, useSpecCache,
 } from '@/app/components/ScanRecordFields';
 import DuplicateResolveDialog from '@/components/records/DuplicateResolveDialog';
+import LocalFilePreviewDialog from '@/components/records/LocalFilePreviewDialog';
 import PageContainer from '@/app/components/PageContainer';
 import { useWorkspaceApi, withCompany } from '@/lib/net/useWorkspaceApi';
 import { acceptsCustomLabel, belongsToWorkspace } from '@/lib/documentCategories';
@@ -195,6 +196,8 @@ export default function BulkScanPage() {
 
   // State
   const [files, setFiles] = useState([]);
+  /** A picked file being looked at — from the list, or from a record under review. */
+  const [viewingFile, setViewingFile] = useState(null);
   /**
    * What is committed to `files`, readable across an await.
    *
@@ -1900,14 +1903,28 @@ export default function BulkScanPage() {
                         </div>
                       </div>
                       
-                      <Button 
-                        variant="ghost" 
-                        size="icon"
-                        onClick={() => removeFile(i)}
-                        className="h-8 w-8 text-danger-action hover:bg-destructive/10"
-                      >
-                        <Trash2 size={15} />
-                      </Button>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => setViewingFile(file)}
+                          className="h-8 w-8"
+                          aria-label={`View ${file.name}`}
+                          title="View file"
+                        >
+                          <Eye size={15} />
+                        </Button>
+                        <Button 
+                          variant="ghost" 
+                          size="icon"
+                          onClick={() => removeFile(i)}
+                          className="h-8 w-8 text-danger-action hover:bg-destructive/10"
+                          aria-label={`Remove ${file.name}`}
+                        >
+                          <Trash2 size={15} />
+                        </Button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -2407,17 +2424,34 @@ export default function BulkScanPage() {
                       }
                       return (
                         <div className="mt-2 flex flex-col gap-1 px-1">
-                          {units.map((unit) => (
-                            <p key={unit.key} className="flex items-center gap-2 text-xs text-muted-foreground">
-                              <FolderDot size={14} className="text-primary/70 shrink-0" />
-                              <span className="truncate font-medium text-foreground/80">{unit.label}</span>
-                              {unit.pageCount > 1 && (
-                                <Badge variant="secondary" className="px-1.5 py-0 h-4 text-[10px] shrink-0">
-                                  {unit.pageCount} pages
-                                </Badge>
-                              )}
-                            </p>
-                          ))}
+                          {units.map((unit) => {
+                            // The whole file the member picked, not one page image.
+                            const picked = sourceFileOf(unit.indices[0], uploadedFiles, files);
+                            return (
+                              <p key={unit.key} className="flex items-center gap-2 text-xs text-muted-foreground">
+                                <FolderDot size={14} className="text-primary/70 shrink-0" />
+                                <span className="truncate font-medium text-foreground/80">{unit.label}</span>
+                                {unit.pageCount > 1 && (
+                                  <Badge variant="secondary" className="px-1.5 py-0 h-4 text-[10px] shrink-0">
+                                    {unit.pageCount} pages
+                                  </Badge>
+                                )}
+                                {picked && (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon"
+                                    onClick={() => setViewingFile(picked)}
+                                    className="h-7 w-7 shrink-0"
+                                    aria-label={`View ${unit.label}`}
+                                    title="View file"
+                                  >
+                                    <Eye size={14} />
+                                  </Button>
+                                )}
+                              </p>
+                            );
+                          })}
                         </div>
                       );
                     })()}
@@ -2700,6 +2734,8 @@ export default function BulkScanPage() {
           }}
         />
       )}
+
+      <LocalFilePreviewDialog file={viewingFile} onClose={() => setViewingFile(null)} />
 
     </PageContainer>
   );

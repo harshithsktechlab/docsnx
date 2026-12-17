@@ -61,3 +61,29 @@ export function fileUnitsOf(
 
   return units;
 }
+
+/**
+ * The picked file a scanned page came from, so it can be looked at before save.
+ *
+ * Matched by NAME, not by position: the server skips a file it cannot read (a
+ * locked PDF), so the nth result is not the nth file. Only where two files
+ * share a name — two phone photos both called image.jpg — does their order
+ * decide, through `sourceId`.
+ */
+export function sourceFileOf<F extends { name: string }>(
+  index: number,
+  uploadedFiles: ReadonlyArray<ScanFileEntry | null | undefined>,
+  files: readonly F[],
+): F | null {
+  const meta = uploadedFiles[index];
+  const name = meta?.originalName || meta?.fileName;
+  if (!name) return null;
+
+  const sameName = files.filter((f) => f.name === name);
+  if (sameName.length <= 1) return sameName[0] ?? null;
+
+  const sources = [...new Set(uploadedFiles
+    .filter((entry) => (entry?.originalName || entry?.fileName) === name)
+    .map((entry) => entry?.sourceId))];
+  return sameName[sources.indexOf(meta?.sourceId)] ?? sameName[0];
+}
