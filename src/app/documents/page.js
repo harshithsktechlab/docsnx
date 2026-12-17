@@ -70,6 +70,7 @@ import { usePermittedCategories } from '@/lib/usePermittedCategories';
 import DuplicateResolveDialog from '@/components/records/DuplicateResolveDialog';
 import CategoryMismatchDialog from '@/components/records/CategoryMismatchDialog';
 import FilePreviewPane from '@/components/records/FilePreviewPane';
+import LocalFilePreviewDialog from '@/components/records/LocalFilePreviewDialog';
 import {
   UPLOAD_ACCEPT_ATTRIBUTE,
   UPLOAD_ACCEPT_LABEL,
@@ -209,6 +210,8 @@ export default function DocumentsPage() {
   // button away. Several documents are /documents/bulk-scan's job; this form is
   // the single-document path and keeps everything that only works for one.
   const [file, setFile] = useState(null);
+  /** A picked, unsaved file being looked at — from the add or the edit form. */
+  const [viewingFile, setViewingFile] = useState(null);
   // Pages in `file` when it is a camera scan combined into one PDF — shown on
   // the file row, since the generic `scan.pdf` name says nothing.
   const [capturedPages, setCapturedPages] = useState(0);
@@ -2664,17 +2667,30 @@ export default function DocumentsPage() {
                       </span>
                     </div>
                   </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    disabled={uploading || aiScanning}
-                    onClick={(e) => { e.stopPropagation(); setFile(null); setCapturedPages(0); setFileError(''); }}
-                    className="h-8 w-8 text-danger-action hover:bg-destructive/10"
-                    aria-label="Remove file"
-                  >
-                    <Trash2 size={15} />
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => setViewingFile(file)}
+                      className="h-8 w-8"
+                      aria-label="View file"
+                      title="View file"
+                    >
+                      <Eye size={15} />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      disabled={uploading || aiScanning}
+                      onClick={(e) => { e.stopPropagation(); setFile(null); setCapturedPages(0); setFileError(''); }}
+                      className="h-8 w-8 text-danger-action hover:bg-destructive/10"
+                      aria-label="Remove file"
+                    >
+                      <Trash2 size={15} />
+                    </Button>
+                  </div>
                 </div>
               )}
 
@@ -3414,6 +3430,19 @@ export default function DocumentsPage() {
                   </p>
                   <p className="text-xs text-faint mt-1">Current: {editingDoc.fileName}</p>
                 </div>
+                {/* Outside the box: the invisible file input covers all of it. */}
+                {editFile && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 gap-1.5 self-center text-xs"
+                    onClick={() => setViewingFile(editFile)}
+                  >
+                    <Eye size={14} />
+                    View selected file
+                  </Button>
+                )}
                 <div className="flex flex-col gap-2 mt-2">
                   <Button
                     type="button"
@@ -3468,6 +3497,8 @@ export default function DocumentsPage() {
           </DialogContent>
         )}
       </Dialog>
+
+      <LocalFilePreviewDialog file={viewingFile} onClose={() => setViewingFile(null)} />
 
 
     </PageContainer>

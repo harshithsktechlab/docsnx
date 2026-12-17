@@ -80,3 +80,7 @@ export const passwordResetVerifyRateLimiter = new RateLimiter(20, 15 * 60 * 1000
 // route answers as if it had sent, because saying otherwise tells a stranger
 // the account exists.
 export const passwordResetSendRateLimiter = new RateLimiter(5, 60 * 60 * 1000);
+
+// Previewing a picked file that needs converting (POST /api/documents/preview).
+// Keyed by USER id. Each page turned on a phone is one call.
+export const filePreviewRateLimiter = new RateLimiter(60, 60 * 1000);

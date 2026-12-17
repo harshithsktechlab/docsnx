@@ -263,6 +263,64 @@ describe('a file straight off the picker', () => {
   });
 });
 
+describe('a picked file the browser cannot draw', () => {
+  const converted = (type: string, headers: Record<string, string> = {}) => vi.fn(async () => new Response(
+    'bytes',
+    { status: 200, headers: { 'Content-Type': type, ...headers } },
+  ));
+  const docx = () => new File(['x'], 'lease.docx', {
+    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+  const sent = (mock: any) => (mock.mock.calls[0][1].body as FormData);
+
+  it('is converted by the server', async () => {
+    const fetchMock = converted('application/pdf');
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { container } = render(<FilePreviewPane source={{ kind: 'file', file: docx() }} />);
+
+    await waitFor(() => expect(container.querySelector('iframe')).toBeTruthy());
+    expect((fetchMock.mock.calls[0] as any)[0]).toBe('/api/documents/preview');
+    expect(sent(fetchMock).get('asImage')).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it('asks for page images, and pages through them, with no PDF viewer', async () => {
+    canDisplayPdf.mockReturnValue(false);
+    const fetchMock = converted('image/jpeg', { 'X-Preview-Page-Count': '3' });
+    vi.stubGlobal('fetch', fetchMock);
+    const file = new File(['x'], 'statement.pdf', { type: 'application/pdf' });
+
+    render(<FilePreviewPane source={{ kind: 'file', file }} />);
+
+    await waitFor(() => expect(screen.getByText('Page 1 of 3')).toBeTruthy());
+    expect(sent(fetchMock).get('asImage')).toBe('1');
+    vi.unstubAllGlobals();
+  });
+
+  it('says why when the server cannot convert it', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ error: 'Preview is not available for this file type.' }),
+      { status: 415 },
+    )));
+    const file = new File(['x'], 'backup.zip', { type: 'application/zip' });
+
+    render(<FilePreviewPane source={{ kind: 'file', file }} />);
+
+    await waitFor(() => expect(screen.getByText(/Preview is not available/)).toBeTruthy());
+    vi.unstubAllGlobals();
+  });
+
+  it('offers no rotation where a turn would not reach the upload', async () => {
+    const file = new File(['x'], 'scan.png', { type: 'image/png' });
+
+    render(<FilePreviewPane source={{ kind: 'file', file }} allowRotate={false} />);
+
+    await waitFor(() => expect(screen.getByLabelText('Zoom in')).toBeTruthy());
+    expect(screen.queryByLabelText('Rotate right')).toBeNull();
+  });
+});
+
 describe('rotating an image (0085)', () => {
   const image = () => {
     fetchRecordBlob.mockResolvedValue({ url: 'blob:made', mimeType: 'image/jpeg' });

@@ -67,6 +67,9 @@ beforeEach(() => {
   // jsdom has neither.
   (URL as any).createObjectURL = vi.fn(() => 'blob:new');
   (URL as any).revokeObjectURL = vi.fn();
+  // A desktop browser, which draws the picked PDF itself. A phone sends it to
+  // /api/documents/preview instead — covered in FilePreviewPane's tests.
+  Object.defineProperty(navigator, 'pdfViewerEnabled', { value: true, configurable: true });
 });
 
 describe('DuplicateResolveDialog', () => {

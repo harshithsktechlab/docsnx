@@ -9,6 +9,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { fetchRecordBlob } from '@/lib/sharePrintHelper';
 import { canDisplayPdf, previewKind } from '@/lib/records/inlineRender';
+import { fetchConvertedPreview, localPreviewKind } from '@/lib/records/localPreview';
 import { rotateImageUrl } from '@/lib/records/rotateImage';
 
 /**
@@ -52,6 +53,8 @@ import { rotateImageUrl } from '@/lib/records/rotateImage';
  *     stored record. `filePath` is the servable path the API derived; a record
  *     with no stored bytes has none, and renders the card.
  *   · `{ kind: 'file', file }` — a browser `File` straight off the picker.
+ *     Drawn from its own bytes where the browser can, converted by the server
+ *     where it cannot (see localPreview.ts).
  *   · `null` — nothing to show at all.
  */
 export default function FilePreviewPane({
@@ -84,6 +87,8 @@ export default function FilePreviewPane({
   /** A modal with room to spare: give a PDF most of the viewport's height
    *  instead of the 350px minimum, which showed a whole page as a postage stamp. */
   tall = false,
+  /** False where a turn would mislead: a preview of a file about to be uploaded. */
+  allowRotate = true,
 }) {
   const [url, setUrl] = useState('');
   const [text, setText] = useState('');
@@ -126,9 +131,7 @@ export default function FilePreviewPane({
    */
   const [servedPages, setServedPages] = useState({ key: sourceKey, count: 0 });
   const servedPageCount = servedPages.key === sourceKey ? servedPages.count : 0;
-  const pageCount = isFile
-    ? 1
-    : Math.max(servedPageCount, Number(source?.pageCount) || 0, 1);
+  const pageCount = Math.max(servedPageCount, isFile ? 0 : Number(source?.pageCount) || 0, 1);
 
   const goToPage = (next) => setPageState({
     key: sourceKey,
@@ -289,20 +292,18 @@ export default function FilePreviewPane({
     setError('');
     setText('');
 
-    // A local file needs no round trip — and no decryption, because it has
-    // never been sealed. Nor any conversion: what the picker just handed over
-    // is what the browser will or will not draw, and the fallback card below
-    // says so honestly.
-    if (isFile) {
-      const localType = file?.type || '';
-      setServedType(localType);
+    // A local file the browser can draw needs no round trip — and no
+    // decryption, because it has never been sealed.
+    const localKind = isFile ? localPreviewKind(file) : null;
+    if (localKind) {
+      setServedType(localKind === 'text' ? 'text/plain' : file.type);
 
       // Text is the one kind read rather than framed, here as much as for a
       // stored record — and it has to be read from the File itself. Handing the
       // text renderer nothing but an object URL drew an empty <pre>, so a .txt
       // or .csv on the "uploading now" side of the duplicate prompt was a blank
       // panel next to a perfectly legible one.
-      if (previewKind(localType) === 'text') {
+      if (localKind === 'text') {
         setLoading(true);
         file.text()
           .then((body) => { if (!revoked) setText(body); })
@@ -327,7 +328,10 @@ export default function FilePreviewPane({
     // installed PWA. See canDisplayPdf: without it a converted .docx arrives as
     // a PDF the browser will only offer to download, from a blob: URL that in a
     // PWA opens nothing at all.
-    fetchRecordBlob(filePath, { page, render: true, asImage: !canDisplayPdf() })
+    const request = isFile
+      ? fetchConvertedPreview(file, { page, asImage: !canDisplayPdf() })
+      : fetchRecordBlob(filePath, { page, render: true, asImage: !canDisplayPdf() });
+    request
       .then((made) => {
         // The dialog may already have closed; don't leak the URL we just made.
         if (revoked) {
@@ -391,37 +395,41 @@ export default function FilePreviewPane({
 
   /** Rotate left / right — images and PDFs; a text preview has nothing to turn.
    *  With `onSaveRotation`, a Save button appears once there is a turn to keep. */
-  const turnBar = (
+  const turnBar = !allowRotate && kind !== 'image' ? null : (
     <div className="mt-2 flex shrink-0 items-center justify-center gap-1">
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        className="h-7 gap-1 px-2"
-        aria-label="Rotate left"
-        title="Rotate left"
-        disabled={saving}
-        onClick={() => turn(-90)}
-      >
-        <RotateCcw size={14} />
-        <span className="text-xs">Rotate left</span>
-      </Button>
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        className="h-7 gap-1 px-2"
-        aria-label="Rotate right"
-        title="Rotate right"
-        disabled={saving}
-        onClick={() => turn(90)}
-      >
-        <RotateCw size={14} />
-        <span className="text-xs">Rotate right</span>
-      </Button>
+      {allowRotate && (
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2"
+            aria-label="Rotate left"
+            title="Rotate left"
+            disabled={saving}
+            onClick={() => turn(-90)}
+          >
+            <RotateCcw size={14} />
+            <span className="text-xs">Rotate left</span>
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2"
+            aria-label="Rotate right"
+            title="Rotate right"
+            disabled={saving}
+            onClick={() => turn(90)}
+          >
+            <RotateCw size={14} />
+            <span className="text-xs">Rotate right</span>
+          </Button>
+        </>
+      )}
       {kind === 'image' && (
         <>
-          <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
+          {allowRotate && <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />}
           <Button
             type="button"
             variant="ghost"
