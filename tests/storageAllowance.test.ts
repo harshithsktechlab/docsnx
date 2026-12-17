@@ -5,7 +5,8 @@ import { GB } from '@/lib/storageDrives/limits';
 
 let configRows: any[];
 let boughtGb: string;
-let usedBytes: string;
+/** What successive sums over storage_migrations answer: add-on bytes used, then the switch's free bytes. */
+let sums: string[];
 let pointerRows: any[];
 let stores: Map<string, any>;
 
@@ -16,7 +17,7 @@ vi.mock('@/lib/db', async () => {
     select: () => ({
       from: (table: any) => ({
         innerJoin: () => ({ where: async () => [{ gb: boughtGb }] }),
-        where: async () => (table === schema.storageMigrations ? [{ bytes: usedBytes }] : pointerRows),
+        where: async () => (table === schema.storageMigrations ? [{ bytes: sums.shift() ?? '0' }] : pointerRows),
       }),
     }),
   };
@@ -39,7 +40,7 @@ import { countFileRefsOn } from '@/lib/storageDrives/refScan';
 beforeEach(() => {
   configRows = [{ gb: null }];
   boughtGb = '0';
-  usedBytes = '0';
+  sums = [];
   pointerRows = [];
   stores = new Map();
 });
@@ -49,17 +50,23 @@ describe('getMigrationAllowance', () => {
     expect(await getMigrationAllowance('t1')).toMatchObject({ freeBytes: 10 * GB, remainingBytes: 10 * GB });
   });
 
-  it('adds what was bought and takes off what earlier runs uploaded', async () => {
+  it('gives a new switch the whole free amount, whatever earlier switches moved', async () => {
     configRows = [{ gb: 2 }];
+    expect(await getMigrationAllowance('t1')).toMatchObject({ freeLeftBytes: 2 * GB, remainingBytes: 2 * GB });
+  });
+
+  it('takes off what this switch has used of the free amount, and what any switch used of the bought GB', async () => {
     boughtGb = '5';
-    usedBytes = String(3 * GB);
-    expect((await getMigrationAllowance('t1')).remainingBytes).toBe(4 * GB);
+    sums = [String(3 * GB), String(4 * GB)];
+    expect(await getMigrationAllowance('t1', 's1')).toMatchObject({
+      freeLeftBytes: 6 * GB, extraLeftBytes: 2 * GB, remainingBytes: 8 * GB,
+    });
   });
 
   it('never goes below zero, as when the admin lowers the free amount', async () => {
     configRows = [{ gb: 1 }];
-    usedBytes = String(8 * GB);
-    expect((await getMigrationAllowance('t1')).remainingBytes).toBe(0);
+    sums = [String(2 * GB), String(8 * GB)];
+    expect((await getMigrationAllowance('t1', 's1')).remainingBytes).toBe(0);
   });
 });
 

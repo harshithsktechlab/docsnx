@@ -1,51 +1,60 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { db, withTenant } from '../db';
 import { addons, storageMigrations, systemConfigs, tenantAddons } from '@/db/schema';
 import { DEFAULT_FREE_MIGRATION_GB, GB } from './limits';
 
 /**
- * How much data an account may still move between drives.
+ * How much data a drive switch may move.
  *
- * ONE BALANCE PER ACCOUNT, DERIVED — never stored:
+ * DERIVED, never stored:
  *
- *   free (super admin setting) + bought add-on GB − bytes migrations uploaded
+ *   free (super admin setting), afresh for EVERY SWITCH
+ *   + bought add-on GB not yet used, one balance per account
  *
- * It is a total across every switch, so switching back and forth cannot refill
- * it. Only real uploads are counted (`storage_migrations.moved_bytes`): pointing
- * at an identical copy already on the destination costs nothing.
+ * A switch is a `switch_id` on `storage_migrations`. A retry, or a sign-in
+ * again, reuses the last one, so pressing retry cannot refill the free amount.
+ * Add-on GB is only touched above it and carries over until spent. Only real
+ * uploads are counted.
  *
  * A bought GB is consumed, not rented, so an add-on row counts whatever its
  * expiry or active flag says — checkout only sells these as one-time.
  */
 
 export interface MigrationAllowance {
+  /** The free amount each switch gets, and what this switch has left of it. */
   freeBytes: number;
+  freeLeftBytes: number;
   purchasedBytes: number;
-  usedBytes: number;
+  extraLeftBytes: number;
+  /** What the switch can still upload: its free amount plus the unused add-on GB. */
   remainingBytes: number;
 }
 
-export async function getMigrationAllowance(tenantId: string): Promise<MigrationAllowance> {
+/** `switchId` omitted = a switch not made yet. */
+export async function getMigrationAllowance(tenantId: string, switchId?: string): Promise<MigrationAllowance> {
   const [config] = await db.select({ gb: systemConfigs.maxMigrationGb }).from(systemConfigs).limit(1);
-  const { bought, used } = await withTenant(tenantId, async (tx) => {
+  const { bought, extraUsed, freeUsed } = await withTenant(tenantId, async (tx) => {
     const [b] = await tx
       .select({ gb: sql<string>`coalesce(sum(${tenantAddons.quantity} * ${addons.migrationGb}), 0)` })
       .from(tenantAddons)
       .innerJoin(addons, eq(addons.id, tenantAddons.addonId))
       .where(eq(tenantAddons.tenantId, tenantId));
-    const [u] = await tx
-      .select({ bytes: sql<string>`coalesce(sum(${storageMigrations.movedBytes}), 0)` })
+    const [extra] = await tx
+      .select({ bytes: sql<string>`coalesce(sum(${storageMigrations.addonBytes}), 0)` })
       .from(storageMigrations)
       .where(eq(storageMigrations.tenantId, tenantId));
-    return { bought: Number(b?.gb ?? 0), used: Number(u?.bytes ?? 0) };
+    const [free] = switchId
+      ? await tx
+        .select({ bytes: sql<string>`coalesce(sum(${storageMigrations.freeUsedBytes}), 0)` })
+        .from(storageMigrations)
+        .where(and(eq(storageMigrations.tenantId, tenantId), eq(storageMigrations.switchId, switchId)))
+      : [];
+    return { bought: Number(b?.gb ?? 0), extraUsed: Number(extra?.bytes ?? 0), freeUsed: Number(free?.bytes ?? 0) };
   });
 
   const freeBytes = (config?.gb ?? DEFAULT_FREE_MIGRATION_GB) * GB;
+  const freeLeftBytes = Math.max(0, freeBytes - freeUsed);
   const purchasedBytes = bought * GB;
-  return {
-    freeBytes,
-    purchasedBytes,
-    usedBytes: used,
-    remainingBytes: Math.max(0, freeBytes + purchasedBytes - used),
-  };
+  const extraLeftBytes = Math.max(0, purchasedBytes - extraUsed);
+  return { freeBytes, freeLeftBytes, purchasedBytes, extraLeftBytes, remainingBytes: freeLeftBytes + extraLeftBytes };
 }

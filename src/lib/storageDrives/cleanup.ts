@@ -322,8 +322,7 @@ export interface CleanupView {
 
 /**
  * What the Storage card shows for one workspace: the latest cleanup of each old
- * drive. A finished one stays listed, so the greyed "Delete old data" button is
- * still there after the work is done.
+ * drive. A finished one stays listed until the admin closes it.
  */
 export async function listCleanups(tenantId: string, companyId: string | null): Promise<CleanupView[]> {
   const rows = await withTenant(tenantId, (tx) =>
@@ -339,6 +338,7 @@ export async function listCleanups(tenantId: string, companyId: string | null): 
     if (seen.has(row.sourceKey)) continue;
     seen.add(row.sourceKey);
     if (row.status === 'collecting') continue; // a move is still going
+    if (row.dismissedAt) continue; // closed; an older row of the same drive must not reappear either
     const counts = await countCleanupFiles(tenantId, row.id);
     out.push({
       id: row.id,
@@ -365,6 +365,25 @@ export async function skipCleanup(tenantId: string, companyId: string | null, cl
         eq(storageCleanups.tenantId, tenantId),
         companyId ? eq(storageCleanups.companyId, companyId) : isNull(storageCleanups.companyId),
         eq(storageCleanups.status, 'ready'),
+      ))
+      .returning({ id: storageCleanups.id }),
+  );
+  return Boolean(row);
+}
+
+/**
+ * The cross on a finished card. Only a finished one can be closed: while files are
+ * still waiting, closing it would take away the only Delete button.
+ */
+export async function dismissCleanup(tenantId: string, companyId: string | null, cleanupId: string): Promise<boolean> {
+  const [row] = await withTenant(tenantId, (tx) =>
+    tx.update(storageCleanups)
+      .set({ dismissedAt: new Date(), updatedAt: new Date() })
+      .where(and(
+        eq(storageCleanups.id, cleanupId),
+        eq(storageCleanups.tenantId, tenantId),
+        companyId ? eq(storageCleanups.companyId, companyId) : isNull(storageCleanups.companyId),
+        inArray(storageCleanups.status, ['deleted', 'unavailable']),
       ))
       .returning({ id: storageCleanups.id }),
   );

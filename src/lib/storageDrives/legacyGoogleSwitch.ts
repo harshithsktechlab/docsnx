@@ -190,7 +190,7 @@ export async function switchPersonalGoogleAccount(args: {
   }
 
   // 5. The ordinary move: everything not on the slot's account is copied to it.
-  await ensureMigration({ tenantId, actor: initiator, req });
+  await ensureMigration({ tenantId, actor: initiator, req, newSwitch: true });
   return 'switched';
 }
 

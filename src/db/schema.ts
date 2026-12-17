@@ -1349,7 +1349,7 @@ export const systemConfigs = pgTable("system_configs", {
   maxScanFiles: integer("max_scan_files"),
   maxScanPages: integer("max_scan_pages"),
   maxScanBytes: integer("max_scan_bytes"),
-  /** Free drive-to-drive migration per account, in GB (0111). NULL = built-in default. */
+  /** Free drive-to-drive migration per switch, in GB (0111, 0116). NULL = built-in default. */
   maxMigrationGb: integer("max_migration_gb"),
   /** Daily "delete the old drive's data?" reminders per switch (0112). NULL = built-in default. */
   oldDriveReminderDays: integer("old_drive_reminder_days"),
@@ -2199,8 +2199,13 @@ export const storageMigrations = pgTable("storage_migrations", {
   // File-level progress: files that need copying (known after the scan) and files handled so far.
   totalFiles: integer("total_files").default(0).notNull(),
   doneFiles: integer("done_files").default(0).notNull(),
-  // Bytes this run uploaded (0111). Summed over the tenant, it is the used part of the allowance.
+  // Bytes this run uploaded (0111).
   movedBytes: bigint("moved_bytes", { mode: 'number' }).default(0).notNull(),
+  // The free allowance is per switch (0116): retries of a switch share its id. Of the uploaded
+  // bytes, those taken from that switch's free amount, and those taken from bought add-on GB.
+  switchId: uuid("switch_id").defaultRandom().notNull(),
+  freeUsedBytes: bigint("free_used_bytes", { mode: 'number' }).default(0).notNull(),
+  addonBytes: bigint("addon_bytes", { mode: 'number' }).default(0).notNull(),
   // Left on the old drive because the allowance ran out, and whether the user chose to skip them.
   deferredFiles: integer("deferred_files").default(0).notNull(),
   deferredBytes: bigint("deferred_bytes", { mode: 'number' }).default(0).notNull(),
@@ -2238,6 +2243,7 @@ export const storageCleanups = pgTable("storage_cleanups", {
   noticesSent: integer("notices_sent").default(0).notNull(),
   lastNoticeOn: date("last_notice_on", { mode: 'string' }),
   skippedAt: timestamp("skipped_at", { withTimezone: true }),
+  dismissedAt: timestamp("dismissed_at", { withTimezone: true }), // a finished card closed by the admin
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
   deletedFiles: integer("deleted_files").default(0).notNull(),
   lastError: text("last_error"),

@@ -7,7 +7,7 @@ import { serverError } from '@/lib/routeError';
 import { companyOfTenant } from '@/lib/storageDrives/connections';
 import { disconnectDrive, setDriveEnabled, activateDrive, followPersonalDrive, type ManageResult } from '@/lib/storageDrives/manage';
 import { getMigrationAllowance } from '@/lib/storageDrives/allowance';
-import { hasDeletingCleanup, listCleanups, skipCleanup } from '@/lib/storageDrives/cleanup';
+import { dismissCleanup, hasDeletingCleanup, listCleanups, skipCleanup } from '@/lib/storageDrives/cleanup';
 import { resumeStaleCleanups, startCleanupDelete } from '@/lib/storageDrives/cleanupJob';
 import {
   dismissLeftBehind, ensureMigration, getLeftBehind, getMigrationStatus, hasActiveMigration,
@@ -24,7 +24,7 @@ export const dynamic = 'force-dynamic';
  *           the data migration allowance and anything it did not cover
  *   PUT     { companyId?, action: 'use', provider } | { companyId, action: 'same_as_personal' }
  *           | { companyId?, action: 'retry_migration' | 'dismiss_remaining' }
- *           | { companyId?, action: 'delete_old_data' | 'skip_old_data', cleanupId }
+ *           | { companyId?, action: 'delete_old_data' | 'skip_old_data' | 'dismiss_old_data', cleanupId }
  *   PATCH   { companyId?, provider, enabled }     pause / resume
  *   DELETE  { companyId?, provider, confirm? }    disconnect
  *
@@ -43,6 +43,7 @@ const putSchema = workspace.and(z.discriminatedUnion('action', [
   z.object({ action: z.literal('dismiss_remaining') }),
   z.object({ action: z.literal('delete_old_data'), cleanupId: z.string().uuid() }),
   z.object({ action: z.literal('skip_old_data'), cleanupId: z.string().uuid() }),
+  z.object({ action: z.literal('dismiss_old_data'), cleanupId: z.string().uuid() }),
 ]));
 const patchSchema = workspace.and(z.object({ provider, enabled: z.boolean() }));
 const deleteSchema = workspace.and(z.object({ provider, confirm: z.boolean().optional() }));
@@ -116,6 +117,13 @@ export async function PUT(req: Request) {
         : NextResponse.json({ success: false, error: 'Nothing to skip here.' }, { status: 404 });
     }
 
+    if (parsed.data.action === 'dismiss_old_data') {
+      const ok = await dismissCleanup(user.tenantId, ws.companyId, parsed.data.cleanupId);
+      return ok
+        ? NextResponse.json({ success: true })
+        : NextResponse.json({ success: false, error: 'Nothing to close here.' }, { status: 404 });
+    }
+
     if (parsed.data.action === 'delete_old_data') {
       // Files must not be moving while others are deleted: a move could point a record at one.
       if (await hasActiveMigration(user.tenantId)) {
@@ -164,7 +172,7 @@ export async function PUT(req: Request) {
     // unlinking the old drive is a background job the card then watches.
     if (result.ok && result.left) {
       const migration = await ensureMigration({
-        tenantId: user.tenantId, actor: user, req, leave: result.left, workspace: ws.companyId,
+        tenantId: user.tenantId, actor: user, req, leave: result.left, workspace: ws.companyId, newSwitch: true,
       });
       return respond(result, { migration });
     }

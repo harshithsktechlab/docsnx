@@ -58,7 +58,7 @@ export async function saveGoogleDriveGrant(args: GrantArgs & { tokens: any }): P
       : await saveConnection(initiator.tenantId, companyId, 'google_drive', { sealedTokens, accountEmail });
     if (switching) {
       // The workspace keeps writing to Google Drive; only the account behind it changed.
-      await ensureMigration({ tenantId: initiator.tenantId, actor: initiator, req });
+      await ensureMigration({ tenantId: initiator.tenantId, actor: initiator, req, newSwitch: true });
     } else if (activate) {
       const before = await getWriteTarget(initiator.tenantId, companyId);
       await activateProvider(initiator.tenantId, companyId, 'google_drive');
@@ -66,6 +66,7 @@ export async function saveGoogleDriveGrant(args: GrantArgs & { tokens: any }): P
         tenantId: initiator.tenantId, actor: initiator, req,
         leave: { provider: before.provider, companyId: before.scopeCompanyId },
         workspace: companyId,
+        newSwitch: before.provider !== 'google_drive' || before.scopeCompanyId !== companyId,
       });
     }
     await withTenant(initiator.tenantId, async (tx) => {
@@ -130,6 +131,7 @@ export async function saveGoogleDriveGrant(args: GrantArgs & { tokens: any }): P
       tenantId: initiator.tenantId, actor: initiator, req,
       leave: { provider: personalBefore.provider, companyId: personalBefore.scopeCompanyId },
       workspace: null,
+      newSwitch: personalBefore.provider !== 'google_drive',
     });
   }
   return sameAccountAgain ? 'same_account' : 'connected';
@@ -148,7 +150,7 @@ export async function saveOneDriveGrant(args: GrantArgs & { tokens: OneDriveToke
     : await saveConnection(tenantId, companyId, 'onedrive', { sealedTokens, accountEmail });
   if (switching) {
     // The workspace keeps writing to OneDrive; only the account behind it changed.
-    await ensureMigration({ tenantId, actor: initiator, req });
+    await ensureMigration({ tenantId, actor: initiator, req, newSwitch: true });
   } else if (activate) {
     const before = await getWriteTarget(tenantId, companyId);
     await activateProvider(tenantId, companyId, 'onedrive');
@@ -156,6 +158,7 @@ export async function saveOneDriveGrant(args: GrantArgs & { tokens: OneDriveToke
       tenantId, actor: initiator, req,
       leave: { provider: before.provider, companyId: before.scopeCompanyId },
       workspace: companyId ?? null,
+      newSwitch: before.provider !== 'onedrive' || before.scopeCompanyId !== companyId,
     });
   }
 

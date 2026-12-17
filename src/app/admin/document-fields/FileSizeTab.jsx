@@ -61,7 +61,7 @@ export default function FileSizeTab() {
   const [scanDefaults, setScanDefaults] = useState({ files: 15, pages: 40, mb: 60 });
   const [scanCeilings, setScanCeilings] = useState({ files: 50, pages: 200, mb: 100 });
 
-  /** Free drive-to-drive migration per account in GB ('' = default). */
+  /** Free drive-to-drive migration per switch in GB ('' = default). */
   const [migrationGb, setMigrationGb] = useState('');
   const [savedMigrationGb, setSavedMigrationGb] = useState('');
   const [migrationDefault, setMigrationDefault] = useState(10);
@@ -304,8 +304,8 @@ export default function FileSizeTab() {
         <div className="space-y-1">
           <label htmlFor="migrationGb" className="block text-sm font-medium">Free drive migration</label>
           <p className="text-xs text-muted-foreground">
-            How much data each account can move between Google Drive and OneDrive for free, in total
-            across all its switches. Customers buy more with a migration add-on.
+            How much data each switch between Google Drive and OneDrive (or between accounts) can move
+            for free. Customers buy more with a migration add-on.
           </p>
         </div>
         <div className="flex items-center gap-2">

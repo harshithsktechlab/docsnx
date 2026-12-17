@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { AlertTriangle, ArrowRightLeft, Cloud, HardDrive, Loader2, ShieldCheck, Trash2, Unplug } from 'lucide-react';
+import { AlertTriangle, ArrowRightLeft, Cloud, HardDrive, Loader2, ShieldCheck, Trash2, Unplug, X } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
@@ -195,7 +195,7 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
     if (!old) return null;
     return `${holdsText(old.holds)} on ${LABEL[old.provider]} will be moved to ${LABEL[toProvider]} automatically. `
       + `You can keep working while this happens. ${LABEL[old.provider]} stays connected afterwards so you can delete the old copy. `
-      + (allowance ? `You have ${formatGB(allowance.remainingBytes)} of data migration left; anything over that stays in ${LABEL[old.provider]}. ` : '')
+      + (allowance ? `This switch can move up to ${formatGB(allowance.remainingBytes)}; anything over that stays in ${LABEL[old.provider]}. ` : '')
       + 'Your originals are left in that drive. Continue?';
   };
 
@@ -230,7 +230,7 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
     const warning = `Switch ${d.label} to a different account?\n\n`
       + `Next you sign in with the new account. DocsNX then copies your files from ${d.accountEmail || 'the current account'} `
       + 'to it automatically. You can keep working, and the originals stay in the current account until you delete them under Old data.'
-      + (allowance ? `\n\nYou have ${formatGB(allowance.remainingBytes)} of data migration left; anything over that stays in the current account.` : '')
+      + (allowance ? `\n\nThis switch can move up to ${formatGB(allowance.remainingBytes)}; anything over that stays in the current account.` : '')
       + '\n\nContinue?';
     if (!window.confirm(warning)) return;
     const params = new URLSearchParams({ returnTo: window.location.pathname + window.location.search, replace: '1' });
@@ -262,6 +262,7 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
     await call(`del:${c.id}`, 'PUT', { action: 'delete_old_data', cleanupId: c.id }, 'Deleting the old data in the background.');
   };
   const skipOld = (c) => call(`skip:${c.id}`, 'PUT', { action: 'skip_old_data', cleanupId: c.id });
+  const dismissOld = (c) => call(`dismiss:${c.id}`, 'PUT', { action: 'dismiss_old_data', cleanupId: c.id });
 
   const pause = (d, enabled) => call(
     `pause:${d.provider}`, 'PATCH', { provider: d.provider, enabled },
@@ -433,7 +434,6 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
           <MigrationLimitNotice
             key={leftBehind.jobId}
             leftBehind={leftBehind}
-            allowance={allowance}
             busy={busy}
             onSkip={() => call('skip', 'PUT', { action: 'dismiss_remaining' })}
             onMove={retryMove}
@@ -446,9 +446,23 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
           const ready = c.status === 'ready';
           return (
             <div key={c.id} className="flex flex-col gap-2 rounded-xl border border-border bg-background/20 p-4" role="group" aria-label={`Old data in ${c.label}`}>
-              <p className="flex items-center gap-2 text-sm font-bold text-foreground">
-                <Trash2 size={14} /> Old data in {c.label}
-              </p>
+              <div className="flex items-start justify-between gap-2">
+                <p className="flex items-center gap-2 text-sm font-bold text-foreground">
+                  <Trash2 size={14} /> Old data in {c.label}
+                </p>
+                {(done || c.status === 'unavailable') && (
+                  <button
+                    type="button"
+                    disabled={Boolean(busy)}
+                    onClick={() => dismissOld(c)}
+                    aria-label={`Close old data in ${c.label}`}
+                    title="Close"
+                    className="-m-1 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
+                  >
+                    {busy === `dismiss:${c.id}` ? <Loader2 className="size-4 animate-spin" /> : <X size={16} />}
+                  </button>
+                )}
+              </div>
               <p className="text-muted-foreground leading-relaxed">
                 {ready && `${c.files} file${c.files === 1 ? '' : 's'} were copied to your new drive and the originals are still in ${c.label}${c.accountEmail ? ` (${c.accountEmail})` : ''}. Delete them to free space; they go to that drive's trash.`}
                 {running && `Moving the old files in ${c.label} to its trash…`}
@@ -743,7 +757,8 @@ export default function StorageCard({ workspaceId = null, workspaceName = '', go
             Changing drive moves your saved files to the new one, within your data migration limit.
             Anything not moved keeps opening while the old drive stays connected, and the old drive
             stays connected after a move so you can choose to delete the old copy.
-            {allowance ? ` Migration left: ${formatGB(allowance.remainingBytes)}.` : ''}
+            {allowance ? ` Each switch can move ${formatGB(allowance.freeBytes)} free.` : ''}
+            {allowance?.extraLeftBytes > 0 ? ` Extra migration left: ${formatGB(allowance.extraLeftBytes)}.` : ''}
           </p>
         )}
       </div>

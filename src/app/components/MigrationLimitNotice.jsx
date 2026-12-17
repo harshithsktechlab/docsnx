@@ -22,7 +22,7 @@ const size = (bytes) => (bytes >= GB
  * A popup until the user skips, then a one-line note that can still move the
  * rest. Mount it keyed by the run, so a new run asks again.
  */
-export default function MigrationLimitNotice({ leftBehind, allowance, busy, onSkip, onMove }) {
+export default function MigrationLimitNotice({ leftBehind, busy, onSkip, onMove }) {
   const [open, setOpen] = useState(!leftBehind.dismissed);
   const [offer, setOffer] = useState(undefined); // undefined = loading, null = none on sale
   const [user, setUser] = useState(null);
@@ -44,7 +44,7 @@ export default function MigrationLimitNotice({ leftBehind, allowance, busy, onSk
   }, []);
 
   const left = size(leftBehind.bytes);
-  const have = allowance?.remainingBytes ?? 0;
+  const have = leftBehind.availableBytes ?? 0;
   const enough = have >= leftBehind.bytes;
 
   const buy = () => {
@@ -73,7 +73,7 @@ export default function MigrationLimitNotice({ leftBehind, allowance, busy, onSk
         <AlertDescription className="flex flex-col gap-2 text-xs">
           <span>
             About {left} ({leftBehind.files} file{leftBehind.files === 1 ? '' : 's'}) is still on your previous drive,
-            over your data migration limit. It still opens while that drive stays connected.{unavailable}
+            over the data migration limit for that switch. It still opens while that drive stays connected.{unavailable}
           </span>
           {action && <span>{action}</span>}
         </AlertDescription>

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { after } from 'next/server';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import { withTenant } from '../db';
@@ -129,9 +130,16 @@ export async function ensureMigration(args: {
    * workspaces that switch affects; omit to cover every workspace.
    */
   workspace?: string | null;
+  /**
+   * The drive or account files go to has changed, which starts a new free
+   * allowance. Without it (a retry, a sign-in again) the last switch's is used.
+   */
+  newSwitch?: boolean;
 }): Promise<MigrationView> {
   const { tenantId, actor, req } = args;
   const scope = args.workspace === undefined ? null : await workspacesAffectedBy(tenantId, args.workspace);
+
+  const previous = args.newSwitch ? null : await lastSwitch(tenantId, args.workspace);
 
   const inserted = await withTenant(tenantId, (tx) =>
     tx.insert(storageMigrations)
@@ -142,6 +150,7 @@ export async function ensureMigration(args: {
         leaveProvider: args.leave?.provider ?? null,
         leaveCompanyId: args.leave?.companyId ?? null,
         scopeWorkspaces: scope,
+        ...(previous ? { switchId: previous } : {}),
       })
       .onConflictDoNothing()
       .returning(),
@@ -169,6 +178,7 @@ export async function ensureMigration(args: {
         scopeWorkspaces: mergeScopes(running?.scope, scope),
         rerun: true,
         ...(args.leave ? { leaveProvider: args.leave.provider, leaveCompanyId: args.leave.companyId } : {}),
+        ...(args.newSwitch ? { switchId: randomUUID(), freeUsedBytes: 0 } : {}),
         updatedAt: new Date(),
       })
       .where(and(
@@ -182,6 +192,23 @@ export async function ensureMigration(args: {
   // It finished between the two statements; start a fresh one.
   return ensureMigration(args);
 }
+
+/** The switch of the latest run that covered a workspace (`null` = Personal, omitted = any). */
+async function lastSwitch(tenantId: string, workspace: string | null | undefined): Promise<string | null> {
+  const [row] = await withTenant(tenantId, (tx) =>
+    tx.select({ switchId: storageMigrations.switchId }).from(storageMigrations)
+      .where(and(
+        eq(storageMigrations.tenantId, tenantId),
+        ...(workspace === undefined ? [] : [coversWorkspace(workspace)]),
+      ))
+      .orderBy(desc(storageMigrations.createdAt))
+      .limit(1),
+  );
+  return row?.switchId ?? null;
+}
+
+const coversWorkspace = (companyId: string | null) =>
+  sql`(${storageMigrations.scopeWorkspaces} IS NULL OR ${storageMigrations.scopeWorkspaces} @> ${JSON.stringify([companyId ?? PERSONAL_SCOPE])}::jsonb)`;
 
 /** True while a move is queued or running for this tenant. */
 export async function hasActiveMigration(tenantId: string): Promise<boolean> {
@@ -226,19 +253,20 @@ export interface LeftBehind {
   /** Roughly, from the sizes on record. */
   bytes: number;
   movedBytes: number;
+  /** What moving them now could use: the rest of that switch's free amount plus unused add-on GB. */
+  availableBytes: number;
   /** The user chose to skip them. */
   dismissed: boolean;
 }
 
 /** The last finished run that covered a workspace (`null` = Personal). */
 async function lastRunCovering(tenantId: string, companyId: string | null) {
-  const key = companyId ?? PERSONAL_SCOPE;
   const [row] = await withTenant(tenantId, (tx) =>
     tx.select().from(storageMigrations)
       .where(and(
         eq(storageMigrations.tenantId, tenantId),
         sql`${storageMigrations.status} IN ('done', 'partial')`,
-        sql`(${storageMigrations.scopeWorkspaces} IS NULL OR ${storageMigrations.scopeWorkspaces} @> ${JSON.stringify([key])}::jsonb)`,
+        coversWorkspace(companyId),
       ))
       .orderBy(desc(storageMigrations.createdAt))
       .limit(1),
@@ -255,6 +283,7 @@ export async function getLeftBehind(tenantId: string, companyId: string | null):
     files: row.deferredFiles,
     bytes: row.deferredBytes,
     movedBytes: row.movedBytes,
+    availableBytes: (await getMigrationAllowance(tenantId, row.switchId)).remainingBytes,
     dismissed: Boolean(row.deferredDismissedAt),
   };
 }
@@ -375,11 +404,14 @@ export async function runMigrationJob(args: {
         ? { provider: current.leaveProvider as StorageProvider, companyId: current.leaveCompanyId ?? null }
         : null;
 
+      const allowance = await getMigrationAllowance(tenantId, current?.switchId);
       outcome = await migrateTenantFiles({
         tenantId,
         actor,
         scope: current?.scopeWorkspaces ?? null,
-        allowanceBytes: (await getMigrationAllowance(tenantId)).remainingBytes,
+        allowanceBytes: allowance.remainingBytes,
+        freeBytes: allowance.freeLeftBytes,
+        switchId: current?.switchId,
         jobId,
         hooks: {
           onProgress: async (p) => {
