@@ -1,0 +1,27 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>DocsNX</title>
+<link rel="stylesheet" href="/styles.css">
+<style>
+:root{--font-inter:system-ui;--font-outfit:system-ui}
+#connection{position:fixed;top:env(safe-area-inset-top,0px);left:0;right:0;background:#172554;color:white;text-align:center;padding:12px;z-index:2147483647;font:14px system-ui}
+#connection button{margin-left:12px;text-decoration:underline}
+</style>
+</head>
+<body class="font-sans">
+<div id="connection" role="alert" hidden>Can't reach DocsNX. Check your connection.<button id="retry">Retry</button></div>
+<div id="root">Loading DocsNX…</div>
+<script type="module">
+  // Old hosted builds installed the website's service worker. A controlled
+  // request would bypass Android's API routing until the next navigation.
+  if ('serviceWorker' in navigator) {
+    const workers = await navigator.serviceWorker.getRegistrations()
+    const removed = await Promise.all(workers.map(worker => worker.unregister()))
+    if (navigator.serviceWorker.controller && removed.some(Boolean)) location.reload()
+    else await import('/app.js')
+  } else await import('/app.js')
+</script>
+</body></html>

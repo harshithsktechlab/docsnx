@@ -7,6 +7,10 @@ import android.os.Looper;
 import androidx.activity.EdgeToEdge;
 
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
 
 public class MainActivity extends BridgeActivity {
 
@@ -74,6 +78,20 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                android.net.Uri uri = request.getUrl();
+                String path = uri.getEncodedPath();
+                // Let WebView perform real HTTPS requests, including POST bodies and cookies.
+                // Never fall through to the network for local page or bundle requests.
+                if ("https".equals(uri.getScheme()) && bridge.getHost().equals(uri.getHost())
+                        && path != null && (path.startsWith("/api/") || path.startsWith("/uploads/"))) {
+                    return null;
+                }
+                return super.shouldInterceptRequest(view, request);
+            }
+        });
         EdgeToEdge.enable(this);
         handler.postDelayed(fixSafeArea, 500);
     }

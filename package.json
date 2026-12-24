@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "android:build": "node --experimental-strip-types mobile/build.mts && cap sync android",
+    "android:run": "npm run android:build && cap run android --no-sync",
     "test-server": "next dev -p 3005",
     "dev": "next dev --turbo",
     "build": "node --max-old-space-size=4096 ./node_modules/next/dist/bin/next build",
@@ -67,6 +69,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "esbuild": "0.28.1",
     "@axe-core/playwright": "^4.12.1",
     "@capacitor/cli": "8.5.2",
     "@playwright/test": "^1.61.1",

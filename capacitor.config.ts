@@ -3,8 +3,11 @@ import type { CapacitorConfig } from "@capacitor/cli";
 const config: CapacitorConfig = {
   appId: "com.hsktechlab.docsnx",
   appName: "DocsNX",
+  webDir: "www",
   server: {
-    url: "https://www.docsnx.com",
+    // Local WebView origin, preserving same-site HttpOnly API sessions.
+    hostname: "www.docsnx.com",
+    androidScheme: "https",
     cleartext: false,
   },
   plugins: {
