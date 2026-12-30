@@ -267,7 +267,7 @@ export default async function LandingPage() {
               alt={APP_NAME}
               width={64}
               height={64}
-              className="mx-auto object-contain w-auto h-auto opacity-50 hover:opacity-100 transition-opacity rounded-xl border border-border/50 p-2 bg-background/50 shadow-sm"
+              className="mx-auto object-contain h-16 w-auto max-w-full opacity-50 hover:opacity-100 transition-opacity rounded-xl border border-border/50 p-2 bg-background/50 shadow-sm"
             />
           </Link>
           <div className="flex justify-center gap-6 mb-4 text-sm font-medium text-muted-foreground">

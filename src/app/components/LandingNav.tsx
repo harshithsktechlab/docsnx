@@ -42,7 +42,7 @@ export default function LandingNav() {
                 alt={APP_NAME}
                 width={40}
                 height={40}
-                className="object-contain w-auto h-auto rounded-lg border border-border/50 p-0.5 bg-background/50 shadow-sm"
+                className="object-contain h-10 w-auto max-w-[7rem] shrink-0 rounded-lg border border-border/50 p-0.5 bg-background/50 shadow-sm"
               />
               <BrandWordmark className="text-2xl font-black tracking-tight" />
             </Link>
@@ -54,7 +54,7 @@ export default function LandingNav() {
             <a href="#pricing" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">Pricing</a>
             
             <div className="flex items-center gap-4 ml-4 pl-4 border-l border-border/50">
-              <Link href="/login" className="text-sm font-bold text-foreground hover:text-primary transition-colors">
+              <Link href="/login" className="text-sm font-bold whitespace-nowrap text-foreground hover:text-primary transition-colors">
                 Log in
               </Link>
               <Link href="/register" className="text-sm font-bold bg-primary text-primary-foreground px-5 py-2.5 rounded-full hover:bg-primary/90 transition-all shadow-glow hover:shadow-none hover:scale-105 active:scale-95">
@@ -76,7 +76,7 @@ export default function LandingNav() {
           </div>
 
           <div className="md:hidden flex items-center gap-4">
-            <Link href="/login" className="text-sm font-bold text-foreground hover:text-primary transition-colors">
+            <Link href="/login" className="text-sm font-bold whitespace-nowrap text-foreground hover:text-primary transition-colors">
               Log in
             </Link>
             <button onClick={() => setMobileMenuOpen(!mobileMenuOpen)} className="text-foreground p-2">

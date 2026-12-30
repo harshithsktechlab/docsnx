@@ -25,7 +25,7 @@ import { NextResponse } from 'next/server';
 import { and, count, eq, isNull } from 'drizzle-orm';
 import { db, withTenant } from '@/lib/db';
 import { companies, tenants, users } from '@/db/schema';
-import { seatAllowance, seatPredicate } from '@/lib/account/seatCounts';
+import { activeAddonSeats, seatAllowance, seatPredicate } from '@/lib/account/seatCounts';
 import { getUserFromRequest } from '@/lib/auth';
 import {
   ACCOUNT_AXES,
@@ -154,9 +154,11 @@ export async function GET(req: Request) {
     });
 
     // Plan + extras + live add-ons, through the helper /api/users enforces with.
-    const [personalSeats, perCompanySeats] = await Promise.all([
+    const [personalSeats, perCompanySeats, addonCompanies] = await Promise.all([
       seatAllowance(user.tenantId, 'personal'),
       seatAllowance(user.tenantId, 'business'),
+      // "Additional company" add-ons, which POST /api/companies also counts.
+      activeAddonSeats(user.tenantId, 'extraCompanies'),
     ]);
 
     const axisPayload = (axis: AccountAxis) => {
@@ -189,7 +191,7 @@ export async function GET(req: Request) {
           : { used: usage.personal, limit: personalSeats },
         // Only the business axis meters companies; a household has none.
         ...(axis === 'business'
-          ? { companies: { used: usage.companies, limit: companyQuota(plan, tenant) } }
+          ? { companies: { used: usage.companies, limit: companyQuota(plan, tenant) + addonCompanies } }
           : {}),
       };
     };

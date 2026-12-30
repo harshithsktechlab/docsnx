@@ -4,6 +4,7 @@
 
 import { canDisplayPdf, previewKind } from '@/lib/records/inlineRender';
 import { extensionForMime } from '@/lib/records/uploadTypes';
+import { MAX_SHARE_DOCUMENTS } from './shares/limits';
 
 /**
  * Resolves a dynamic API URL for uploaded files served securely from the backend.
@@ -740,7 +741,8 @@ async function fetchRecordFiles(item) {
  * retry exists. Where nothing is registered — SSR, unit tests — sharing behaves
  * as it would without one, so this is additive.
  *
- * @param {(payload: object, reason: 'needs-gesture'|'unsupported') => Promise<object|null>} fn
+ * @param {(payload: object|null, reason: 'needs-gesture'|'unsupported'|'choose',
+ *          direct?: {documentIds: string[], loading: Promise<object>}) => Promise<object|null>} fn
  * @returns {() => void} unregister
  */
 let shareGate = null;
@@ -956,6 +958,16 @@ async function takeWarm(items) {
 }
 
 /**
+ * The vault document behind every item, or null when any item is not one
+ * (text-only records, legacy /uploads files).
+ */
+export function shareDocumentIds(items) {
+  const ids = items.map((i) => /^\/api\/(?:records\/[^/]+|documents)\/([0-9a-f-]{36})\/file/i
+    .exec(i.filePath || '')?.[1]);
+  return ids.every(Boolean) && ids.length <= MAX_SHARE_DOCUMENTS ? ids : null;
+}
+
+/**
  * Share several records.
  *
  * Hands over the FILES themselves — that is what "share these documents" means
@@ -978,19 +990,34 @@ export async function shareRecords(items) {
     return { success: false, method: null, reason: 'failed' };
   }
 
-  const payload = (await takeWarm(items)) || (await prepareShare(items));
+  // Stored documents can also be emailed or sent as a secure link, so Share
+  // opens the choices at once and the files load behind them.
+  const documentIds = shareDocumentIds(items);
+  let payload = null;
+  let chosen = null;
+  if (shareGate && documentIds) {
+    const loading = (async () => (await takeWarm(items)) || prepareShare(items))();
+    chosen = await shareGate(null, 'choose', { documentIds, loading });
+    // Closed, emailed or linked before the files were needed.
+    if (chosen && !chosen.payload) {
+      return { omitted: 0, denied: 0, failed: 0, hadFiles: true, method: null, ...chosen };
+    }
+    payload = chosen?.payload ?? await loading;
+  } else {
+    payload = (await takeWarm(items)) || (await prepareShare(items));
+  }
   // `denied` on every attachment and nothing fetched is a permission answer,
   // and saying so beats "could not share".
   const noPermission = payload.files.length === 0
     && payload.denied > 0
     && payload.failed === 0;
 
-  let result = await performShare(payload);
+  let result = chosen ?? await performShare(payload);
 
   // The activation expired during the fetch, or this browser has no share sheet
   // at all. Both are recoverable by asking the user for one more tap — which is
   // what the gate is — rather than quietly copying text they did not ask for.
-  if (result.reason === 'needs-gesture' || result.reason === 'unsupported') {
+  if (!chosen && (result.reason === 'needs-gesture' || result.reason === 'unsupported')) {
     const gated = shareGate ? await shareGate(payload, result.reason) : null;
     if (gated) result = gated;
     else if (result.reason === 'unsupported') result = await copyShareText(payload);

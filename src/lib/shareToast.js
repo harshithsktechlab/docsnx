@@ -39,6 +39,8 @@ export function reportShareResult(result) {
       toast.success('Details copied to clipboard');
       return;
     }
+    // The share popup has already said what happened.
+    if (method === 'email' || method === 'link') return;
     if (method === 'download') {
       toast.success('Saved to your device');
       return;

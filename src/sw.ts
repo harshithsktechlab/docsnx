@@ -121,6 +121,9 @@ const NEVER_CACHED = [
   /^\/api\/documents\/[^/]+\/file$/,
   /^\/api\/documents\/bulk-download$/,
   /^\/api\/uploads\//,
+  // Public secure-link pages and their files: a revoked or expired link must
+  // not keep opening from a cache.
+  /^\/s\//,
 ];
 
 const serwist = new Serwist({

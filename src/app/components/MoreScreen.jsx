@@ -228,7 +228,7 @@ export default function MoreScreen({ companyId = null }) {
                           <Icon size={16} />
                         </span>
                         <span className="flex flex-col gap-0.5 min-w-0 text-left">
-                          <span className="text-sm font-bold text-foreground truncate">{mod.name}</span>
+                          <span className="text-sm font-bold text-foreground break-words">{mod.name}</span>
                           <span className="text-xs font-medium text-muted-foreground">
                             {mod.subCategories.length} sub-categor{mod.subCategories.length === 1 ? 'y' : 'ies'}
                           </span>

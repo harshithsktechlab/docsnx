@@ -2807,3 +2807,20 @@ export const companyAccessRelations = relations(companyAccess, ({ one }) => ({
   user: one(users, { fields: [companyAccess.userId], references: [users.id] }),
   company: one(companies, { fields: [companyAccess.companyId], references: [companies.id] }),
 }));
+
+/** Secure links and email sends of documents (drizzle/0117). */
+export const documentShares = pgTable("document_shares", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  kind: varchar("kind", { length: 8 }).notNull(),
+  documentIds: uuid("document_ids").array().notNull(),
+  /** SHA-256 of the link's token. The token itself is never stored. */
+  tokenHash: varchar("token_hash", { length: 64 }),
+  recipientEmail: varchar("recipient_email", { length: 254 }),
+  expiresAt: timestamp("expires_at", { withTimezone: true }),
+  revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  openCount: integer("open_count").notNull().default(0),
+  lastOpenedAt: timestamp("last_opened_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
