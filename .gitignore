@@ -70,7 +70,6 @@ public/uploads/
 
 # Playwright run artifacts
 /test-results/
-/www/
 
 # the full brand kit (PDF, reference board, every icon size); only the files the app
 # references are copied into public/
