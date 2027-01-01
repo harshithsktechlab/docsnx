@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
+import { Button } from '@/components/ui/button';
 import { Menu, X } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { FontSizeToggle } from '@/components/FontSizeToggle';
@@ -28,89 +29,111 @@ export default function LandingNav() {
   }, []);
 
   return (
-    <nav className={`fixed top-0 w-full z-50 transition-all duration-300 border-b ${scrolled ? 'bg-background/80 backdrop-blur-glass border-border shadow-sm' : 'bg-transparent border-transparent'}`}>
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex justify-between items-center h-20">
+    <nav
+      style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
+      className={`fixed inset-x-0 top-0 z-50 w-full border-b transition-all duration-300 ${scrolled ? 'border-border bg-background/80 shadow-sm backdrop-blur-glass' : 'border-transparent bg-transparent'}`}
+    >
+      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+        <div className="flex h-20 items-center justify-between">
           <div className="flex items-center gap-3">
             {/* Neither the mark nor the wordmark depends on the theme any
                 more, so the brand no longer waits for `mounted` — it is in
                 the server HTML and there is no blank corner on first paint. */}
-            <Link href="/" className="flex items-center gap-2">
+            <Link href="/" className="flex min-w-0 items-center gap-2">
               <Image
                 src={APP_MARK}
                 unoptimized
                 alt={APP_NAME}
                 width={40}
                 height={40}
-                className="object-contain h-10 w-auto max-w-[7rem] shrink-0 rounded-lg border border-border/50 p-0.5 bg-background/50 shadow-sm"
+                className="size-10 shrink-0 rounded-lg border border-border/50 bg-background/50 object-contain p-0.5 shadow-sm md:w-auto md:max-w-28"
               />
-              <BrandWordmark className="text-2xl font-black tracking-tight" />
+              <BrandWordmark className="whitespace-nowrap text-2xl font-black tracking-tight" />
             </Link>
           </div>
-          
-          <div className="hidden md:flex items-center gap-8">
-            <a href="#features" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">Features</a>
-            <a href="#security" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">Security</a>
-            <a href="#pricing" className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">Pricing</a>
-            
-            <div className="flex items-center gap-4 ml-4 pl-4 border-l border-border/50">
-              <Link href="/login" className="text-sm font-bold whitespace-nowrap text-foreground hover:text-primary transition-colors">
+
+          <div className="hidden items-center gap-8 md:flex">
+            <Link href="#features" className="text-sm font-medium text-muted-foreground transition-colors hover:text-foreground">Features</Link>
+            <Link href="#security" className="text-sm font-medium text-muted-foreground transition-colors hover:text-foreground">Security</Link>
+            <Link href="#pricing" className="text-sm font-medium text-muted-foreground transition-colors hover:text-foreground">Pricing</Link>
+
+            <div className="ml-4 flex items-center gap-4 border-l border-border/50 pl-4">
+              <Link href="/login" className="whitespace-nowrap text-sm font-bold text-foreground transition-colors hover:text-primary">
                 Log in
               </Link>
-              <Link href="/register" className="text-sm font-bold bg-primary text-primary-foreground px-5 py-2.5 rounded-full hover:bg-primary/90 transition-all shadow-glow hover:shadow-none hover:scale-105 active:scale-95">
+              <Link href="/register" className="rounded-full bg-primary px-5 py-2.5 text-sm font-bold text-primary-foreground shadow-glow transition-all hover:scale-105 hover:bg-primary/90 hover:shadow-none active:scale-95">
                 Get Started
               </Link>
               {/* Controls */}
               {mounted && (
                 <div className="flex items-center gap-3">
                   <FontSizeToggle />
-                  <button 
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    aria-label={resolvedTheme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
                     onClick={() => setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')}
-                    className="p-2 rounded-full bg-muted/50 text-muted-foreground hover:text-foreground transition-colors h-[34px] w-[34px] flex items-center justify-center"
+                    className="size-9 rounded-full bg-muted/50 p-2 text-muted-foreground transition-colors hover:text-foreground"
                   >
                     {resolvedTheme === 'dark' ? '☀️' : '🌙'}
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>
           </div>
 
-          <div className="md:hidden flex items-center gap-4">
-            <Link href="/login" className="text-sm font-bold whitespace-nowrap text-foreground hover:text-primary transition-colors">
+          <div className="flex items-center gap-4 md:hidden">
+            <Link href="/login" className="whitespace-nowrap text-sm font-bold text-foreground transition-colors hover:text-primary">
               Log in
             </Link>
-            <button onClick={() => setMobileMenuOpen(!mobileMenuOpen)} className="text-foreground p-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={mobileMenuOpen}
+              aria-controls="landing-mobile-menu"
+              onClick={() => setMobileMenuOpen(open => !open)}
+              className="size-10 p-2 text-foreground"
+            >
               {mobileMenuOpen ? <X size={24} /> : <Menu size={24} />}
-            </button>
+            </Button>
           </div>
         </div>
       </div>
 
       {/* Mobile Menu */}
       {mobileMenuOpen && (
-        <div className="md:hidden border-t border-border bg-background/95 backdrop-blur-glass p-4 flex flex-col gap-4 shadow-xl absolute w-full top-20 left-0">
-          <a href="#features" onClick={() => setMobileMenuOpen(false)} className="text-base font-medium text-foreground p-3 rounded-md hover:bg-muted/50 transition-colors">Features</a>
-          <a href="#security" onClick={() => setMobileMenuOpen(false)} className="text-base font-medium text-foreground p-3 rounded-md hover:bg-muted/50 transition-colors">Security</a>
-          <a href="#pricing" onClick={() => setMobileMenuOpen(false)} className="text-base font-medium text-foreground p-3 rounded-md hover:bg-muted/50 transition-colors">Pricing</a>
-          
-          <div className="border-t border-border/50 pt-4 mt-2 flex flex-col gap-3">
-            <Link href="/register" onClick={() => setMobileMenuOpen(false)} className="text-base font-bold bg-primary text-primary-foreground px-5 py-3 rounded-full text-center shadow-lg hover:bg-primary/90 active:scale-95 transition-all">
+        <div
+          id="landing-mobile-menu"
+          style={{ top: 'calc(5rem + env(safe-area-inset-top, 0px))' }}
+          className="absolute left-0 flex w-full flex-col gap-4 border-t border-border bg-background/95 p-4 shadow-xl backdrop-blur-glass md:hidden"
+        >
+          <Link href="#features" onClick={() => setMobileMenuOpen(false)} className="rounded-md p-3 text-base font-medium text-foreground transition-colors hover:bg-muted/50">Features</Link>
+          <Link href="#security" onClick={() => setMobileMenuOpen(false)} className="rounded-md p-3 text-base font-medium text-foreground transition-colors hover:bg-muted/50">Security</Link>
+          <Link href="#pricing" onClick={() => setMobileMenuOpen(false)} className="rounded-md p-3 text-base font-medium text-foreground transition-colors hover:bg-muted/50">Pricing</Link>
+
+          <div className="mt-2 flex flex-col gap-3 border-t border-border/50 pt-4">
+            <Link href="/register" onClick={() => setMobileMenuOpen(false)} className="rounded-full bg-primary px-5 py-3 text-center text-base font-bold text-primary-foreground shadow-lg transition-all hover:bg-primary/90 active:scale-95">
               Get Started
             </Link>
           </div>
           {mounted && (
-            <div className="flex flex-col gap-3 mt-2 border-t border-border/50 pt-4 pb-2">
+            <div className="mt-2 flex flex-col gap-3 border-t border-border/50 pb-2 pt-4">
               <div className="flex justify-center">
                 <FontSizeToggle />
               </div>
-              <button 
+              <Button
+                type="button"
+                variant="ghost"
                 onClick={() => {
                   setTheme(resolvedTheme === 'dark' ? 'light' : 'dark');
                 }}
-                className="p-3 rounded-full bg-muted/50 text-foreground flex items-center gap-2 hover:bg-muted transition-colors w-full justify-center"
+                className="h-auto w-full rounded-full bg-muted/50 p-3 text-base font-normal text-foreground"
               >
                 {resolvedTheme === 'dark' ? '☀️ Switch to Light Mode' : '🌙 Switch to Dark Mode'}
-              </button>
+              </Button>
             </div>
           )}
         </div>
