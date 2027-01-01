@@ -124,3 +124,34 @@ describe('ShareGate', () => {
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining('Passport'));
   });
 });
+
+describe('ShareGate — a stored document', () => {
+  const ID = '11111111-1111-4111-8111-111111111111';
+  const STORED = { ...RECORD, filePath: `/api/records/documents/${ID}/file` };
+
+  it('offers email and a secure link, even where the browser cannot share', async () => {
+    Object.defineProperty(navigator, 'share', { configurable: true, value: undefined });
+    render(<ShareGate />);
+
+    const pending = shareRecords([STORED]);
+
+    expect(await screen.findByRole('button', { name: /Send by email/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Secure link/ })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Share to apps/ })).toBeNull();
+
+    fireEvent.keyDown(document.body, { key: 'Escape', code: 'Escape' });
+    await expect(pending).resolves.toMatchObject({ success: false, reason: 'dismissed' });
+  });
+
+  it('still hands the file to the device from "Share to apps"', async () => {
+    render(<ShareGate />);
+
+    const pending = shareRecords([STORED]);
+    const button = await screen.findByRole('button', { name: /Share to apps/ });
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button);
+
+    await expect(pending).resolves.toMatchObject({ success: true, method: 'share-files' });
+    expect((share.mock.calls[0][0] as any).files[0].name).toBe('passport.pdf');
+  });
+});

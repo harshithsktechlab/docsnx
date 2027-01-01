@@ -42,7 +42,7 @@ describe('switching to another OneDrive account', () => {
     expect(saveConnection).not.toHaveBeenCalled();
     // Not switching provider, so no provider change and no "leave" drive.
     expect(activateProvider).not.toHaveBeenCalled();
-    expect(ensureMigration).toHaveBeenCalledWith({ tenantId: 't1', actor: initiator, req });
+    expect(ensureMigration).toHaveBeenCalledWith({ tenantId: 't1', actor: initiator, req, newSwitch: true });
   });
 
   it('treats the same account (any letter case) as a plain sign-in again: nothing replaced, nothing to move', async () => {

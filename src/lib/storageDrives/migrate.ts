@@ -48,7 +48,7 @@ import type { StorageContext, StorageProvider } from './types';
  * one right after it, so there is no moment at which it cannot be opened.
  *
  * ── THE ALLOWANCE ──────────────────────────────────────────────────────────
- * An account may only upload so many bytes (see allowance.ts). A record's files
+ * A switch may only upload so many bytes (see allowance.ts). A record's files
  * move together or not at all: one that does not fit what is left is DEFERRED —
  * it stays where it is and keeps opening — and smaller records still move. A
  * deferred record is not a failure.
@@ -83,7 +83,8 @@ export interface MigrationOutcome {
 }
 
 /** What is left of the allowance, shared by every store of one run. */
-interface Budget { left: number; }
+/** `freeLeft` is the part of `left` that is free; the rest is bought add-on GB. */
+interface Budget { left: number; freeLeft: number; switchId?: string; }
 
 /** A file that would take the run past its allowance. */
 class OverAllowance extends Error {
@@ -385,6 +386,9 @@ async function migrateStore(args: {
       if (replaced.has(old)) charged += costs.get(old) ?? 0;
       else await discard(next);
     }
+    // The free amount is used first; only what is over it comes out of bought GB.
+    const fromFree = Math.min(charged, args.budget.freeLeft);
+    args.budget.freeLeft -= fromFree;
     args.budget.left -= charged;
 
     await withTenant(tenantId, async (tx) => {
@@ -418,7 +422,15 @@ async function migrateStore(args: {
       // Charged with the commit, so a restart or a retry cannot refill the allowance.
       if (args.jobId && charged > 0) {
         await tx.update(storageMigrations)
-          .set({ movedBytes: sql`${storageMigrations.movedBytes} + ${charged}` })
+          .set({
+            movedBytes: sql`${storageMigrations.movedBytes} + ${charged}`,
+            addonBytes: sql`${storageMigrations.addonBytes} + ${charged - fromFree}`,
+            // Another switch may have joined this run meanwhile: its free amount is not ours to use.
+            ...(args.budget.switchId ? {
+              freeUsedBytes: sql`${storageMigrations.freeUsedBytes}
+                + CASE WHEN ${storageMigrations.switchId} = ${args.budget.switchId} THEN ${fromFree}::bigint ELSE 0 END`,
+            } : {}),
+          })
           .where(and(eq(storageMigrations.id, args.jobId), eq(storageMigrations.tenantId, tenantId)));
       }
     });
@@ -445,6 +457,9 @@ export async function migrateTenantFiles(args: {
   scope?: readonly string[] | null;
   /** The most bytes this pass may upload; omitted means no limit. */
   allowanceBytes?: number;
+  /** The part of `allowanceBytes` that is this switch's free amount; omitted means all of it. */
+  freeBytes?: number;
+  switchId?: string;
   jobId?: string;
 }): Promise<MigrationOutcome> {
   const { tenantId, hooks } = args;
@@ -456,7 +471,8 @@ export async function migrateTenantFiles(args: {
     totalFiles: 0, doneFiles: 0, error: null, sourceKeys: [],
     movedBytes: 0, deferredFiles: 0, deferredBytes: 0,
   };
-  const budget: Budget = { left: args.allowanceBytes ?? Number.POSITIVE_INFINITY };
+  const left = args.allowanceBytes ?? Number.POSITIVE_INFINITY;
+  const budget: Budget = { left, freeLeft: args.freeBytes ?? left, switchId: args.switchId };
   const sourceKeys = new Set<string>();
   const report = async () => hooks?.onProgress?.({
     totalStores: out.totalStores, processedStores: out.processedStores,

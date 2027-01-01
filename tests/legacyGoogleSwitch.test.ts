@@ -135,7 +135,7 @@ describe('switching Personal Google to another account', () => {
     expect(updatesTo(schema.vaultJsonFiles).length).toBeGreaterThanOrEqual(1);
     expect(updatesTo(schema.passwords).length).toBeGreaterThanOrEqual(1);
 
-    expect(ensureMigration).toHaveBeenCalledWith({ tenantId: 't1', actor: initiator, req });
+    expect(ensureMigration).toHaveBeenCalledWith({ tenantId: 't1', actor: initiator, req, newSwitch: true });
   });
 
   it('does nothing when the same account signs in again', async () => {

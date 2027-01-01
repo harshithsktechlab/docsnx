@@ -19,6 +19,7 @@ import { toast } from 'sonner';
 import UnifiedCheckoutModal from './UnifiedCheckoutModal';
 import PageContainer from '@/app/components/PageContainer';
 import ConnectDialog, { fetchConnectOptions } from '@/app/components/ConnectDialog';
+import CompanySetup from '@/app/components/CompanySetup';
 import { offerFor } from '@/lib/connect/offer';
 import { RETURN_MESSAGES } from '@/lib/emailSync/returnMessages';
 import { apiCall } from '@/lib/net/apiRequest';
@@ -105,6 +106,8 @@ export default function BillingPage() {
   // Holds the half the tenant HAD ('personal' | 'business'), captured before
   // the refetch flips `accountType` to 'both'; null keeps the dialog closed.
   const [upgradedFrom, setUpgradedFrom] = useState(null);
+  // A combined purchase on an account with no company: offered here, dismissible.
+  const [offerCompany, setOfferCompany] = useState(false);
 
   /**
    * The cart, keyed by axis: at most one plan per half of the account.
@@ -456,6 +459,23 @@ export default function BillingPage() {
     setIsCheckoutOpen(true);
   };
 
+  /**
+   * What the account looks like now that the plan has landed. An unread answer
+   * leaves both unknown, and `afterPurchase` then behaves as it did before.
+   */
+  const readAccountShape = async () => {
+    try {
+      const [me, co] = await Promise.all([apiCall('/api/auth/me'), apiCall('/api/companies')]);
+      return {
+        newAccountType: me.json?.user?.tenant?.accountType ?? null,
+        companyCount: co.json?.quota?.used ?? null,
+      };
+    } catch (err) {
+      console.error('[billing] account read after purchase threw', err);
+      return { newAccountType: null, companyCount: null };
+    }
+  };
+
   /** Starts the free trial of the plan in the confirmation dialog. */
   const handleStartTrial = async () => {
     if (!trialPlan) return;
@@ -478,6 +498,7 @@ export default function BillingPage() {
         tenant: currentUser?.tenant,
         accountType: billing?.accountType,
         boughtCombo: false,
+        ...(await readAccountShape()),
       });
       if (next.kind === 'onboarding') {
         setFlash({
@@ -1308,6 +1329,16 @@ export default function BillingPage() {
         and — with both halves and zero companies — no switcher to reach one,
         so the only door is the setup wizard's Companies step.
       */}
+      <Dialog open={offerCompany} onOpenChange={setOfferCompany}>
+        <DialogContent className="sm:max-w-md bg-card border-border/50 shadow-glass">
+          <DialogHeader className="sr-only">
+            <DialogTitle>Add your company</DialogTitle>
+            <DialogDescription>Add a company and choose where its documents are stored.</DialogDescription>
+          </DialogHeader>
+          <CompanySetup onDone={() => setOfferCompany(false)} onDismiss={() => setOfferCompany(false)} />
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={upgradedFrom !== null} onOpenChange={(open) => { if (!open) setUpgradedFrom(null); }}>
         <DialogContent className="sm:max-w-md bg-card border-border/50 shadow-glass">
           <DialogHeader>
@@ -1356,13 +1387,14 @@ export default function BillingPage() {
             removeFromCart(p);
             setSelectedPlanForCheckout((prev) => (prev || []).filter((x) => x.id !== p.id));
           }}
-          onSuccess={() => {
+          onSuccess={async () => {
              // Decided BEFORE the refetch flips `accountType` to 'both'. The
              // rule is in ./afterPurchase.ts, where a test can hold it.
              const next = afterPurchase({
                tenant: currentUser?.tenant,
                accountType: billing?.accountType,
                boughtCombo: (selectedPlanForCheckout || []).some((p) => p?.appliesTo === 'both'),
+               ...(await readAccountShape()),
              });
              // The cart has been paid for; leaving it filled would invite a
              // second purchase of what the tenant now already holds.
@@ -1395,7 +1427,11 @@ export default function BillingPage() {
              refreshCurrentPlan();
              fetchPaymentHistory(activeAxis);
              fetchBillingSummary();
-             if (next.kind === 'widened') setUpgradedFrom(next.from);
+             if (next.kind === 'company') {
+               // Business only: the dashboard is where the shell asks for it.
+               if (next.required) router.push('/dashboard');
+               else setOfferCompany(true);
+             } else if (next.kind === 'widened') setUpgradedFrom(next.from);
              else setShowDrivePrompt(true);
           }}
         />

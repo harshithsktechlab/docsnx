@@ -40,7 +40,7 @@ const AccordionTrigger = React.forwardRef(({ className, children, ...props }, re
     <AccordionPrimitive.Trigger
       ref={ref}
       className={cn(
-        'flex flex-1 items-center justify-between gap-3 py-2.5 min-h-11 touch-manipulation',
+        'flex flex-1 min-w-0 items-center justify-between gap-3 py-2.5 min-h-11 touch-manipulation',
         'text-left text-sm font-semibold text-foreground transition-colors',
         'hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md',
         '[&[data-state=open]>svg]:rotate-180',

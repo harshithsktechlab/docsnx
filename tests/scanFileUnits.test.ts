@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { fileUnitsOf } from '@/lib/records/scanFileUnits';
+import { fileUnitsOf, sourceFileOf } from '@/lib/records/scanFileUnits';
 
 const pdf = (n: number, id = 'a', name = 'Report.pdf') =>
   Array.from({ length: n }, (_, i) => ({
@@ -34,5 +34,31 @@ describe('fileUnitsOf', () => {
     const files = [...pdf(2, 'a'), { fileName: 'z.jpg', originalName: 'z.png', sourceId: 'z' }];
     expect(fileUnitsOf([2, 0, 1, 9], files).map((u) => u.label)).toEqual(['z.png', 'Report.pdf']);
     expect(fileUnitsOf(undefined, files)).toEqual([]);
+  });
+});
+
+describe('sourceFileOf', () => {
+  const picked = (name: string, tag = name) => ({ name, tag });
+
+  it('gives every page of a split PDF the one file that was picked', () => {
+    const files = [picked('Report.pdf')];
+    expect(sourceFileOf(3, pdf(5), files)).toBe(files[0]);
+  });
+
+  it('matches by name, so a file the server skipped does not shift the rest', () => {
+    const files = [picked('locked.pdf'), picked('Report.pdf')];
+    expect(sourceFileOf(0, pdf(2), files)).toBe(files[1]);
+  });
+
+  it('tells two files with the same name apart by upload order', () => {
+    const uploaded = [...pdf(2, 'a'), ...pdf(2, 'b')];
+    const files = [picked('Report.pdf', 'first'), picked('Report.pdf', 'second')];
+    expect(sourceFileOf(1, uploaded, files)).toBe(files[0]);
+    expect(sourceFileOf(2, uploaded, files)).toBe(files[1]);
+  });
+
+  it('gives nothing when the file is no longer held', () => {
+    expect(sourceFileOf(0, pdf(1), [])).toBeNull();
+    expect(sourceFileOf(9, pdf(1), [picked('Report.pdf')])).toBeNull();
   });
 });

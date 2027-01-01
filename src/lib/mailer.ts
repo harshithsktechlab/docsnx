@@ -432,3 +432,50 @@ export async function sendPlanExpiryEmail(opts: {
     return { success: false, error: error.message };
   }
 }
+
+/**
+ * The most file bytes one email may carry, or null when no provider is set up.
+ * Microsoft Graph's plain `sendMail` takes about 3 MB; SMTP and Gmail take 25 MB
+ * after base64, which adds a third.
+ */
+export async function maxEmailAttachmentBytes(): Promise<number | null> {
+  if (!(await getMailer())) return null;
+  const config = await db.query.systemConfigs.findFirst();
+  return (config?.emailProvider === 'graph' ? 3 : 18) * 1_048_576;
+}
+
+/** A member sends their own document(s) to someone, as attachments. */
+export async function sendDocumentShareEmail(opts: {
+  to: string;
+  note: string;
+  senderName: string;
+  senderEmail: string;
+  titles: string[];
+  attachments: { filename: string; content: Buffer; contentType: string }[];
+}) {
+  try {
+    const mailer = await getMailer();
+    if (!mailer) return { success: false, error: 'Email provider not configured' };
+    const { send, from, platformName } = mailer;
+    const esc = (v: string) => v.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+    const oneLine = (v: string) => v.replace(/[\r\n]+/g, ' ');
+    const what = opts.titles.length === 1 ? opts.titles[0] : `${opts.titles.length} documents`;
+    const sender = opts.senderEmail ? `${opts.senderName} (${opts.senderEmail})` : opts.senderName;
+
+    const info = await send({
+      from,
+      to: opts.to,
+      subject: oneLine(`${opts.senderName} shared ${what} with you`).slice(0, 200),
+      text: `${sender} shared the following with you using ${platformName}:\n\n`
+        + `${opts.titles.join('\n')}\n${opts.note ? `\nMessage:\n${opts.note}\n` : ''}`,
+      html: `<p>${esc(sender)} shared the following with you using ${esc(platformName)}:</p>`
+        + `<ul>${opts.titles.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>`
+        + (opts.note ? `<p style="white-space:pre-wrap">${esc(opts.note)}</p>` : ''),
+      attachments: opts.attachments,
+    });
+    return { success: true, messageId: info.messageId };
+  } catch (error: any) {
+    console.error('Failed to send shared document email:', error);
+    return { success: false, error: error.message };
+  }
+}

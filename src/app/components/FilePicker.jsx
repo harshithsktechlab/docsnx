@@ -17,8 +17,8 @@
  * Type checking here is a courtesy — the POST route validates again with the
  * same list, because `accept` is a picker filter that a request can ignore.
  */
-import { useId, useRef } from 'react';
-import { FileText, Paperclip, X } from 'lucide-react';
+import { useId, useRef, useState } from 'react';
+import { Eye, FileText, Paperclip, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { cn } from '@/lib/utils';
@@ -27,6 +27,7 @@ import {
   UPLOAD_ACCEPT_LABEL,
 } from '@/lib/records/uploadTypes';
 import { prepareUploadFile } from '@/lib/records/fileSnapshot';
+import LocalFilePreviewDialog from '@/components/records/LocalFilePreviewDialog';
 
 /** Bytes as something a person reads without counting zeroes. */
 function formatSize(bytes) {
@@ -46,6 +47,7 @@ export default function FilePicker({
   disabled = false,
 }) {
   const inputRef = useRef(null);
+  const [viewing, setViewing] = useState(false);
   const id = useId();
 
   /**
@@ -100,6 +102,17 @@ export default function FilePicker({
             <span className="text-xs text-muted-foreground">{formatSize(file.size)}</span>
           </span>
           <div className="ml-auto flex shrink-0 items-center gap-1">
+            {/* Looking changes nothing, so it stays usable while the form is busy. */}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-8 gap-1 text-xs"
+              onClick={() => setViewing(true)}
+            >
+              <Eye size={14} />
+              View
+            </Button>
             <Button
               type="button"
               variant="ghost"
@@ -138,6 +151,8 @@ export default function FilePicker({
           Choose a file
         </Button>
       )}
+
+      <LocalFilePreviewDialog file={viewing ? file : null} onClose={() => setViewing(false)} />
 
       {error ? (
         <p className="text-xs font-medium text-danger-text">{error}</p>

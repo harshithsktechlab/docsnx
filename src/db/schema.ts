@@ -1349,7 +1349,7 @@ export const systemConfigs = pgTable("system_configs", {
   maxScanFiles: integer("max_scan_files"),
   maxScanPages: integer("max_scan_pages"),
   maxScanBytes: integer("max_scan_bytes"),
-  /** Free drive-to-drive migration per account, in GB (0111). NULL = built-in default. */
+  /** Free drive-to-drive migration per switch, in GB (0111, 0116). NULL = built-in default. */
   maxMigrationGb: integer("max_migration_gb"),
   /** Daily "delete the old drive's data?" reminders per switch (0112). NULL = built-in default. */
   oldDriveReminderDays: integer("old_drive_reminder_days"),
@@ -2199,8 +2199,13 @@ export const storageMigrations = pgTable("storage_migrations", {
   // File-level progress: files that need copying (known after the scan) and files handled so far.
   totalFiles: integer("total_files").default(0).notNull(),
   doneFiles: integer("done_files").default(0).notNull(),
-  // Bytes this run uploaded (0111). Summed over the tenant, it is the used part of the allowance.
+  // Bytes this run uploaded (0111).
   movedBytes: bigint("moved_bytes", { mode: 'number' }).default(0).notNull(),
+  // The free allowance is per switch (0116): retries of a switch share its id. Of the uploaded
+  // bytes, those taken from that switch's free amount, and those taken from bought add-on GB.
+  switchId: uuid("switch_id").defaultRandom().notNull(),
+  freeUsedBytes: bigint("free_used_bytes", { mode: 'number' }).default(0).notNull(),
+  addonBytes: bigint("addon_bytes", { mode: 'number' }).default(0).notNull(),
   // Left on the old drive because the allowance ran out, and whether the user chose to skip them.
   deferredFiles: integer("deferred_files").default(0).notNull(),
   deferredBytes: bigint("deferred_bytes", { mode: 'number' }).default(0).notNull(),
@@ -2238,6 +2243,7 @@ export const storageCleanups = pgTable("storage_cleanups", {
   noticesSent: integer("notices_sent").default(0).notNull(),
   lastNoticeOn: date("last_notice_on", { mode: 'string' }),
   skippedAt: timestamp("skipped_at", { withTimezone: true }),
+  dismissedAt: timestamp("dismissed_at", { withTimezone: true }), // a finished card closed by the admin
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
   deletedFiles: integer("deleted_files").default(0).notNull(),
   lastError: text("last_error"),
@@ -2801,3 +2807,20 @@ export const companyAccessRelations = relations(companyAccess, ({ one }) => ({
   user: one(users, { fields: [companyAccess.userId], references: [users.id] }),
   company: one(companies, { fields: [companyAccess.companyId], references: [companies.id] }),
 }));
+
+/** Secure links and email sends of documents (drizzle/0117). */
+export const documentShares = pgTable("document_shares", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  tenantId: uuid("tenant_id").references(() => tenants.id, { onDelete: 'cascade' }).notNull(),
+  createdBy: uuid("created_by").references(() => users.id, { onDelete: 'cascade' }).notNull(),
+  kind: varchar("kind", { length: 8 }).notNull(),
+  documentIds: uuid("document_ids").array().notNull(),
+  /** SHA-256 of the link's token. The token itself is never stored. */
+  tokenHash: varchar("token_hash", { length: 64 }),
+  recipientEmail: varchar("recipient_email", { length: 254 }),
+  expiresAt: timestamp("expires_at", { withTimezone: true }),
+  revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  openCount: integer("open_count").notNull().default(0),
+  lastOpenedAt: timestamp("last_opened_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});

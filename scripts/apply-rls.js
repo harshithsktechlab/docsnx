@@ -58,6 +58,8 @@ const tenantScopedTables = [
   // Which files a move left on the old drive, for the "delete old data" step (drizzle/0112).
   'storage_cleanups',
   'storage_cleanup_files',
+  // Secure links and email sends of documents (drizzle/0117).
+  'document_shares',
   'payments',
   // Vault. These hold wrapped key material and Drive pointers — a missing
   // policy here would let one tenant enumerate another's wrapped keys.

@@ -60,6 +60,8 @@ import { Badge } from '@/components/ui/badge';
 import { Separator } from '@/components/ui/separator';
 import { PWABanner } from '@/components/PWABanner';
 import DriveConnectPrompt from '@/app/components/DriveConnectPrompt';
+import CompanySetup from '@/app/components/CompanySetup';
+import { needsCompanySetup, isCompanySetupExempt } from '@/lib/companySetup';
 import { usePushNotifications } from '@/lib/usePushNotifications';
 import { FontSizeToggle } from '@/components/FontSizeToggle';
 import { ThemeToggle, useAppTheme } from '@/components/ThemeToggle';
@@ -1174,7 +1176,16 @@ export default function Shell({ children }) {
       ];
 
   // The centre `+` belongs to the everyday four-tab rows only.
-  const showUploadAction = !!user && !planLocked && user.role !== 'SUPER_ADMIN' && canAddAnywhere;
+  // A business-only account with no company gets the setup step instead of a
+  // Personal page that would answer "Forbidden" — see src/lib/companySetup.ts.
+  const companySetup = !!user && !isCompanySetupExempt(pathname) && needsCompanySetup({
+    role: user.role,
+    accountType: user.tenant?.accountType,
+    hasCompletedOnboarding: user.tenant?.hasCompletedOnboarding,
+    companyCount: companies.length,
+    planLocked,
+  });
+  const showUploadAction = !!user && !companySetup && !planLocked && user.role !== 'SUPER_ADMIN' && canAddAnywhere;
 
   // '/billing' joins the exact-match list now that '/billing/credits' is its own
   // nav entry: the prefix rule would light up BOTH rows on the sub-page.
@@ -1930,7 +1941,7 @@ export default function Shell({ children }) {
             landscape. Pages own their width cap via PageContainer, never their
             padding. */}
         <main className={cn('flex-grow page-gutter w-full max-w-[1600px]', !isEmbedded && 'animate-fade-in')}>
-          {landingCompanyId ? null : children}
+          {landingCompanyId ? null : companySetup ? <CompanySetup /> : children}
         </main>
       </div>
 

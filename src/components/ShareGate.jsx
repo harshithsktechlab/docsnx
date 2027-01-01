@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Copy, Download, Loader2, Share2 } from 'lucide-react';
+import { Copy, Download, Link2, Loader2, Mail, Share2 } from 'lucide-react';
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import {
   canShareNatively, copyShareText, performShare, setShareGate,
 } from '@/lib/sharePrintHelper';
+import DirectShare from '@/components/DirectShare';
 
 /**
  * ╔══════════════════════════════════════════════════════════════════════════╗
@@ -42,6 +43,8 @@ import {
 export default function ShareGate() {
   const [state, setState] = useState(null);
   const [busy, setBusy] = useState(false);
+  // 'email' | 'link' while one of those forms is showing.
+  const [view, setView] = useState(null);
   // The pending share's `resolve`. Held in a ref so settling it never depends on
   // a render having happened first.
   const resolveRef = useRef(null);
@@ -52,15 +55,23 @@ export default function ShareGate() {
     resolveRef.current = null;
     setState(null);
     setBusy(false);
+    setView(null);
     if (resolve) resolve(result);
   }, []);
 
-  useEffect(() => setShareGate((payload, reason) => new Promise((resolve) => {
+  useEffect(() => setShareGate((payload, reason, direct) => new Promise((resolve) => {
     // A second share while one is open: settle the first as dismissed rather
     // than dropping its promise, which would hang the page that is awaiting it.
     if (resolveRef.current) resolveRef.current({ success: false, reason: 'dismissed' });
     resolveRef.current = resolve;
-    setState({ payload, reason });
+    setView(null);
+    setState({ payload, reason, direct });
+    direct?.loading.then(
+      (loaded) => setState((s) => (s?.direct === direct ? { ...s, payload: loaded } : s)),
+      () => setState((s) => (s?.direct === direct
+        ? { ...s, payload: { title: '', text: '', files: [], denied: 0, failed: 1 } }
+        : s)),
+    );
   })), [settle]);
 
   // Closing the dialog — Escape, the X, the overlay — is an answer: the user
@@ -71,21 +82,21 @@ export default function ShareGate() {
   };
 
   if (!state) return null;
-  const { payload, reason } = state;
-  const fileCount = payload.files.length;
+  const { payload, reason, direct } = state;
+  const fileCount = payload?.files.length ?? 0;
   const unsupported = reason === 'unsupported' || !canShareNatively();
 
   /** The retry, inside the click's own activation. No await before the call. */
   const onShare = () => {
     setBusy(true);
     performShare(payload)
-      .then(settle)
-      .catch(() => settle({ success: false, reason: 'failed' }));
+      .then((result) => settle(direct ? { ...result, payload } : result))
+      .catch(() => settle({ success: false, reason: 'failed', ...(direct && { payload }) }));
   };
 
   const onCopy = () => {
     setBusy(true);
-    copyShareText(payload).then(settle);
+    copyShareText(payload).then((result) => settle(direct ? { ...result, payload } : result));
   };
 
   /**
@@ -105,7 +116,7 @@ export default function ShareGate() {
       // Decrypted bytes — released as soon as the download has taken them.
       setTimeout(() => URL.revokeObjectURL(url), 10000);
     });
-    settle({ success: true, method: 'download' });
+    settle({ success: true, method: 'download', ...(direct && { payload }) });
   };
 
   return (
@@ -113,10 +124,16 @@ export default function ShareGate() {
       <DialogContent className="sm:max-w-md">
         <DialogHeader data-dialog-header>
           <DialogTitle>
-            {unsupported ? 'Sharing is not available in this browser' : 'Ready to share'}
+            {view === 'email' ? 'Send by email'
+              : view === 'link' ? 'Secure link'
+                : direct ? 'Share'
+                  : unsupported ? 'Sharing is not available in this browser' : 'Ready to share'}
           </DialogTitle>
           <DialogDescription>
-            {unsupported
+            {view === 'email' ? 'The file is sent as an attachment from DocsNX.'
+              : view === 'link' ? 'Anyone who has the link can download the file until it expires.'
+                : direct ? 'Choose how to send it.'
+                  : unsupported
               ? 'This browser has no share sheet. You can save the file or copy the details instead.'
               : fileCount > 0
                 ? `${fileCount === 1 ? 'Your document is' : `${fileCount} files are`} ready. `
@@ -125,13 +142,41 @@ export default function ShareGate() {
           </DialogDescription>
         </DialogHeader>
 
-        <DialogFooter data-dialog-footer className="gap-2 sm:gap-2">
+        {view && (
+          <DirectShare
+            view={view}
+            documentIds={direct.documentIds}
+            onBack={() => setView(null)}
+            onDone={(method) => settle({ success: true, method })}
+            onClose={() => settle({ success: false, reason: 'dismissed' })}
+          />
+        )}
+
+        {!view && (
+        <DialogFooter data-dialog-footer className="gap-2 sm:flex-wrap sm:gap-2">
+          {direct && (
+            <>
+              <Button onClick={() => setView('email')} disabled={busy} className="w-full sm:w-auto">
+                <Mail className="mr-2 size-4" />
+                Send by email
+              </Button>
+              <Button onClick={() => setView('link')} disabled={busy} className="w-full sm:w-auto">
+                <Link2 className="mr-2 size-4" />
+                Secure link
+              </Button>
+            </>
+          )}
           {!unsupported && (
-            <Button onClick={onShare} disabled={busy} className="w-full sm:w-auto">
-              {busy
+            <Button
+              variant={direct ? 'outline' : 'default'}
+              onClick={onShare}
+              disabled={busy || !payload}
+              className="w-full sm:w-auto"
+            >
+              {busy || !payload
                 ? <Loader2 className="mr-2 size-4 animate-spin" />
                 : <Share2 className="mr-2 size-4" />}
-              Share
+              {direct ? 'Share to apps' : 'Share'}
             </Button>
           )}
           {fileCount > 0 && (
@@ -140,11 +185,12 @@ export default function ShareGate() {
               {fileCount === 1 ? 'Save file' : `Save ${fileCount} files`}
             </Button>
           )}
-          <Button variant="outline" onClick={onCopy} disabled={busy} className="w-full sm:w-auto">
+          <Button variant="outline" onClick={onCopy} disabled={busy || !payload} className="w-full sm:w-auto">
             <Copy className="mr-2 size-4" />
             Copy details
           </Button>
         </DialogFooter>
+        )}
       </DialogContent>
     </Dialog>
   );

@@ -44,6 +44,38 @@ describe('a workspace that is set up', () => {
   });
 });
 
+describe('a business half with no company', () => {
+  const bought = { tenant: finished, accountType: 'personal', boughtCombo: false, companyCount: 0 };
+
+  // The bug: a Personal trial, then Business, left an account with nowhere to
+  // go and "Forbidden" on every Personal page.
+  it('must add one when the account is business-only', () => {
+    expect(afterPurchase({ ...bought, newAccountType: 'business' }))
+      .toEqual({ kind: 'company', required: true });
+  });
+
+  it('is offered one when the account holds both halves', () => {
+    expect(afterPurchase({ ...bought, boughtCombo: true, newAccountType: 'both' }))
+      .toEqual({ kind: 'company', required: false });
+  });
+
+  it('is not asked when it has a company, or the count could not be read', () => {
+    for (const companyCount of [1, null]) {
+      expect(afterPurchase({ ...bought, companyCount, newAccountType: 'business' }))
+        .toEqual({ kind: 'drive' });
+    }
+  });
+
+  it('is not asked on a Personal purchase', () => {
+    expect(afterPurchase({ ...bought, newAccountType: 'personal' })).toEqual({ kind: 'drive' });
+  });
+
+  it('still goes to the wizard first when setup is unfinished', () => {
+    expect(afterPurchase({ ...bought, tenant: unfinished, newAccountType: 'business' }))
+      .toEqual({ kind: 'onboarding' });
+  });
+});
+
 describe('a session with no tenant row', () => {
   // Fail-open, the same way `tenantOnboarded` and every other gate read a
   // missing row: the old behaviour, not a wizard.

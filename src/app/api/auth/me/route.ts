@@ -257,7 +257,10 @@ export async function GET(req: Request) {
     const accountType = (safeUser.tenant as any)?.accountType ?? 'personal';
     const companyList = accountType === 'personal'
       ? []
-      : await accessibleCompanies({ ...safeUser, isExpired: plan.isExpired } as any);
+      // `user`, not the row rebuilt above: only it carries the BUSINESS plan's
+      // expiry. `plan` is the personal one, and judging companies by it hid every
+      // company from an account whose Personal had ended and Business had not.
+      : await accessibleCompanies(user);
 
     // The photo itself is never in this payload — only the URL to fetch it from,
     // versioned by `updated_at` so a new upload is a new URL. Null = initials.

@@ -105,7 +105,7 @@ export async function PUT(req: Request) {
       scanUpdate[f.key] = v;
     }
 
-    // Free drive-to-drive migration per account: absent leaves it, null resets.
+    // Free drive-to-drive migration per switch: absent leaves it, null resets.
     const migrationUpdate: { maxMigrationGb?: number | null } = {};
     if (body.maxMigrationGb !== undefined) {
       const gb = body.maxMigrationGb === null ? null : Number(body.maxMigrationGb);
